@@ -1,5 +1,5 @@
 //! The project data model. Every piece has a stable UUID so renames never break references.
-use crate::anim::Prop;
+use crate::anim::{Key, Prop};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -115,6 +115,10 @@ pub struct Layer {
     /// AE "Slider Control" effects: named numbers that can be keyframed (audio amplitude lives here)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sliders: Vec<Slider>,
+    /// AE Time Remap: which second of the source shows at each comp time (picture and sound).
+    /// `None` plays the source straight from `start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_remap: Option<Prop>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +132,29 @@ fn yes() -> bool {
 }
 
 impl Layer {
+    /// Second of the source media that plays at comp time `t`.
+    pub fn source_time(&self, t: f64) -> f64 {
+        match &self.time_remap {
+            Some(p) => p.value_at(t).max(0.0),
+            None => t - self.start,
+        }
+    }
+
+    /// Playback speed at `t` in percent (100 = normal, negative = backwards).
+    pub fn speed_at(&self, t: f64) -> f64 {
+        let h = 1e-3;
+        (self.source_time(t + h) - self.source_time(t - h)) / (2.0 * h) * 100.0
+    }
+
+    /// Turn Time Remap on like AE: a key at the in point (0 s) and one at the out point, so
+    /// nothing changes until the keys or their curve are edited. Off goes back to straight play.
+    pub fn toggle_time_remap(&mut self) {
+        self.time_remap = match self.time_remap {
+            Some(_) => None,
+            None => Some(Prop { v: 0.0, keys: vec![Key::new(self.start, 0.0), Key::new(self.end, self.end - self.start)] }),
+        };
+    }
+
     /// Slide the layer in time, keyframes included (AE: dragging the layer bar).
     pub fn shift_time(&mut self, dt: f64) {
         self.start += dt;
@@ -137,7 +164,7 @@ impl Layer {
                 k.t += dt;
             }
         }
-        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()) {
+        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()).chain(self.time_remap.iter_mut().flat_map(|p| p.keys.iter_mut())) {
             k.t += dt;
         }
         for m in &mut self.markers {
@@ -292,6 +319,7 @@ impl Comp {
             audio_on: true,
             audio_only: false,
             sliders: Vec::new(),
+            time_remap: None,
         };
         let id = layer.id;
         self.layers.insert(0, layer);
@@ -336,6 +364,25 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_remap_maps_source_time() {
+        let mut c = Comp::new("c", 100, 100, 30.0, 10.0);
+        c.add_layer(LayerKind::Null, "v");
+        let l = &mut c.layers[0];
+        l.start = 2.0;
+        l.end = 6.0;
+        assert_eq!(l.source_time(3.0), 1.0);
+        l.toggle_time_remap();
+        assert!((l.source_time(3.0) - 1.0).abs() < 1e-9 && (l.speed_at(3.0) - 100.0).abs() < 1e-6);
+        // play 4 s of comp time over 2 s of source: half speed
+        l.time_remap.as_mut().unwrap().keys[1].v = 2.0;
+        assert!((l.speed_at(4.0) - 50.0).abs() < 1e-6);
+        l.shift_time(1.0);
+        assert!((l.source_time(3.0) - 0.0).abs() < 1e-9 && (l.source_time(7.0) - 2.0).abs() < 1e-9);
+        l.toggle_time_remap();
+        assert!(l.time_remap.is_none());
+    }
 
     #[test]
     fn even_sizes_and_snap() {

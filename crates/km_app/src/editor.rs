@@ -36,7 +36,26 @@ const DIM_COLORS: [Color32; 2] = [Color32::from_rgb(0xD9, 0x5B, 0x5B), Color32::
 pub const TRANSFORM_GROUPS: usize = GROUPS.len();
 
 fn row_count(layer: &Layer) -> usize {
-    GROUPS.len() + layer.sliders.len()
+    GROUPS.len() + layer.time_remap.is_some() as usize + layer.sliders.len()
+}
+
+/// Rows after the transform: Time Remap (when on), then the sliders.
+enum Extra {
+    Remap,
+    Slider(usize),
+}
+
+fn extra(layer: &Layer, g: usize) -> Extra {
+    let k = g - GROUPS.len();
+    match (layer.time_remap.is_some(), k) {
+        (true, 0) => Extra::Remap,
+        (true, k) => Extra::Slider(k - 1),
+        (false, k) => Extra::Slider(k),
+    }
+}
+
+fn is_remap_row(layer: &Layer, g: usize) -> bool {
+    g >= GROUPS.len() && matches!(extra(layer, g), Extra::Remap)
 }
 
 struct RowInfo {
@@ -49,14 +68,20 @@ struct RowInfo {
 fn row_info(layer: &Layer, g: usize) -> RowInfo {
     match GROUPS.get(g) {
         Some(gr) => RowInfo { name: gr.name.into(), unit: gr.unit, speed: gr.speed, decimals: gr.decimals },
-        None => RowInfo { name: layer.sliders.get(g - GROUPS.len()).map(|s| s.name.clone()).unwrap_or_default(), unit: "", speed: 0.5, decimals: 1 },
+        None => match extra(layer, g) {
+            Extra::Remap => RowInfo { name: "Time Remap".into(), unit: " s", speed: 0.01, decimals: 2 },
+            Extra::Slider(i) => RowInfo { name: layer.sliders.get(i).map(|s| s.name.clone()).unwrap_or_default(), unit: "", speed: 0.5, decimals: 1 },
+        },
     }
 }
 
 fn group_props(layer: &mut Layer, g: usize) -> Vec<&mut Prop> {
     match GROUPS.get(g) {
         Some(gr) => layer.transform.props_mut().into_iter().enumerate().filter(|(i, _)| gr.props.contains(i)).map(|(_, (_, _, p))| p).collect(),
-        None => layer.sliders.get_mut(g - GROUPS.len()).map(|s| vec![&mut s.prop]).unwrap_or_default(),
+        None => match extra(layer, g) {
+            Extra::Remap => layer.time_remap.iter_mut().collect(),
+            Extra::Slider(i) => layer.sliders.get_mut(i).map(|s| vec![&mut s.prop]).unwrap_or_default(),
+        },
     }
 }
 
@@ -64,7 +89,10 @@ fn group_props_ref(layer: &Layer, g: usize) -> Vec<&Prop> {
     let tr = &layer.transform;
     match GROUPS.get(g) {
         Some(gr) => gr.props.iter().map(|&i| [&tr.x, &tr.y, &tr.scale, &tr.rotation, &tr.opacity][i]).collect(),
-        None => layer.sliders.get(g - GROUPS.len()).map(|s| vec![&s.prop]).unwrap_or_default(),
+        None => match extra(layer, g) {
+            Extra::Remap => layer.time_remap.iter().collect(),
+            Extra::Slider(i) => layer.sliders.get(i).map(|s| vec![&s.prop]).unwrap_or_default(),
+        },
     }
 }
 
@@ -88,6 +116,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
             add_marker(doc);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::T)) {
+            let ids: Vec<Uuid> = doc.selection().into_iter().filter(|id| doc.project.comp().layers.iter().any(|l| l.id == *id && matches!(l.kind, LayerKind::Media { .. }))).collect();
+            let on = doc.project.comp().layers.iter().any(|l| ids.contains(&l.id) && l.time_remap.is_some());
+            toggle_remap(doc, &ids, on);
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G)) {
             if let Some(g) = doc.selected.filter(|g| doc.project.comp().layers.iter().any(|l| l.id == *g && matches!(l.kind, LayerKind::Group))) {
@@ -576,6 +609,17 @@ fn group_selection(doc: &mut Doc) {
     }
 }
 
+/// Time Remap on (or off) for these layers; on opens the graph editor on it.
+fn toggle_remap(doc: &mut Doc, ids: &[Uuid], on: bool) {
+    for l in doc.project.comp_mut().layers.iter_mut().filter(|l| ids.contains(&l.id) && l.time_remap.is_some() == on) {
+        l.toggle_time_remap();
+    }
+    if !on {
+        doc.graph_prop = TRANSFORM_GROUPS;
+        doc.show_graph = true;
+    }
+}
+
 /// M: marker at the playhead on the selected layers, or on the comp when none is selected. Again removes it.
 fn add_marker(doc: &mut Doc) {
     let (t, sel) = (doc.time, doc.selection());
@@ -690,6 +734,15 @@ fn layer_menu(ui: &mut egui::Ui, doc: &mut Doc) {
                 }
             }
         });
+    }
+    let media_ids: Vec<Uuid> = ids.iter().copied().filter(|id| doc.project.comp().layers.iter().any(|l| l.id == *id && matches!(l.kind, LayerKind::Media { .. }))).collect();
+    if !media_ids.is_empty() {
+        let on = doc.project.comp().layers.iter().any(|l| media_ids.contains(&l.id) && l.time_remap.is_some());
+        let label = if on { "Remove time remap" } else { "Time remap" };
+        if ui.add(egui::Button::new(label).shortcut_text("Ctrl Alt T")).on_hover_text("Bend time with a curve: slow motion, speed ramps, freeze, reverse. Picture and sound follow").clicked() {
+            toggle_remap(doc, &media_ids, on);
+            ui.close();
+        }
     }
     if doc.project.comp().layers.iter().any(|l| ids.contains(&l.id) && !l.markers.is_empty()) && ui.button("Clear markers").clicked() {
         for l in doc.project.comp_mut().layers.iter_mut().filter(|l| ids.contains(&l.id)) {
@@ -1023,6 +1076,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     };
     let media_names: Vec<(Uuid, String, bool)> = doc.project.media.iter().map(|m| (m.id, m.name.clone(), m.path.exists())).collect();
     let mut graph_sel = doc.graph_prop;
+    let graph_before = graph_sel; // a menu may also set it this frame
     let mut delete = false;
     let mut ungroup_flag = false;
     let mut jump = None;
@@ -1055,10 +1109,21 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
             }
         });
     }
+    if layer.time_remap.is_some() {
+        ui.add_space(8.0);
+        widgets::header(ui, "Time");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some(tj) = group_row(ui, layer, GROUPS.len(), t, easy, &mut graph_sel, 96.0) {
+                jump = Some(tj);
+            }
+        });
+        ui.label(RichText::new(format!("Speed here {:.0}%  ·  ease the keys in the graph editor to ramp it", layer.speed_at(t))).font(theme::body(11.0)).color(MUTED));
+    }
     if !layer.sliders.is_empty() {
         ui.add_space(8.0);
         widgets::header(ui, "Effects");
-        for g in GROUPS.len()..row_count(layer) {
+        for g in GROUPS.len() + layer.time_remap.is_some() as usize..row_count(layer) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if let Some(tj) = group_row(ui, layer, g, t, easy, &mut graph_sel, 96.0) {
@@ -1129,7 +1194,9 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     });
     layer.start = layer.start.max(0.0);
     layer.end = layer.end.max(layer.start + 1.0 / comp_fps);
-    doc.graph_prop = graph_sel;
+    if graph_sel != graph_before {
+        doc.graph_prop = graph_sel;
+    }
     if let Some(tj) = jump {
         doc.time = tj;
     }
@@ -1441,6 +1508,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks) {
     let body_top = colhead.max.y;
     let mut jump = None;
     let mut graph_sel = doc.graph_prop;
+    let graph_before = graph_sel; // a menu may also set it this frame
     let label_idx = |id: Uuid| comp.layers.iter().position(|l| l.id == id).unwrap_or(0);
     let t = comp.snap(doc.time);
     let doc_media = doc.project.media.clone();
@@ -1573,7 +1641,9 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks) {
         }
         ui.painter().hline(r.x_range(), r.max.y, Stroke::new(1.0, Color32::from_white_alpha(5)));
     }
-    doc.graph_prop = graph_sel;
+    if graph_sel != graph_before {
+        doc.graph_prop = graph_sel;
+    }
 
     // finish a drag-to-reorder: insertion line while dragging, move on release
     let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -1826,7 +1896,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks) {
                         let (x0, x1) = (bar.min.x.max(lanes.min.x), bar.max.x.min(lanes.max.x));
                         let mut x = x0;
                         while x < x1 {
-                            let local = t_of(x) - layer.start;
+                            let local = layer.source_time(t_of(x));
                             let i = (local * per_sec) as usize;
                             let v = pk.get(i).copied().unwrap_or(0.0).min(1.0);
                             let h = (bar.height() - 2.0) * v / 2.0;
@@ -1892,7 +1962,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
         let wave = Color32::from_white_alpha(14);
         let mut x = x_of(l.start).max(body.min.x);
         while x < x_of(l.end).min(body.max.x) {
-            let v = pk.get(((t_of(x) - l.start) * per_sec) as usize).copied().unwrap_or(0.0).min(1.0);
+            let v = pk.get((l.source_time(t_of(x)).max(0.0) * per_sec) as usize).copied().unwrap_or(0.0).min(1.0);
             let h = body.height() * 0.45 * v;
             painter.vline(x, body.center().y - h..=body.center().y + h, Stroke::new(1.0, wave));
             x += 1.0;
@@ -1918,6 +1988,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
     let layer = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == id)?;
     let g = doc.graph_prop.min(row_count(layer) - 1);
     let group = row_info(layer, g);
+    let remap_row = is_remap_row(layer, g);
     let mut props = group_props(layer, g);
     if props.iter().all(|p| p.keys.len() < 2) {
         let msg = format!("{} needs two keyframes. Turn on its stopwatch, move in time, then change the value", group.name);
@@ -1945,7 +2016,8 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
         let y = y_of(v);
         painter.hline(body.x_range(), y, grid);
         let unit = if g == 0 { " px" } else { group.unit };
-        painter.text(pos2(body.min.x + 4.0, y - 2.0), Align2::LEFT_BOTTOM, format!("{v:.0}{unit}"), theme::mono(10.0), MUTED);
+        let dec = if step < 1.0 { 2 } else { 0 };
+        painter.text(pos2(body.min.x + 4.0, y - 2.0), Align2::LEFT_BOTTOM, format!("{:.dec$}{unit}", if v.abs() < step * 1e-6 { 0.0 } else { v }), theme::mono(10.0), MUTED);
         v += step;
     }
     let mut s = 0.0;
@@ -1954,6 +2026,17 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
         s += 1.0;
     }
 
+    // Time Remap: the speed it gives, as a second curve (amber, its own scale on the right)
+    if remap_row {
+        let sp: Vec<(f64, f64)> = samples[0].windows(2).map(|w| ((w[0].0 + w[1].0) / 2.0, (w[1].1 - w[0].1) / (w[1].0 - w[0].0) * 100.0)).collect();
+        let top = sp.iter().fold(100.0f64, |m, s| m.max(s.1.abs())) * 1.15;
+        let ys = |v: f64| inner.center().y - (v / top) as f32 * inner.height() * 0.5;
+        let amber = Color32::from_rgb(0xE8, 0xC4, 0x7A);
+        painter.hline(body.x_range(), ys(0.0), Stroke::new(1.0, amber.gamma_multiply(0.15)));
+        painter.hline(body.x_range(), ys(100.0), Stroke::new(1.0, amber.gamma_multiply(0.15)));
+        painter.text(pos2(body.max.x - 4.0, ys(100.0) - 2.0), Align2::RIGHT_BOTTOM, "100% speed", theme::mono(10.0), amber.gamma_multiply(0.7));
+        painter.add(Shape::line(sp.iter().map(|&(t, v)| pos2(x_of(t), ys(v))).collect(), Stroke::new(1.2, amber.gamma_multiply(0.8))));
+    }
     let multi = props.len() > 1;
     let color_of = |d: usize| if multi { DIM_COLORS[d % 2] } else { widgets::hot_color() };
     for (d, smp) in samples.iter().enumerate() {

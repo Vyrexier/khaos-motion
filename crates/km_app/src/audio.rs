@@ -43,6 +43,8 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     pub gain: f32,
+    /// the layer's Time Remap (comp time -> source seconds), if on
+    pub remap: Option<km_core::anim::Prop>,
 }
 
 /// Every audible layer of a comp, with decoded sound ready. Layers still decoding are skipped.
@@ -58,7 +60,7 @@ pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>) ->
                     return None;
                 }
                 let d = cache.get(&m.path)?;
-                Some(Clip { samples: Arc::clone(&d.samples), start: l.start, end: l.end, gain: 1.0 })
+                Some(Clip { samples: Arc::clone(&d.samples), start: l.start, end: l.end, gain: 1.0, remap: l.time_remap.clone() })
             }
             _ => None,
         })
@@ -69,18 +71,32 @@ pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>) ->
 pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
     out.fill(0.0);
     let frames = out.len() / 2;
+    let rate = RATE as f64;
     for c in clips {
-        for f in 0..frames {
-            let t = t0 + f as f64 / RATE as f64;
-            if t < c.start || t >= c.end {
-                continue;
+        let src = |t: f64| match &c.remap {
+            Some(p) => p.value_at(t),
+            None => t - c.start,
+        };
+        // the remap curve is read every 32 samples and blended between (a bezier solve per sample is too slow)
+        let mut f = 0;
+        while f < frames {
+            let n = 32.min(frames - f);
+            let ta = t0 + f as f64 / rate;
+            let (sa, sb) = (src(ta), src(t0 + (f + n) as f64 / rate));
+            for k in 0..n {
+                let t = ta + k as f64 / rate;
+                let s = sa + (sb - sa) * k as f64 / n as f64;
+                if t < c.start || t >= c.end || s < 0.0 {
+                    continue;
+                }
+                let i = (s * rate) as usize * 2;
+                if i + 1 >= c.samples.len() {
+                    continue;
+                }
+                out[(f + k) * 2] += c.samples[i] * c.gain;
+                out[(f + k) * 2 + 1] += c.samples[i + 1] * c.gain;
             }
-            let i = ((t - c.start) * RATE as f64) as usize * 2;
-            if i + 1 >= c.samples.len() {
-                continue;
-            }
-            out[f * 2] += c.samples[i] * c.gain;
-            out[f * 2 + 1] += c.samples[i + 1] * c.gain;
+            f += n;
         }
     }
     for s in out.iter_mut() {
@@ -264,8 +280,8 @@ mod tests {
     fn mixes_clips_in_time() {
         let tone = Arc::new(vec![0.5f32; RATE as usize * 2]); // 1 s of stereo 0.5
         let clips = vec![
-            Clip { samples: Arc::clone(&tone), start: 0.0, end: 1.0, gain: 1.0 },
-            Clip { samples: tone, start: 0.5, end: 1.0, gain: 1.0 },
+            Clip { samples: Arc::clone(&tone), start: 0.0, end: 1.0, gain: 1.0, remap: None },
+            Clip { samples: tone, start: 0.5, end: 1.0, gain: 1.0, remap: None },
         ];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 0.25);
@@ -274,5 +290,17 @@ mod tests {
         assert_eq!(out, [1.0, 1.0]); // both, clamped at 1
         mix_into(&mut out, &clips, 1.5);
         assert_eq!(out, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn remap_plays_at_half_speed() {
+        use km_core::anim::{Key, Prop};
+        // a ramp: the sample value is its own time in seconds
+        let ramp: Vec<f32> = (0..RATE as usize).flat_map(|f| [f as f32 / RATE as f32; 2]).collect();
+        let remap = Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, 1.0)] };
+        let clips = vec![Clip { samples: Arc::new(ramp), start: 0.0, end: 2.0, gain: 1.0, remap: Some(remap) }];
+        let mut out = vec![0.0f32; 2];
+        mix_into(&mut out, &clips, 1.0);
+        assert!((out[0] - 0.5).abs() < 1e-3, "{out:?}");
     }
 }

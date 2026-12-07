@@ -553,7 +553,7 @@ impl Renderer {
                         let k = (video_cap as f32 / info.width.max(info.height) as f32).min(1.0);
                         let even = |v: f32| ((v.round() as u32).max(2) + 1) & !1;
                         let dec = [even(info.width as f32 * k), even(info.height as f32 * k)];
-                        let (key, changed) = self.video_frame(rs, m, t - layer.start, dec, wait);
+                        let (key, changed) = self.video_frame(rs, m, layer.source_time(t), dec, wait);
                         video_changed |= changed;
                         let full = vec2(info.width as f32, info.height as f32);
                         match key {
