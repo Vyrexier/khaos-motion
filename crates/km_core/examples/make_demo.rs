@@ -31,6 +31,6 @@ fn main() {
         l.transform.scale.v = 500.0;
         l.transform.rotation.keys = vec![Key::new(0.0, -8.0), Key::new(3.0, 8.0)];
     }
-    km_core::file::save(&p, std::path::Path::new(&out)).expect("save demo");
+    km_core::file::save(&p, std::path::Path::new(&out), None).expect("save demo");
     println!("wrote {out}");
 }

@@ -42,7 +42,10 @@ pub struct Clip {
     pub samples: Arc<Vec<f32>>,
     pub start: f64,
     pub end: f64,
-    pub gain: f32,
+    /// comp time of the source's second 0 (moves after a Split)
+    pub origin: f64,
+    /// the layer's Audio Levels (left, right dB, comp time)
+    pub levels: [km_core::anim::Prop; 2],
     /// the layer's Time Remap (comp time -> source seconds), if on
     pub remap: Option<km_core::anim::Prop>,
 }
@@ -60,7 +63,7 @@ pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>) ->
                     return None;
                 }
                 let d = cache.get(&m.path)?;
-                Some(Clip { samples: Arc::clone(&d.samples), start: l.start, end: l.end, gain: 1.0, remap: l.time_remap.clone() })
+                Some(Clip { samples: Arc::clone(&d.samples), start: l.start, end: l.end, origin: l.source_origin.unwrap_or(l.start), levels: l.audio_levels.clone(), remap: l.time_remap.clone() })
             }
             _ => None,
         })
@@ -75,14 +78,20 @@ pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
     for c in clips {
         let src = |t: f64| match &c.remap {
             Some(p) => p.value_at(t),
-            None => t - c.start,
+            None => t - c.origin,
         };
-        // the remap curve is read every 32 samples and blended between (a bezier solve per sample is too slow)
+        let flat = c.levels.iter().all(|p| p.keys.is_empty());
+        let gains = |t: f64| [0, 1].map(|ch| km_core::project::db_to_gain(c.levels[ch].value_at(t)));
+        let mut gain = gains(t0);
+        // the remap and level curves are read every 32 samples and blended between (a bezier solve per sample is too slow)
         let mut f = 0;
         while f < frames {
             let n = 32.min(frames - f);
             let ta = t0 + f as f64 / rate;
             let (sa, sb) = (src(ta), src(t0 + (f + n) as f64 / rate));
+            if !flat {
+                gain = gains(ta);
+            }
             for k in 0..n {
                 let t = ta + k as f64 / rate;
                 let s = sa + (sb - sa) * k as f64 / n as f64;
@@ -93,8 +102,8 @@ pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
                 if i + 1 >= c.samples.len() {
                     continue;
                 }
-                out[(f + k) * 2] += c.samples[i] * c.gain;
-                out[(f + k) * 2 + 1] += c.samples[i + 1] * c.gain;
+                out[(f + k) * 2] += c.samples[i] * gain[0];
+                out[(f + k) * 2 + 1] += c.samples[i + 1] * gain[1];
             }
             f += n;
         }
@@ -136,6 +145,8 @@ struct Live {
     time: f64,
     loop_range: (f64, f64),
     clips: Vec<Clip>,
+    /// loudest left/right sample since the UI last read the meter
+    peak: [f32; 2],
 }
 
 /// Live playback. Owns the device stream and the decode cache.
@@ -152,7 +163,7 @@ pub struct Audio {
 
 impl Audio {
     pub fn new() -> Self {
-        let live = Arc::new(Mutex::new(Live { playing: false, time: 0.0, loop_range: (0.0, f64::MAX), clips: Vec::new() }));
+        let live = Arc::new(Mutex::new(Live { playing: false, time: 0.0, loop_range: (0.0, f64::MAX), clips: Vec::new(), peak: [0.0; 2] }));
         let (stream, device) = match open_stream(Arc::clone(&live)) {
             Ok((s, name)) => (Some(s), name),
             Err(e) => (None, format!("no audio output ({e})")),
@@ -222,6 +233,11 @@ impl Audio {
         live.playing = playing && self._stream.is_some();
         live.playing.then_some(live.time)
     }
+
+    /// Peak left/right output level since the last call (0..1), for the Audio panel's meter.
+    pub fn take_peak(&self) -> [f32; 2] {
+        self.live.lock().map(|mut l| std::mem::take(&mut l.peak)).unwrap_or_default()
+    }
 }
 
 fn open_stream(live: Arc<Mutex<Live>>) -> Result<(cpal::Stream, String), String> {
@@ -254,6 +270,7 @@ fn open_stream(live: Arc<Mutex<Live>>) -> Result<(cpal::Stream, String), String>
                 for f in 0..frames {
                     let i = ((f as f64 / dev_rate) * RATE as f64) as usize * 2;
                     let (a, b) = (scratch.get(i).copied().unwrap_or(0.0), scratch.get(i + 1).copied().unwrap_or(0.0));
+                    l.peak = [l.peak[0].max(a.abs()), l.peak[1].max(b.abs())];
                     for ch in 0..channels {
                         out[f * channels + ch] = if ch % 2 == 0 { a } else { b };
                     }
@@ -280,8 +297,8 @@ mod tests {
     fn mixes_clips_in_time() {
         let tone = Arc::new(vec![0.5f32; RATE as usize * 2]); // 1 s of stereo 0.5
         let clips = vec![
-            Clip { samples: Arc::clone(&tone), start: 0.0, end: 1.0, gain: 1.0, remap: None },
-            Clip { samples: tone, start: 0.5, end: 1.0, gain: 1.0, remap: None },
+            Clip { samples: Arc::clone(&tone), start: 0.0, end: 1.0, origin: 0.0, levels: Default::default(), remap: None },
+            Clip { samples: tone, start: 0.5, end: 1.0, origin: 0.5, levels: Default::default(), remap: None },
         ];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 0.25);
@@ -298,9 +315,23 @@ mod tests {
         // a ramp: the sample value is its own time in seconds
         let ramp: Vec<f32> = (0..RATE as usize).flat_map(|f| [f as f32 / RATE as f32; 2]).collect();
         let remap = Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, 1.0)] };
-        let clips = vec![Clip { samples: Arc::new(ramp), start: 0.0, end: 2.0, gain: 1.0, remap: Some(remap) }];
+        let clips = vec![Clip { samples: Arc::new(ramp), start: 0.0, end: 2.0, origin: 0.0, levels: Default::default(), remap: Some(remap) }];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 1.0);
         assert!((out[0] - 0.5).abs() < 1e-3, "{out:?}");
+    }
+
+    #[test]
+    fn audio_levels_per_channel() {
+        use km_core::anim::{Key, Prop};
+        let tone = Arc::new(vec![0.5f32; RATE as usize * 4]); // 2 s
+        // left -6 dB fixed, right fades from 0 dB to silence over 2 s
+        let levels = [Prop { v: -6.0, keys: vec![] }, Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, -96.0)] }];
+        let clips = vec![Clip { samples: tone, start: 0.0, end: 2.0, origin: 0.0, levels, remap: None }];
+        let mut out = vec![0.0f32; 2];
+        mix_into(&mut out, &clips, 0.0);
+        assert!((out[0] - 0.25).abs() < 0.01 && (out[1] - 0.5).abs() < 1e-3, "{out:?}");
+        mix_into(&mut out, &clips, 1.999);
+        assert!(out[1] < 0.01, "{out:?}");
     }
 }

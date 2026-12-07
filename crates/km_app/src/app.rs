@@ -58,7 +58,13 @@ pub enum Action {
     DismissRecovery,
     FirstRunDone,
     Export,
-    CancelExport,
+    /// Render Queue › Add projects…
+    QueueAddProjects,
+    /// Render Queue › an item's Output Module link
+    EditQueueItem(Uuid),
+    /// AE Composition > Composition Settings (Ctrl K)
+    OpenCompSettings,
+    ApplyCompSettings(NewProjectForm),
 }
 
 pub struct ConfirmButton {
@@ -94,6 +100,14 @@ pub enum Tab {
     Viewer,
     Properties,
     Timeline,
+    /// AE Audio panel: output meter and the selected layer's Audio Levels
+    Audio,
+    /// Render Queue (Vault: 71 - Export & Render Queue)
+    Queue,
+    /// AE Effects & Presets: the effect list, drag onto layers
+    Effects,
+    /// AE Effect Controls: the selected layer's effects only
+    EffectControls,
 }
 
 pub struct Doc {
@@ -131,6 +145,11 @@ pub struct Doc {
     pub audio_clock: bool,
     /// sound analysis asked for from a menu, run by the app (it owns the decoded sound)
     pub audio_request: Option<(AudioTool, Vec<Uuid>)>,
+    /// a point being tracked, and the comp time it started from
+    pub tracking: Option<crate::tracker::Job>,
+    pub tracking_from: f64,
+    /// Pen tool (G) instead of Selection (V)
+    pub pen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -144,11 +163,12 @@ pub enum AudioTool {
 impl Doc {
     pub fn new(project: Project, path: Option<PathBuf>, lock: Option<Lock>) -> Self {
         // splits keep the old node first (left/top) with `fraction` of the space
-        let mut dock = egui_dock::DockState::new(vec![Tab::Project]);
+        let mut dock = egui_dock::DockState::new(vec![Tab::Project, Tab::EffectControls]);
         let s = dock.main_surface_mut();
-        let [top, _] = s.split_below(egui_dock::NodeIndex::root(), 0.70, vec![Tab::Timeline]);
+        let [top, _] = s.split_below(egui_dock::NodeIndex::root(), 0.70, vec![Tab::Timeline, Tab::Queue]);
         let [_, viewer] = s.split_right(top, 0.17, vec![Tab::Viewer]);
-        s.split_right(viewer, 0.74, vec![Tab::Properties]);
+        let [_, props] = s.split_right(viewer, 0.74, vec![Tab::Properties]);
+        s.split_below(props, 0.58, vec![Tab::Effects, Tab::Audio]);
         let selected = project.comp().layers.first().map(|l| l.id);
         Doc {
             project,
@@ -176,6 +196,9 @@ impl Doc {
             fast_frames: 0,
             audio_clock: false,
             audio_request: None,
+            tracking: None,
+            tracking_from: 0.0,
+            pen: false,
             dock,
         }
     }
@@ -312,6 +335,8 @@ pub struct KhaosApp {
     pub search: String,
     pub doc: Option<Doc>,
     pub new_project: Option<NewProjectForm>,
+    /// the Composition settings dialog, reusing the New project form
+    pub comp_settings: Option<NewProjectForm>,
     pub confirm: Option<Confirm>,
     pub toasts: Vec<Toast>,
     pub banners: Vec<String>,
@@ -322,8 +347,11 @@ pub struct KhaosApp {
     last_title: String,
     _session: SessionMarker,
     pub gpu: Option<crate::render::Renderer>,
+    /// this frame's wgpu state (for work outside the editor's draw, like the save cover)
+    render_state: Option<eframe::egui_wgpu::RenderState>,
     pub audio: crate::audio::Audio,
-    export: Option<ExportJob>,
+    pub queue: crate::queue::RenderQueue,
+    export_form: Option<crate::export_ui::ExportForm>,
     /// first frame time, for the intro
     started: Option<f64>,
     /// when the current screen appeared, for its fade-in
@@ -360,6 +388,7 @@ impl KhaosApp {
             search: String::new(),
             doc: None,
             new_project: None,
+            comp_settings: None,
             confirm: None,
             toasts: Vec::new(),
             banners: warning.into_iter().collect(),
@@ -370,8 +399,10 @@ impl KhaosApp {
             last_title: String::new(),
             _session: session,
             gpu: None,
+            render_state: None,
             audio: crate::audio::Audio::new(),
-            export: None,
+            queue: crate::queue::RenderQueue::load(),
+            export_form: None,
             started: None,
             screen_since: 0.0,
             shown_screen: None,
@@ -474,8 +505,24 @@ impl KhaosApp {
         false
     }
 
+    /// The comp at the playhead as a small PNG, for the project's cover on the Home screen.
+    fn cover_png(&mut self) -> Option<Vec<u8>> {
+        let (doc, gpu, rs) = (self.doc.as_ref()?, self.gpu.as_mut()?, self.render_state.as_ref()?);
+        let comp = doc.project.comp();
+        let px = gpu.render_to_cpu(rs, comp, &doc.project.media, doc.time, false);
+        let img = image::RgbaImage::from_raw(comp.width, comp.height, px)?;
+        // 2× the card's 299 px height, so it stays sharp on a 200% display
+        let h = 600.min(comp.height);
+        let w = ((comp.width as f64 * h as f64 / comp.height as f64).round() as u32).max(1);
+        let small = image::imageops::thumbnail(&img, w, h);
+        let mut out = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
+    }
+
     /// Returns false if saving failed or was cancelled.
     fn save(&mut self, ctx: &egui::Context, save_as: bool) -> bool {
+        let cover = self.cover_png();
         let Some(doc) = &mut self.doc else { return false };
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
@@ -490,7 +537,7 @@ impl KhaosApp {
                 }
             }
         };
-        match file::save(&doc.project, &path) {
+        match file::save(&doc.project, &path, cover.as_deref()) {
             Ok(()) => {
                 if doc.path.as_ref() != Some(&path) {
                     doc._lock = Lock::acquire(&path).ok().map(|(l, _)| l);
@@ -592,6 +639,27 @@ impl KhaosApp {
             Action::OpenNewProjectDialog => {
                 self.new_project = Some(self.default_form(&self.untitled_name(), 1080, 1920));
             }
+            Action::OpenCompSettings => {
+                if let Some(doc) = &self.doc {
+                    let c = doc.project.comp();
+                    self.comp_settings = Some(NewProjectForm { name: c.name.clone(), width: c.width, height: c.height, fps: c.fps, duration: c.duration, background: c.background });
+                }
+            }
+            Action::ApplyCompSettings(form) => {
+                self.comp_settings = None;
+                if let Some(doc) = &mut self.doc {
+                    doc.begin_frame();
+                    let c = doc.project.comp_mut();
+                    c.name = form.name.trim().to_owned();
+                    c.width = km_core::project::even(form.width);
+                    c.height = km_core::project::even(form.height);
+                    c.fps = form.fps.clamp(1.0, 240.0);
+                    c.duration = form.duration.clamp(1.0 / c.fps, 3600.0);
+                    c.background = form.background;
+                    doc.time = doc.time.min(c.duration);
+                    doc.end_frame(false, self.settings.general.undo_steps as usize);
+                }
+            }
             Action::Save => {
                 self.save(ctx, false);
             }
@@ -634,15 +702,12 @@ impl KhaosApp {
             Action::RemoveRecent(path) => self.settings.recent.retain(|p| p != &path),
             Action::DismissRecovery => {}
             Action::FirstRunDone => self.settings.general.first_run_done = true,
-            Action::Export => self.start_export(ctx),
-            Action::CancelExport => {
-                if let Some(job) = self.export.take() {
-                    job.encoder.cancel();
-                    let _ = std::fs::remove_file(&job.path);
-                    if let Some(w) = &job.wav {
-                        let _ = std::fs::remove_file(w);
-                    }
-                    self.toast(ctx, "Export cancelled", ToastKind::Info);
+            Action::Export => self.open_export(ctx),
+            Action::QueueAddProjects => self.queue_add_projects(ctx),
+            Action::EditQueueItem(id) => {
+                let q = self.queue.lock();
+                if let Some(item) = q.items.iter().find(|i| i.id == id && i.status != km_core::queue::Status::Rendering) {
+                    self.export_form = Some(crate::export_ui::ExportForm { settings: item.settings.clone(), preset: item.preset.clone(), output: item.output.clone(), new_preset: String::new(), editing: Some(id) });
                 }
             }
         }
@@ -767,13 +832,26 @@ impl KhaosApp {
             let mut close = false;
             let mut create = None;
             egui::Modal::new(egui::Id::unique("new_project")).frame(modal_frame(ctx)).show(ctx, |ui| {
-                home::new_project_form(ui, form, &mut close, &mut create);
+                home::new_project_form(ui, form, "New project", &mut close, &mut create);
             });
             if close {
                 self.new_project = None;
             }
             if let Some(f) = create {
                 self.actions.push(Action::CreateProject(f));
+            }
+        }
+        if let Some(form) = &mut self.comp_settings {
+            let mut close = false;
+            let mut apply = None;
+            egui::Modal::new(egui::Id::unique("comp_settings")).frame(modal_frame(ctx)).show(ctx, |ui| {
+                home::new_project_form(ui, form, "Composition settings", &mut close, &mut apply);
+            });
+            if close {
+                self.comp_settings = None;
+            }
+            if let Some(f) = apply {
+                self.actions.push(Action::ApplyCompSettings(f));
             }
         }
 
@@ -1000,18 +1078,6 @@ fn resize_edges(ctx: &egui::Context) {
     }
 }
 
-struct ExportJob {
-    encoder: crate::media::Encoder,
-    path: PathBuf,
-    comp: km_core::project::Comp,
-    media: Vec<km_core::project::Media>,
-    frame: u64,
-    total: u64,
-    started: f64,
-    /// temporary sound mix, removed when the export ends
-    wav: Option<PathBuf>,
-}
-
 impl KhaosApp {
     /// Feed the mixer and let the sound card drive the playhead while playing.
     fn sync_audio(&mut self) {
@@ -1061,9 +1127,10 @@ impl KhaosApp {
             let Some(d) = self.audio.cache.get(&path) else { continue };
             let Some(l) = comp.layers.iter().find(|l| l.id == id) else { continue };
             let (start, end, name) = (l.start, l.end, l.name.clone());
-            // only the part of the sound that plays inside the layer's bar
-            let len = (((end - start) * rate as f64) as usize * 2).min(d.samples.len());
-            let sound = &d.samples[..len];
+            // only the part of the sound that plays inside the layer's bar (a split piece starts mid-file)
+            let from = ((start - l.source_origin.unwrap_or(start)).max(0.0) * rate as f64) as usize * 2;
+            let to = (from + ((end - start) * rate as f64) as usize * 2).min(d.samples.len());
+            let sound = &d.samples[from.min(to)..to];
             match tool {
                 AudioTool::Amplitude => {
                     let lv = beat::levels(sound, rate, fps);
@@ -1103,103 +1170,120 @@ impl KhaosApp {
         }
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) {
+    /// Ctrl M: the Export dialog for the open comp, starting from the last settings used.
+    fn open_export(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
         if !crate::media::available() {
             self.toast(ctx, "FFmpeg was not found, so export is unavailable", ToastKind::Error);
             return;
         }
-        let name = doc.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| doc.project.name.clone());
-        let Some(path) = rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name(format!("{name}.mp4")).save_file() else { return };
-        let comp = doc.project.comp().clone();
-        let media = doc.project.media.clone();
-        self.begin_export(ctx, path, comp, media);
-    }
-
-    fn begin_export(&mut self, ctx: &egui::Context, path: PathBuf, comp: km_core::project::Comp, media: Vec<km_core::project::Media>) {
-        let (ws, we) = comp.work();
-        let total = ((we - ws) * comp.fps).round().max(1.0) as u64;
-        // sound: mix every audible layer of the work area into a temporary WAV for the encoder
-        let sound_files: Vec<PathBuf> = media.iter().filter(|m| m.info.is_some_and(|i| i.has_audio)).map(|m| m.path.clone()).collect();
-        self.audio.ensure(&sound_files);
-        let clips = crate::audio::clips(&comp, &media, &self.audio.cache);
-        let wav = (!clips.is_empty()).then(|| std::env::temp_dir().join(format!("khaos-motion-mix-{}.wav", std::process::id())));
-        if let Some(w) = &wav
-            && let Err(e) = crate::audio::write_wav(w, &clips, ws, we)
-        {
-            self.toast(ctx, format!("Couldn't mix the sound: {e}"), ToastKind::Error);
-            return;
-        }
-        match crate::media::Encoder::start(&path, [comp.width, comp.height], comp.fps, wav.as_deref()) {
-            Ok(encoder) => self.export = Some(ExportJob { encoder, path, media, comp, frame: 0, total, started: ctx.input(|i| i.time), wav }),
-            Err(e) => self.toast(ctx, format!("Couldn't start export: {e}"), ToastKind::Error),
-        }
-    }
-
-    /// Render a few frames per UI frame so the window stays responsive while exporting.
-    fn pump_export(&mut self, ctx: &egui::Context, rs: Option<&eframe::egui_wgpu::RenderState>) {
-        let (Some(job), Some(gpu), Some(rs)) = (self.export.as_mut(), self.gpu.as_mut(), rs) else { return };
-        let (ws, _) = job.comp.work();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
-        let mut error = None;
-        while job.frame < job.total && std::time::Instant::now() < deadline {
-            let t = ws + job.frame as f64 / job.comp.fps;
-            let px = gpu.render_to_cpu(rs, &job.comp, &job.media, t);
-            if let Err(e) = job.encoder.write(&px) {
-                error = Some(e);
-                break;
-            }
-            job.frame += 1;
-        }
-        ctx.request_repaint();
-        if error.is_none() && job.frame < job.total {
-            return;
-        }
-        let job = self.export.take().expect("job");
-        if let Some(w) = &job.wav {
-            let _ = std::fs::remove_file(w);
-        }
-        let secs = ctx.input(|i| i.time) - job.started;
-        let (codec, path) = (job.encoder.codec, job.path.clone());
-        let result = match error {
-            Some(e) => {
-                job.encoder.cancel();
-                Err(e)
-            }
-            None => job.encoder.finish(),
-        };
-        match result {
-            Ok(()) => self.toast(ctx, format!("Exported {} in {secs:.1} s ({codec})", file_name(&path)), ToastKind::Info),
-            Err(e) => self.toast(ctx, format!("Export failed: {e}"), ToastKind::Error),
-        }
+        let r = &self.settings.render;
+        let stem = doc.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| doc.project.name.clone());
+        let dir = r
+            .output_dir
+            .clone()
+            .or_else(|| doc.path.as_ref().and_then(|p| p.parent()).map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Videos")))
+            .unwrap_or_default();
+        let mut settings = r.last.clone();
+        settings.fix();
+        let preset = if r.last_preset.is_empty() { km_core::export::builtin_presets()[0].name.clone() } else { r.last_preset.clone() };
+        let output = crate::export_ui::output_for(&dir, &stem, &settings);
+        self.export_form = Some(crate::export_ui::ExportForm { settings, preset, output, new_preset: String::new(), editing: None });
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.export else { return };
-        let mut cancel = false;
+        let Some(form) = &mut self.export_form else { return };
+        // a queue item shows its own comp snapshot; a new export, the open comp
+        let editing = form.editing;
+        let comp = match editing {
+            Some(id) => self.queue.lock().items.iter().find(|i| i.id == id).map(|i| i.comp.clone()),
+            None => self.doc.as_ref().map(|d| d.project.comp().clone()),
+        };
+        let Some(comp) = comp else {
+            self.export_form = None;
+            return;
+        };
+        let mut result = None;
         egui::Modal::new(egui::Id::unique("export")).frame(modal_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(RichText::new("Exporting").font(theme::medium(13.0)).color(theme::TEXT));
-            ui.add_space(4.0);
-            ui.label(RichText::new(file_name(&job.path)).font(theme::body(12.0)).color(theme::TEXT2));
-            ui.add_space(12.0);
-            let k = job.frame as f32 / job.total.max(1) as f32;
-            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 2.0, theme::RAISED);
-            ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(r.width() * k, 4.0)), 2.0, theme::BRAND_LINE);
-            ui.add_space(8.0);
-            let elapsed = ctx.input(|i| i.time) - job.started;
-            let left = if job.frame > 0 { elapsed / job.frame as f64 * (job.total - job.frame) as f64 } else { 0.0 };
-            ui.label(RichText::new(format!("Frame {} of {}  ·  {:.0} s left  ·  {}", job.frame, job.total, left, job.encoder.codec)).font(theme::mono(11.0)).color(theme::MUTED));
-            ui.add_space(16.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::widgets::dialog_button(ui, "Cancel", false).clicked() {
-                    cancel = true;
-                }
-            });
+            result = crate::export_ui::export_form(ui, form, &mut self.settings.render, &comp);
         });
-        if cancel {
-            self.actions.push(Action::CancelExport);
+        let Some(result) = result else { return };
+        let form = self.export_form.take().expect("form");
+        if matches!(result, crate::export_ui::FormResult::Cancel) {
+            return;
+        }
+        if let Some(id) = editing {
+            let mut q = self.queue.lock();
+            if let Some(item) = q.items.iter_mut().find(|i| i.id == id && i.status != km_core::queue::Status::Rendering) {
+                item.settings = form.settings;
+                item.preset = form.preset;
+                item.output = form.output;
+                item.status = km_core::queue::Status::Queued;
+            }
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        self.settings.render.last = form.settings.clone();
+        self.settings.render.last_preset = form.preset.clone();
+        let name = format!("{} · {}", doc.title().trim_end_matches(&format!(".{}", file::EXT)), comp.name);
+        let item = km_core::queue::QueueItem::new(name, comp, doc.project.media.clone(), form.output, form.preset, form.settings);
+        self.queue.lock().add(item);
+        // show the queue so the progress is in view
+        if let Some(doc) = &mut self.doc {
+            match doc.dock.find_tab(&Tab::Queue) {
+                Some(at) => {
+                    let _ = doc.dock.set_active_tab(at);
+                }
+                None => doc.dock.push_to_focused_leaf(Tab::Queue),
+            }
+        }
+        if matches!(result, crate::export_ui::FormResult::Render) {
+            self.queue.lock().start();
+        } else {
+            self.toast(ctx, "Added to the Render Queue", ToastKind::Info);
+        }
+    }
+
+    /// Batch: add other projects' active comps with the last export settings.
+    fn queue_add_projects(&mut self, ctx: &egui::Context) {
+        let Some(paths) = rfd::FileDialog::new().add_filter("Khaos Motion project", &[file::EXT]).pick_files() else { return };
+        let r = &self.settings.render;
+        let mut settings = r.last.clone();
+        settings.fix();
+        let preset = if r.last_preset.is_empty() { km_core::export::builtin_presets()[0].name.clone() } else { r.last_preset.clone() };
+        let mut added = 0;
+        for path in paths {
+            match file::load(&path) {
+                Ok(project) => {
+                    let comp = project.comp().clone();
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let dir = r.output_dir.clone().or_else(|| path.parent().map(PathBuf::from)).unwrap_or_default();
+                    let output = crate::export_ui::output_for(&dir, &stem, &settings);
+                    self.queue.lock().add(km_core::queue::QueueItem::new(format!("{stem} · {}", comp.name), comp, project.media.clone(), output, preset.clone(), settings.clone()));
+                    added += 1;
+                }
+                Err(e) => self.banners.push(format!("Couldn't add {}: {e}", file_name(&path))),
+            }
+        }
+        if added > 0 {
+            self.toast(ctx, format!("Added {added} project{} to the Render Queue", if added == 1 { "" } else { "s" }), ToastKind::Info);
+        }
+    }
+
+    /// Render Queue: progress, finished renders, scheduled start.
+    fn pump_queue(&mut self, ctx: &egui::Context, rs: Option<&eframe::egui_wgpu::RenderState>) {
+        let r = &self.settings.render;
+        for e in self.queue.sync(rs, &r.webhook_url, r.notify_progress) {
+            match e {
+                crate::queue::Event::Finished { name, output, secs, encoder } => self.toast(ctx, format!("Rendered {name} in {secs:.1} s ({encoder}) → {}", file_name(&output)), ToastKind::Info),
+                crate::queue::Event::Failed { name, error } => self.toast(ctx, format!("Render failed: {name}: {error}"), ToastKind::Error),
+                crate::queue::Event::QueueDone(n) => self.toast(ctx, format!("Render Queue finished ({n} done)"), ToastKind::Info),
+            }
+        }
+        let q = self.queue.lock();
+        if q.running.is_some() || q.active || q.start_at.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 }
@@ -1216,6 +1300,7 @@ impl eframe::App for KhaosApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let rs = frame.wgpu_render_state().cloned();
+        self.render_state.clone_from(&rs);
         if self.gpu.is_none()
             && let Some(rs) = &rs
         {
@@ -1280,7 +1365,7 @@ impl eframe::App for KhaosApp {
         }
 
         self.overlays(&ctx);
-        self.pump_export(&ctx, rs.as_ref());
+        self.pump_queue(&ctx, rs.as_ref());
         self.export_dialog(&ctx);
         for action in std::mem::take(&mut self.actions) {
             self.run(&ctx, action);

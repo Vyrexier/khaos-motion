@@ -29,9 +29,6 @@ pub const R_CARD: u8 = 4;
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
-pub fn display(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("display".into()))
-}
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -176,16 +173,4 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
         .corner_radius(R_CONTROL)
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(ui, |ui| ui.label(egui::RichText::new(text).font(mono(11.0)).color(TEXT2)));
-}
-
-/// White caption with a thick black outline, the KHAOS CLIP sticker look. Used only on user content.
-pub fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32) {
-    let font = display(size);
-    let outline = (size / 9.0).max(2.0);
-    for i in 0..12 {
-        let a = i as f32 / 12.0 * std::f32::consts::TAU;
-        let off = egui::vec2(a.cos(), a.sin()) * outline;
-        painter.text(pos + off, egui::Align2::CENTER_CENTER, text, font.clone(), Color32::BLACK);
-    }
-    painter.text(pos, egui::Align2::CENTER_CENTER, text, font, Color32::WHITE);
 }

@@ -2,11 +2,16 @@
 mod app;
 mod audio;
 mod editor;
+mod export_ui;
+mod flow;
+mod fxgpu;
 mod home;
 mod media;
+mod queue;
 mod render;
 mod settings_ui;
 mod theme;
+mod tracker;
 mod widgets;
 
 pub const LOGO_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/khaos-k.png"));

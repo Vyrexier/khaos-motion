@@ -1,4 +1,5 @@
-//! `.kmo` project files: a zip holding `project.json` + `meta.json`.
+//! `.kmo` project files: a zip holding `project.json` + `meta.json`, and `thumb.png` (the cover
+//! the Home screen shows) when the app could render one.
 //! Saves are atomic (tmp -> fsync -> .bak -> rename) so a crash or power cut never corrupts a file.
 use crate::project::Project;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn encode(project: &Project) -> Result<Vec<u8>, FileError> {
+fn encode(project: &Project, thumb: Option<&[u8]>) -> Result<Vec<u8>, FileError> {
     let mut buf = io::Cursor::new(Vec::new());
     {
         let mut zip = zip::ZipWriter::new(&mut buf);
@@ -62,6 +63,10 @@ fn encode(project: &Project) -> Result<Vec<u8>, FileError> {
         zip.write_all(&serde_json::to_vec_pretty(&meta).map_err(|e| FileError::Corrupt(e.to_string()))?)?;
         zip.start_file("project.json", opts)?;
         zip.write_all(&serde_json::to_vec_pretty(project).map_err(|e| FileError::Corrupt(e.to_string()))?)?;
+        if let Some(png) = thumb {
+            zip.start_file(THUMB, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))?;
+            zip.write_all(png)?;
+        }
         zip.finish()?;
     }
     Ok(buf.into_inner())
@@ -90,9 +95,21 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub fn save(project: &Project, path: &Path) -> Result<(), FileError> {
-    write_atomic(path, &encode(project)?, true)?;
+const THUMB: &str = "thumb.png";
+
+/// Save a project; `thumb` is a PNG cover for the Home screen (optional).
+pub fn save(project: &Project, path: &Path, thumb: Option<&[u8]>) -> Result<(), FileError> {
+    write_atomic(path, &encode(project, thumb)?, true)?;
     Ok(())
+}
+
+/// The cover PNG stored in a project file, if it has one.
+pub fn thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
+    let mut f = zip.by_name(THUMB).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 pub fn load(path: &Path) -> Result<Project, FileError> {
@@ -142,7 +159,7 @@ pub fn autosave_dir() -> PathBuf {
 pub fn autosave(project: &Project) -> Result<PathBuf, FileError> {
     let dir = autosave_dir().join(project.id.to_string());
     let path = dir.join(format!("{}.{EXT}", now_secs()));
-    write_atomic(&path, &encode(project)?, false)?;
+    write_atomic(&path, &encode(project, None)?, false)?;
     let mut all = autosaves_in(&dir);
     while all.len() > AUTOSAVE_KEEP {
         let _ = fs::remove_file(all.remove(0));
@@ -217,8 +234,9 @@ mod tests {
         let path = dir.join("a.kmo");
         let mut p = Project::new("Test", Comp::new("Main", 1080, 1920, 30.0, 5.0));
         p.comp_mut().add_layer(LayerKind::Text { text: "ลุงก๋วยเตี๋ยว".into(), size: 80.0, color: [255; 3] }, "Title");
-        save(&p, &path).unwrap();
-        save(&p, &path).unwrap();
+        save(&p, &path, None).unwrap();
+        save(&p, &path, Some(b"png bytes")).unwrap();
+        assert_eq!(thumbnail(&path).as_deref(), Some(&b"png bytes"[..]));
         assert!(with_suffix(&path, ".bak").exists());
         assert!(!with_suffix(&path, ".tmp").exists());
         assert_eq!(load(&path).unwrap(), p);

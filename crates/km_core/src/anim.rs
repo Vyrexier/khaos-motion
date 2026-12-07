@@ -127,6 +127,20 @@ impl Prop {
         }
     }
 
+    /// Put a keyframe at `t` (updating one already there), even on a static value.
+    pub fn set_key(&mut self, t: f64, v: f64) {
+        if self.keys.is_empty() {
+            self.v = v;
+        }
+        match self.keys.iter_mut().find(|k| (k.t - t).abs() < SAME_TIME) {
+            Some(k) => k.v = v,
+            None => {
+                self.keys.push(Key::new(t, v));
+                self.sort_keys();
+            }
+        }
+    }
+
     pub fn has_key_at(&self, t: f64) -> bool {
         self.keys.iter().any(|k| (k.t - t).abs() < SAME_TIME)
     }

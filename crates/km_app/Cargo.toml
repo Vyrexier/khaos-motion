@@ -21,3 +21,7 @@ serde_json = "1"
 cpal = "0.18"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+# local clock for scheduled renders (already in the dependency tree through wgpu/winit)
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }

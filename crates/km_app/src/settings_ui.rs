@@ -13,16 +13,18 @@ pub enum Page {
     Appearance,
     Timeline,
     Performance,
+    Render,
     Shortcuts,
     Plugins,
     About,
 }
 
-const PAGES: [(Page, &str); 7] = [
+const PAGES: [(Page, &str); 8] = [
     (Page::General, "General"),
     (Page::Appearance, "Appearance"),
     (Page::Timeline, "Timeline"),
     (Page::Performance, "Performance"),
+    (Page::Render, "Render"),
     (Page::Shortcuts, "Shortcuts"),
     (Page::Plugins, "Plugins"),
     (Page::About, "About"),
@@ -63,6 +65,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp) {
                     Page::Appearance => appearance(ui, s),
                     Page::Timeline => timeline(ui, s),
                     Page::Performance => performance(ui, s, total_ram),
+                    Page::Render => render(ui, s),
                     Page::Shortcuts => note(ui, "Editable shortcuts with After Effects and Alight Motion presets arrive in a later phase. Home › Learn lists the current ones"),
                     Page::Plugins => note(ui, "Luau plugins arrive in phase 4"),
                     Page::About => about(ui, &app.audio.device),
@@ -76,6 +79,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp) {
                         Page::Appearance => s.appearance = d.appearance,
                         Page::Timeline => s.timeline = d.timeline,
                         Page::Performance => s.performance = d.performance,
+                        // keep the user's presets: they're not a "setting" to reset by accident
+                        Page::Render => s.render = km_core::settings::Render { presets: std::mem::take(&mut s.render.presets), ..d.render },
                         _ => {}
                     }
                 }
@@ -95,6 +100,59 @@ fn setting(ui: &mut egui::Ui, label: &str, help: &str, control: impl FnOnce(&mut
         control(ui);
     });
     ui.add_space(14.0);
+}
+
+fn render(ui: &mut egui::Ui, s: &mut Settings) {
+    let r = &mut s.render;
+    setting(ui, "Webhook URL", "Gets a JSON message when renders start, progress, finish or fail. Works with Discord and Slack webhooks, or your own server", |ui| {
+        ui.vertical(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut r.webhook_url).hint_text("https://…").desired_width(280.0));
+            ui.horizontal(|ui| {
+                let ok = r.webhook_url.trim().starts_with("http");
+                if ui.add_enabled(ok, egui::Button::new("Send test")).clicked() {
+                    crate::queue::send_webhook(&r.webhook_url, "test", serde_json::json!({}), "Khaos Motion: webhook works");
+                }
+                if !r.webhook_url.trim().is_empty() && !ok {
+                    ui.label(RichText::new("must start with http").font(theme::body(11.0)).color(theme::AMBER));
+                }
+            });
+        });
+    });
+    setting(ui, "Progress messages", "Also send one every 10%", |ui| {
+        ui.checkbox(&mut r.notify_progress, "");
+    });
+    setting(ui, "Save exports to", "Empty: next to the project file", |ui| {
+        ui.horizontal(|ui| {
+            let shown = r.output_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "Next to the project".into());
+            ui.label(RichText::new(shown).font(theme::body(12.0)).color(TEXT2));
+            if ui.button("Choose…").clicked()
+                && let Some(d) = rfd::FileDialog::new().pick_folder()
+            {
+                r.output_dir = Some(d);
+            }
+            if r.output_dir.is_some() && ui.button("Clear").clicked() {
+                r.output_dir = None;
+            }
+        });
+    });
+    if !r.presets.is_empty() {
+        setting(ui, "Your presets", "Made with Save as preset in the Export dialog", |ui| {
+            ui.vertical(|ui| {
+                let mut remove = None;
+                for (k, p) in r.presets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&p.name).color(TEXT));
+                        if ui.small_button("Delete").clicked() {
+                            remove = Some(k);
+                        }
+                    });
+                }
+                if let Some(k) = remove {
+                    r.presets.remove(k);
+                }
+            });
+        });
+    }
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {

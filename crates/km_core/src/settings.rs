@@ -11,7 +11,25 @@ pub struct Settings {
     pub appearance: Appearance,
     pub timeline: Timeline,
     pub performance: Performance,
+    pub render: Render,
     pub recent: Vec<PathBuf>,
+}
+
+/// Export and Render Queue (Vault: 71 - Export & Render Queue).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Render {
+    /// POSTed a JSON event when a render starts, progresses, finishes or fails (Discord, Slack, …)
+    pub webhook_url: String,
+    /// also send progress every 10%
+    pub notify_progress: bool,
+    /// where new exports go; `None` = next to the project
+    pub output_dir: Option<PathBuf>,
+    /// the settings and preset name last used, for the next export
+    pub last: crate::export::ExportSettings,
+    pub last_preset: String,
+    /// the user's own presets
+    pub presets: Vec<crate::export::Preset>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +81,7 @@ impl Default for Settings {
             appearance: Appearance::default(),
             timeline: Timeline::default(),
             performance: Performance::default(),
+            render: Render::default(),
             recent: Vec::new(),
         }
     }

@@ -119,6 +119,73 @@ pub struct Layer {
     /// `None` plays the source straight from `start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_remap: Option<Prop>,
+    /// AE Audio Levels: left and right channel gain in dB (0 = as recorded), keyframable
+    #[serde(default, skip_serializing_if = "levels_untouched")]
+    pub audio_levels: [Prop; 2],
+    /// comp time where second 0 of the source sits; `None` = at `start`. Set by Split, so the
+    /// second piece starts mid-clip (AE: a layer's start time vs its in point)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<f64>,
+    /// effect stack, top first (Vault: 70 - Effects)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::fx::Effect>,
+    /// AE masks, top first (Vault: 72 - Masks, Pen & Shortcuts)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<crate::path::Mask>,
+    /// move along another layer's mask path
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+    /// text set along one of this layer's own masks (AE Path Options)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_path: Option<TextPath>,
+    /// how frames between the source's frames are made when the layer plays slower (AE Frame Blending)
+    #[serde(default, skip_serializing_if = "FrameBlend::is_off")]
+    pub frame_blend: FrameBlend,
+    /// tracked points (AE Tracker)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<crate::track::Track>,
+}
+
+/// A layer riding a path: `progress` 0..100 % along mask `mask` of layer `layer`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Follow {
+    pub layer: Uuid,
+    pub mask: usize,
+    pub progress: Prop,
+    /// turn with the path (AE Auto-Orient Along Path)
+    pub orient: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextPath {
+    pub mask: usize,
+    /// pixels along the path before the first letter
+    pub margin: Prop,
+}
+
+/// AE Frame Blending: Off, Frame Mix (cross-fade neighbours) or Pixel Motion (optical flow,
+/// made once as a proxy with more frames; `factor` = how many times more).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameBlend {
+    #[default]
+    Off,
+    Mix,
+    Flow { factor: u32 },
+}
+
+impl FrameBlend {
+    pub fn is_off(&self) -> bool {
+        *self == FrameBlend::Off
+    }
+}
+
+fn levels_untouched(l: &[Prop; 2]) -> bool {
+    l.iter().all(|p| p.v == 0.0 && p.keys.is_empty())
+}
+
+/// dB to a linear gain; -96 dB and below is silence.
+pub fn db_to_gain(db: f64) -> f32 {
+    if db <= -96.0 { 0.0 } else { 10f64.powf(db / 20.0) as f32 }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,8 +203,13 @@ impl Layer {
     pub fn source_time(&self, t: f64) -> f64 {
         match &self.time_remap {
             Some(p) => p.value_at(t).max(0.0),
-            None => t - self.start,
+            None => t - self.source_origin.unwrap_or(self.start),
         }
+    }
+
+    /// The layer's own clock: comp time with Frame Lock applied.
+    pub fn local_time(&self, t: f64) -> f64 {
+        crate::fx::lock_time(&self.effects, t)
     }
 
     /// Playback speed at `t` in percent (100 = normal, negative = backwards).
@@ -151,7 +223,7 @@ impl Layer {
     pub fn toggle_time_remap(&mut self) {
         self.time_remap = match self.time_remap {
             Some(_) => None,
-            None => Some(Prop { v: 0.0, keys: vec![Key::new(self.start, 0.0), Key::new(self.end, self.end - self.start)] }),
+            None => Some(Prop { v: 0.0, keys: vec![Key::new(self.start, self.source_time(self.start)), Key::new(self.end, self.source_time(self.end))] }),
         };
     }
 
@@ -164,11 +236,19 @@ impl Layer {
                 k.t += dt;
             }
         }
-        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()).chain(self.time_remap.iter_mut().flat_map(|p| p.keys.iter_mut())) {
+        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()).chain(self.time_remap.iter_mut().flat_map(|p| p.keys.iter_mut())).chain(self.audio_levels.iter_mut().flat_map(|p| p.keys.iter_mut())).chain(self.effects.iter_mut().flat_map(|e| e.params.iter_mut()).flat_map(|p| p.keys.iter_mut()))
+            .chain(self.masks.iter_mut().flat_map(|m| [&mut m.feather, &mut m.opacity, &mut m.expansion]).flat_map(|p| p.keys.iter_mut()))
+            .chain(self.follow.iter_mut().flat_map(|f| f.progress.keys.iter_mut()))
+            .chain(self.text_path.iter_mut().flat_map(|f| f.margin.keys.iter_mut()))
+            .chain(self.tracks.iter_mut().flat_map(|tr| [&mut tr.x, &mut tr.y]).flat_map(|p| p.keys.iter_mut()))
+        {
             k.t += dt;
         }
         for m in &mut self.markers {
             m.t += dt;
+        }
+        if let Some(o) = &mut self.source_origin {
+            *o += dt;
         }
     }
 }
@@ -286,6 +366,27 @@ impl Comp {
         Some(new_id)
     }
 
+    /// Cut a layer in two at `t` (AE: Split Layer, Ctrl Shift D). The new piece goes above the old
+    /// one and plays on from the same point of the source. None if `t` isn't inside the layer.
+    pub fn split_layer(&mut self, id: Uuid, t: f64) -> Option<Uuid> {
+        let i = self.layers.iter().position(|l| l.id == id)?;
+        let frame = 1.0 / self.fps;
+        let l = &mut self.layers[i];
+        if t < l.start + frame * 0.5 || t > l.end - frame * 0.5 {
+            return None;
+        }
+        let mut tail = l.clone();
+        tail.id = Uuid::new_v4();
+        tail.source_origin = Some(l.source_origin.unwrap_or(l.start));
+        tail.start = t;
+        tail.markers.retain(|m| m.t >= t);
+        l.end = t;
+        l.markers.retain(|m| m.t < t);
+        let new_id = tail.id;
+        self.layers.insert(i, tail);
+        Some(new_id)
+    }
+
     /// `up` moves toward the top of the stack (index 0).
     pub fn move_layer(&mut self, id: Uuid, up: bool) {
         let Some(i) = self.layers.iter().position(|l| l.id == id) else { return };
@@ -320,6 +421,14 @@ impl Comp {
             audio_only: false,
             sliders: Vec::new(),
             time_remap: None,
+            audio_levels: Default::default(),
+            source_origin: None,
+            effects: Vec::new(),
+            masks: Vec::new(),
+            follow: None,
+            text_path: None,
+            frame_blend: FrameBlend::Off,
+            tracks: Vec::new(),
         };
         let id = layer.id;
         self.layers.insert(0, layer);
@@ -357,6 +466,9 @@ impl Project {
         }
         if !self.comps.iter().any(|c| c.id == self.active_comp) {
             self.active_comp = self.comps[0].id;
+        }
+        for e in self.comps.iter_mut().flat_map(|c| c.layers.iter_mut()).flat_map(|l| l.effects.iter_mut()) {
+            e.normalize();
         }
     }
 }
@@ -436,5 +548,36 @@ mod tests {
         p.validate();
         assert_eq!(p.comps.len(), 1);
         assert_eq!(p.active_comp, p.comps[0].id);
+    }
+
+    #[test]
+    fn audio_levels_default_off_and_shift_with_the_layer() {
+        let mut c = Comp::new("c", 100, 100, 30.0, 5.0);
+        let id = c.add_layer(LayerKind::Null, "n");
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("audio_levels")); // untouched levels keep old files unchanged
+        let l = c.layers.iter_mut().find(|l| l.id == id).unwrap();
+        l.audio_levels[0].keys.push(Key::new(1.0, -6.0));
+        l.shift_time(0.5);
+        assert_eq!(l.audio_levels[0].keys[0].t, 1.5);
+        assert!((db_to_gain(-6.0) - 0.501).abs() < 1e-3);
+        assert_eq!(db_to_gain(-120.0), 0.0);
+    }
+
+    #[test]
+    fn split_keeps_the_source_running_on() {
+        let mut c = Comp::new("c", 100, 100, 30.0, 10.0);
+        let id = c.add_layer(LayerKind::Null, "clip");
+        c.layers[0].start = 1.0;
+        c.layers[0].end = 5.0;
+        assert!(c.split_layer(id, 0.5).is_none()); // outside the layer
+        let tail = c.split_layer(id, 3.0).unwrap();
+        let (a, b) = (c.layers.iter().find(|l| l.id == id).unwrap(), c.layers.iter().find(|l| l.id == tail).unwrap());
+        assert_eq!((a.start, a.end, b.start, b.end), (1.0, 3.0, 3.0, 5.0));
+        assert_eq!(b.source_time(3.5), 2.5); // the clip goes on from where the cut was
+        assert_eq!(c.layers[0].id, tail); // new piece on top, like AE
+        let mut b2 = b.clone();
+        b2.shift_time(1.0);
+        assert_eq!(b2.source_time(4.5), 2.5);
     }
 }

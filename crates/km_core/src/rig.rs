@@ -52,16 +52,19 @@ impl World {
     }
 }
 
-fn local(comp: &Comp, i: usize, t: f64) -> World {
+fn local(comp: &Comp, i: usize, t: f64, lock: bool) -> World {
     let l = &comp.layers[i];
     let tr = &l.transform;
+    // Frame Lock holds the layer's clock; Wiggle adds to its own transform (children follow)
+    let t = if lock { l.local_time(t) } else { t };
+    let w = crate::fx::wiggle(&l.effects, t);
     // opacity and visibility pass down only from Group parents, like AM groups (AE parents don't)
     World {
-        x: tr.x.value_at(t),
-        y: tr.y.value_at(t),
-        rot: tr.rotation.value_at(t).to_radians(),
-        scale: tr.scale.value_at(t) / 100.0,
-        opacity: (tr.opacity.value_at(t) / 100.0).clamp(0.0, 1.0),
+        x: tr.x.value_at(t) + w.x,
+        y: tr.y.value_at(t) + w.y,
+        rot: (tr.rotation.value_at(t) + w.rotation).to_radians(),
+        scale: (tr.scale.value_at(t) + w.scale) / 100.0,
+        opacity: ((tr.opacity.value_at(t) + w.opacity) / 100.0).clamp(0.0, 1.0),
         visible: l.visible,
     }
 }
@@ -72,6 +75,32 @@ fn index(comp: &Comp, id: Uuid) -> Option<usize> {
 
 /// World placement of layer `id` at time `t` (walks the parent chain; cycles are cut).
 pub fn world(comp: &Comp, id: Uuid, t: f64) -> Option<World> {
+    world_with(comp, id, t, true)
+}
+
+/// `world` without the layer's own Frame Lock: the in-between times Blur drop blurs across.
+pub fn world_unlocked(comp: &Comp, id: Uuid, t: f64) -> Option<World> {
+    world_with(comp, id, t, false)
+}
+
+/// Where a layer riding `f` is at `t`: a point on the other layer's mask path in comp space,
+/// and the path's direction there.
+pub fn follow_point(comp: &Comp, f: &crate::project::Follow, t: f64) -> Option<(f64, f64, f64)> {
+    let src = comp.layers.iter().find(|l| l.id == f.layer)?;
+    let mask = src.masks.get(f.mask)?;
+    // the path layer's own placement, without its own follow (no chains of riders)
+    let sw = world_inner(comp, f.layer, t, true, false)?;
+    let pts: Vec<[f64; 2]> = mask.path.flatten().into_iter().map(|p| { let (x, y) = sw.to_world(p[0], p[1]); [x, y] }).collect();
+    let len = crate::path::length(&pts);
+    let (p, angle) = crate::path::point_at(&pts, len * (f.progress.value_at(t) / 100.0).clamp(0.0, 1.0))?;
+    Some((p[0], p[1], angle))
+}
+
+fn world_with(comp: &Comp, id: Uuid, t: f64, lock_self: bool) -> Option<World> {
+    world_inner(comp, id, t, lock_self, true)
+}
+
+fn world_inner(comp: &Comp, id: Uuid, t: f64, lock_self: bool, ride: bool) -> Option<World> {
     let mut chain = Vec::new();
     let mut cur = Some(id);
     while let Some(c) = cur {
@@ -84,13 +113,25 @@ pub fn world(comp: &Comp, id: Uuid, t: f64) -> Option<World> {
     }
     let mut w = World::IDENTITY;
     for (n, &i) in chain.iter().enumerate().rev() {
-        let mut l = local(comp, i, t);
         let is_self = n == 0;
+        let mut l = local(comp, i, t, lock_self || !is_self);
         if !is_self && !matches!(comp.layers[i].kind, LayerKind::Group) {
             l.opacity = 1.0;
             l.visible = true;
         }
         w = w.then(&l);
+    }
+    // riding a path: the path decides where the layer is (and its turn, when it orients)
+    if ride
+        && let Some(f) = comp.layers.iter().find(|l| l.id == id).and_then(|l| l.follow.as_ref())
+        && f.layer != id
+        && let Some((x, y, angle)) = follow_point(comp, f, t)
+    {
+        w.x = x;
+        w.y = y;
+        if f.orient {
+            w.rot += angle;
+        }
     }
     Some(w)
 }

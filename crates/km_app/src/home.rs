@@ -1,7 +1,7 @@
 //! Home screen (Vault: 24 - Screen Home) and the New project dialog (25).
 use crate::app::{Action, HomeNav, KhaosApp, NewProjectForm, file_name};
 use crate::theme::{self, BG, BRAND_LINE, DEEP, LINE, MUTED, R_CARD, R_CONTROL, RAISED, TEXT, TEXT2};
-use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Align2, Color32, Frame, Margin, RichText, Sense, Stroke, StrokeKind, vec2};
 use km_core::project::PRESETS;
 use std::path::PathBuf;
 
@@ -223,14 +223,6 @@ fn preset_card(ui: &mut egui::Ui, name: &str, size: &str, aspect: Option<(f32, f
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Tone for a thumbnail, stable per name. Muted, so the caption carries it.
-fn tone(name: &str) -> Color32 {
-    const TONES: [[u8; 3]; 5] = [[0x2B, 0x21, 0x1B], [0x1B, 0x2A, 0x31], [0x23, 0x1F, 0x31], [0x2D, 0x29, 0x18], [0x1C, 0x29, 0x1E]];
-    let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let [r, g, b] = TONES[(h % 5) as usize];
-    Color32::from_rgb(r, g, b)
-}
-
 fn ago(path: &PathBuf) -> Option<String> {
     let secs = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?.as_secs();
     Some(match secs {
@@ -251,14 +243,28 @@ fn recent_card(ui: &mut egui::Ui, app: &mut KhaosApp, path: &PathBuf, rise: f32)
     let rect = crate::widgets::scaled(slot.translate(vec2(0.0, rise - lift)), press);
     let thumb = egui::Rect::from_min_size(rect.min, vec2(168.0, 299.0));
     let p = ui.painter();
-    p.rect_filled(thumb, R_CARD, tone(&name));
-    p.rect_filled(
-        egui::Rect::from_min_max(thumb.left_bottom() - vec2(0.0, 112.0), thumb.right_bottom()),
-        CornerRadius { nw: 0, ne: 0, sw: R_CARD, se: R_CARD },
-        Color32::from_black_alpha(56),
-    );
-    let short: String = name.split_whitespace().take(2).collect::<Vec<_>>().join(" ").to_uppercase();
-    theme::caption(p, thumb.center(), &short, 22.0);
+    match cover(ui.ctx(), path) {
+        // cover saved in the project: fill the card, cropped to its shape
+        Some(tex) => {
+            let [w, h] = tex.resolution().map(|v| v as f32);
+            let (cw, ch) = (thumb.width() / thumb.height(), w / h);
+            let uv = if ch > cw {
+                let k = cw / ch;
+                egui::Rect::from_min_max(egui::pos2((1.0 - k) / 2.0, 0.0), egui::pos2((1.0 + k) / 2.0, 1.0))
+            } else {
+                let k = ch / cw;
+                egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - k) / 2.0), egui::pos2(1.0, (1.0 + k) / 2.0))
+            };
+            egui::Image::new(&tex).uv(uv).corner_radius(R_CARD).paint_at(ui, thumb);
+        }
+        // no cover yet (saved before covers existed, or never rendered): say so with a picture icon
+        None => {
+            p.rect_filled(thumb, R_CARD, theme::RAISED);
+            no_picture_icon(p, thumb.center() - vec2(0.0, 10.0), TEXT2);
+            p.text(thumb.center() + vec2(0.0, 26.0), Align2::CENTER_CENTER, "No preview", theme::body(12.0), MUTED);
+            p.text(thumb.center() + vec2(0.0, 44.0), Align2::CENTER_CENTER, "save once to make one", theme::body(11.0), MUTED);
+        }
+    }
     let border = if resp.hovered() { Color32::from_white_alpha(60) } else { LINE };
     p.rect_stroke(thumb, R_CARD, Stroke::new(1.0, border), StrokeKind::Inside);
     if missing {
@@ -285,6 +291,35 @@ fn recent_card(ui: &mut egui::Ui, app: &mut KhaosApp, path: &PathBuf, rise: f32)
             app.actions.push(Action::RemoveRecent(path.clone()));
         }
     });
+}
+
+/// A project's cover texture, read once from its file and kept until the file changes.
+fn cover(ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureHandle> {
+    type Covers = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Option<egui::TextureHandle>)>;
+    let id = egui::Id::unique("project_covers");
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some((m, tex)) = ctx.data(|d| d.get_temp::<Covers>(id)).and_then(|c| c.get(path).cloned())
+        && m == modified
+    {
+        return tex;
+    }
+    let tex = km_core::file::thumbnail(path).and_then(|png| image::load_from_memory(&png).ok()).map(|img| {
+        let img = img.to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        ctx.load_texture(format!("cover {}", path.display()), egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Covers>(id).insert(path.clone(), (modified, tex.clone())));
+    tex
+}
+
+/// A framed landscape with a slash: "there is no picture here".
+fn no_picture_icon(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let r = egui::Rect::from_center_size(c, vec2(44.0, 34.0));
+    let s = Stroke::new(1.6, col);
+    p.rect_stroke(r, 3.0, s, StrokeKind::Inside);
+    p.circle_stroke(r.left_top() + vec2(12.0, 11.0), 4.0, s);
+    p.line(vec![r.left_bottom() + vec2(4.0, -5.0), r.center() + vec2(-2.0, 2.0), r.center() + vec2(5.0, 8.0), r.right_center() + vec2(-8.0, 0.0), r.right_bottom() + vec2(-4.0, -5.0)], s);
+    p.line_segment([r.left_top() + vec2(-4.0, -4.0), r.right_bottom() + vec2(4.0, 4.0)], Stroke::new(2.0, col));
 }
 
 fn projects_page(ui: &mut egui::Ui, app: &mut KhaosApp) {
@@ -337,10 +372,11 @@ pub fn empty(ui: &mut egui::Ui, title: &str, text: &str) {
     ui.label(RichText::new(text).color(MUTED));
 }
 
-pub fn new_project_form(ui: &mut egui::Ui, form: &mut NewProjectForm, close: &mut bool, create: &mut Option<NewProjectForm>) {
+/// New project, and (same fields) Composition settings for the open comp.
+pub fn new_project_form(ui: &mut egui::Ui, form: &mut NewProjectForm, title: &str, close: &mut bool, create: &mut Option<NewProjectForm>) {
     use crate::widgets::{dialog_button, hot_value};
     ui.set_width(440.0);
-    ui.label(RichText::new("New project").font(theme::medium(13.0)).color(TEXT));
+    ui.label(RichText::new(title).font(theme::medium(13.0)).color(TEXT));
     ui.add_space(12.0);
     let label = |ui: &mut egui::Ui, text: &str| {
         let (r, _) = ui.allocate_exact_size(vec2(96.0, 20.0), Sense::hover());

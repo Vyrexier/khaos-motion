@@ -109,7 +109,7 @@ impl VideoStream {
     pub fn open(path: &Path, start: f64, size: [u32; 2], fps: f64) -> Result<Self, String> {
         let mut child = tool("ffmpeg")
             .ok_or("FFmpeg not found")?
-            .args(["-hide_banner", "-loglevel", "error", "-hwaccel", "auto", "-ss"])
+            .args(["-hide_banner", "-loglevel", "error", "-ss"])
             .arg(format!("{start:.4}"))
             .arg("-i")
             .arg(path)
@@ -143,18 +143,21 @@ impl VideoStream {
         self.start + n as f64 / self.fps
     }
 
-    /// Advance to the frame for `t`. `wait` blocks briefly for it (scrubbing); during playback
-    /// it takes whatever has arrived. Returns true if a new frame became current.
+    /// Advance to the frame for `t`, waiting for the decoder if it has not delivered it yet, so the
+    /// picture always belongs to the playhead (AE never shows a playhead ahead of its picture).
+    /// Returns true if a new frame became current.
     /// Returns None when `t` is outside what this stream can deliver (caller reopens it).
-    pub fn seek_forward(&mut self, t: f64, wait: bool) -> Option<bool> {
+    pub fn seek_forward(&mut self, t: f64) -> Option<bool> {
         let frame = 1.0 / self.fps;
-        if t + frame * 0.5 < self.start || t > self.time_of(self.next) + 1.0 {
+        // backwards means before the frame on screen, not just before where the stream began:
+        // a loop back to the work-area start used to keep showing the last frame
+        let shown = self.current.as_ref().map_or(self.start, |(ct, _)| *ct);
+        if t + frame * 0.5 < shown || t > self.time_of(self.next) + 1.0 {
             return None; // backwards, or too far ahead to decode through
         }
         let mut changed = false;
         while self.time_of(self.next) <= t + frame * 0.5 {
-            let timeout = if wait { Duration::from_millis(400) } else { Duration::from_millis(0) };
-            match self.frames.recv_timeout(timeout) {
+            match self.frames.recv_timeout(Duration::from_millis(400)) {
                 Ok(buf) => {
                     self.current = Some((self.time_of(self.next), buf));
                     self.next += 1;
@@ -175,50 +178,61 @@ impl Drop for VideoStream {
     }
 }
 
-/// Encoder process for export: raw RGBA frames in, MP4 out.
+/// Encoder process for export: raw RGBA frames in, the chosen format out.
 pub struct Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
-    pub codec: &'static str,
+    pub codec: String,
 }
 
-/// NVENC when the GPU and driver support it, otherwise Windows Media Foundation, otherwise OpenH264.
-fn pick_codec() -> &'static str {
-    for codec in ["h264_nvenc", "h264_mf", "libopenh264"] {
-        let ok = tool("ffmpeg").is_some_and(|mut c| {
-            c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1", "-c:v", codec, "-f", "null", "-"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
-        if ok {
-            return codec;
-        }
+/// Can this machine run `encoder`? (NVENC needs an NVIDIA GPU, Media Foundation a Windows codec.)
+/// Checked once per encoder with a tiny test encode, then remembered.
+pub fn encoder_works(encoder: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(ok) = seen.lock().ok().and_then(|m| m.get(encoder).copied()) {
+        return ok;
     }
-    "libopenh264"
+    let pix = if encoder == "png" { "rgb24" } else if encoder == "prores_ks" { "yuv422p10le" } else { "yuv420p" };
+    let ok = tool("ffmpeg").is_some_and(|mut c| {
+        c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1", "-pix_fmt", pix, "-c:v", encoder, "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if let Ok(mut m) = seen.lock() {
+        m.insert(encoder.to_owned(), ok);
+    }
+    ok
 }
 
 impl Encoder {
-    pub fn start(out: &Path, size: [u32; 2], fps: f64, sound: Option<&Path>) -> Result<Self, String> {
-        let codec = pick_codec();
-        let quality: &[&str] = match codec {
-            "h264_nvenc" => &["-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"],
-            "h264_mf" => &["-b:v", "16M"],
-            _ => &["-b:v", "16M"],
-        };
+    /// Start FFmpeg for `settings`: frames come in at `input` size (the comp), sound as a WAV.
+    pub fn start(out: &Path, input: [u32; 2], fps: f64, sound: Option<&Path>, settings: &km_core::export::ExportSettings, out_size: [u32; 2]) -> Result<Self, String> {
+        let encoders = settings.codec.encoders(settings.gpu_encode);
+        let codec = encoders
+            .iter()
+            .find(|e| encoder_works(e))
+            .ok_or_else(|| format!("no {} encoder works on this computer (tried {})", settings.codec.label(), encoders.join(", ")))?
+            .to_string();
+        if let Some(dir) = out.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let sound = sound.filter(|_| settings.audio && settings.container != km_core::export::Container::PngSequence);
         let mut child = tool("ffmpeg")
             .ok_or("FFmpeg not found")?
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
-            .arg(format!("{}x{}", size[0], size[1]))
+            .arg(format!("{}x{}", input[0], input[1]))
             .arg("-r")
             .arg(format!("{fps}"))
             .args(["-i", "pipe:0"])
             .args(sound.map(|p| vec!["-i".into(), p.as_os_str().to_owned()]).unwrap_or_default())
-            .args(["-c:v", codec])
-            .args(quality)
-            .args(if sound.is_some() { &["-c:a", "aac", "-b:a", "192k", "-shortest"][..] } else { &[][..] })
-            .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+            .args(settings.video_args(&codec, out_size))
+            .args(if sound.is_some() { settings.audio_args() } else { vec!["-an".into()] })
+            .args(if sound.is_some() { &["-shortest"][..] } else { &[][..] })
             .arg(out)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
