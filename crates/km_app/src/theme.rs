@@ -1,0 +1,191 @@
+//! Design tokens (Vault: 40 - UI Kit). Every panel takes colors and fonts from here, never its own.
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
+use km_core::settings::{Settings, UiAnimation};
+use std::sync::Arc;
+
+pub const DEEP: Color32 = Color32::from_rgb(0x0F, 0x0F, 0x10);
+pub const BG: Color32 = Color32::from_rgb(0x14, 0x14, 0x15);
+pub const PANEL: Color32 = Color32::from_rgb(0x19, 0x19, 0x1B);
+pub const RAISED: Color32 = Color32::from_rgb(0x23, 0x23, 0x25);
+pub const RAISED2: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x2D);
+pub const LINE: Color32 = Color32::from_rgba_premultiplied(19, 19, 19, 20); // #EDEDED at 8%
+pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xED, 0xED);
+pub const TEXT2: Color32 = Color32::from_rgb(0xA1, 0xA1, 0xA6);
+pub const MUTED: Color32 = Color32::from_rgb(0x85, 0x85, 0x8B);
+/// KHAOS CLIP channel blue: fills with white text
+pub const BRAND: Color32 = Color32::from_rgb(0x1C, 0x4F, 0xFD);
+/// lines, curves, keyframes on dark
+pub const BRAND_LINE: Color32 = Color32::from_rgb(0x5B, 0x7B, 0xFF);
+/// text on dark
+pub const BRAND_TEXT: Color32 = Color32::from_rgb(0x9D, 0xB0, 0xFF);
+pub const SELECTED: Color32 = Color32::from_rgb(0x1A, 0x21, 0x40);
+pub const AMBER: Color32 = Color32::from_rgb(0xE8, 0xC4, 0x7A);
+pub const AMBER_BG: Color32 = Color32::from_rgb(0x21, 0x1D, 0x14);
+pub const RED: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+
+pub const R_CONTROL: u8 = 3;
+pub const R_CARD: u8 = 4;
+
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+pub fn display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
+}
+pub fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+pub fn body(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+/// Display face used for text layers on the GPU (same as the caption style).
+pub const DISPLAY_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/BricolageGrotesque-ExtraBold.ttf"));
+
+macro_rules! font {
+    ($file:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/", $file))
+    };
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+    };
+    add("bricolage", font!("BricolageGrotesque-Regular.ttf"));
+    add("bricolage-medium", font!("BricolageGrotesque-Medium.ttf"));
+    add("bricolage-xbold", font!("BricolageGrotesque-ExtraBold.ttf"));
+    add("geist-mono", font!("GeistMono-Regular.ttf"));
+    add("noto-thai", font!("NotoSansThai-Regular.ttf"));
+
+    // Thai is a fallback so user-named things (project names) render; the UI itself is English.
+    let chain = |first: &str| -> Vec<String> { vec![first.into(), "noto-thai".into()] };
+    let builtin_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut prop = chain("bricolage");
+    prop.extend(builtin_prop); // keeps egui's emoji/symbol fallbacks for ▶ ◆ etc.
+    let fallbacks = prop[1..].to_vec();
+    let with = |mut v: Vec<String>| {
+        v.extend(fallbacks.clone());
+        v
+    };
+    fonts.families.insert(FontFamily::Proportional, prop.clone());
+    fonts.families.insert(FontFamily::Name("medium".into()), with(vec!["bricolage-medium".into()]));
+    fonts.families.insert(FontFamily::Name("display".into()), with(vec!["bricolage-xbold".into()]));
+    fonts.families.insert(FontFamily::Monospace, with(vec!["geist-mono".into()]));
+    ctx.set_fonts(fonts);
+}
+
+pub fn animation_time(settings: &Settings) -> f32 {
+    match settings.appearance.animation {
+        UiAnimation::On => 0.12 / settings.appearance.animation_speed,
+        UiAnimation::Reduced => 0.05,
+        UiAnimation::Off => 0.0,
+    }
+}
+
+pub fn apply(ctx: &egui::Context, settings: &Settings) {
+    let anim = animation_time(settings);
+    ctx.all_styles_mut(|s| {
+        s.animation_time = anim;
+        s.interaction.selectable_labels = false; // an app, not a document: labels are not selectable text
+        s.text_styles = [
+            (TextStyle::Small, body(11.0)),
+            (TextStyle::Body, body(13.0)),
+            (TextStyle::Button, body(13.0)),
+            (TextStyle::Heading, medium(22.0)),
+            (TextStyle::Monospace, mono(12.0)),
+        ]
+        .into();
+        s.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.interact_size.y = 28.0;
+        s.spacing.slider_rail_height = 3.0;
+        s.spacing.slider_width = 180.0;
+
+        let v = &mut s.visuals;
+        *v = egui::Visuals::dark();
+        v.panel_fill = PANEL;
+        v.window_fill = PANEL;
+        v.extreme_bg_color = DEEP;
+        v.faint_bg_color = RAISED;
+        v.hyperlink_color = BRAND_TEXT;
+        v.window_stroke = Stroke::new(1.0, LINE);
+        v.window_corner_radius = CornerRadius::same(R_CARD);
+        v.menu_corner_radius = CornerRadius::same(R_CARD);
+        v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(90) };
+        v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(80) };
+        v.selection.bg_fill = SELECTED;
+        v.selection.stroke = Stroke::new(1.0, BRAND_TEXT);
+        v.override_text_color = None;
+        v.handle_shape = egui::style::HandleShape::Circle;
+
+        let w = &mut v.widgets;
+        let r = CornerRadius::same(R_CONTROL);
+        w.noninteractive.bg_fill = PANEL;
+        w.noninteractive.weak_bg_fill = PANEL;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT2);
+        w.inactive.bg_fill = RAISED;
+        w.inactive.weak_bg_fill = RAISED;
+        w.inactive.bg_stroke = Stroke::new(1.0, LINE);
+        w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.hovered.bg_fill = RAISED2;
+        w.hovered.weak_bg_fill = RAISED2;
+        w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_white_alpha(28));
+        w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        w.active.bg_fill = Color32::from_rgb(0x31, 0x31, 0x35);
+        w.active.weak_bg_fill = Color32::from_rgb(0x31, 0x31, 0x35);
+        w.active.bg_stroke = Stroke::new(1.0, BRAND_LINE);
+        w.active.fg_stroke = Stroke::new(1.0, TEXT);
+        w.open = w.hovered;
+        for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            wv.corner_radius = r;
+            wv.expansion = 0.0;
+        }
+    });
+    let motion = if settings.appearance.animation == UiAnimation::On { settings.appearance.animation_speed } else { 0.0 };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("km_motion"), motion));
+    ctx.set_zoom_factor(settings.appearance.ui_scale);
+}
+
+/// Primary action: brand fill, white text.
+pub fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(Color32::WHITE).font(medium(13.0)))
+        .fill(BRAND)
+        .stroke(Stroke::NONE)
+        .corner_radius(R_CONTROL)
+}
+
+/// Quiet segmented-control button.
+pub fn segment(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
+    let (fill, color) = if on { (RAISED2, TEXT) } else { (Color32::TRANSPARENT, MUTED) };
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(color))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(R_CONTROL)
+            .min_size(egui::vec2(0.0, 26.0)),
+    )
+}
+
+/// Small keycap like `Ctrl K`.
+pub fn keycap(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
+        .corner_radius(R_CONTROL)
+        .inner_margin(egui::Margin::symmetric(4, 1))
+        .show(ui, |ui| ui.label(egui::RichText::new(text).font(mono(11.0)).color(TEXT2)));
+}
+
+/// White caption with a thick black outline, the KHAOS CLIP sticker look. Used only on user content.
+pub fn caption(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32) {
+    let font = display(size);
+    let outline = (size / 9.0).max(2.0);
+    for i in 0..12 {
+        let a = i as f32 / 12.0 * std::f32::consts::TAU;
+        let off = egui::vec2(a.cos(), a.sin()) * outline;
+        painter.text(pos + off, egui::Align2::CENTER_CENTER, text, font.clone(), Color32::BLACK);
+    }
+    painter.text(pos, egui::Align2::CENTER_CENTER, text, font, Color32::WHITE);
+}

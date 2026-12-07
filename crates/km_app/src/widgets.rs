@@ -1,0 +1,608 @@
+//! Small editor widgets modelled on After Effects (Vault: 61 - After Effects Reference).
+use crate::theme::{self, BRAND, DEEP, LINE, MUTED, R_CONTROL, TEXT, TEXT2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2, pos2, vec2};
+
+pub const ROW: f32 = 20.0;
+const HOT: Color32 = Color32::from_rgb(0x6E, 0x8D, 0xFF);
+
+#[derive(Clone, Default)]
+struct HotEdit {
+    text: String,
+    /// first frame of editing: select all so typing replaces the value, like AE
+    fresh: bool,
+}
+
+/// AE "hot text": a blue number without a box. Drag sideways to scrub (Shift ×10, Ctrl ÷10),
+/// click to type (simple math like `1080/2` works), Esc cancels. Returns true when the value changed.
+pub fn hot_value(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, value: &mut f64, speed: f64, decimals: usize, suffix: &str) -> bool {
+    let id = egui::Id::unique((ui.scope_id(), salt)); // scoped per panel: Properties and Timeline show the same value
+    let editing: Option<HotEdit> = ui.data(|d| d.get_temp(id));
+    if let Some(mut edit) = editing {
+        let out = egui::TextEdit::singleline(&mut edit.text)
+            .font(theme::mono(12.0))
+            .desired_width(56.0)
+            .margin(vec2(2.0, 0.0))
+            .background_color(DEEP)
+            .show(ui);
+        let resp = out.response;
+        resp.request_focus();
+        if edit.fresh {
+            edit.fresh = false;
+            let mut state = out.state;
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(edit.text.chars().count()));
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), resp.id);
+        }
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut changed = false;
+        if enter || (resp.lost_focus() && !esc) {
+            if let Some(v) = eval(&edit.text) {
+                *value = v;
+                changed = true;
+            }
+            ui.data_mut(|d| d.remove::<HotEdit>(id));
+        } else if esc {
+            ui.data_mut(|d| d.remove::<HotEdit>(id));
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, edit));
+        }
+        return changed;
+    }
+
+    let text = format!("{:.*}{}", decimals, value, suffix);
+    let galley = ui.painter().layout_no_wrap(text, theme::mono(12.0), HOT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x, ROW), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let y = rect.center().y - galley.size().y / 2.0;
+    let hovered = resp.hovered() || resp.dragged();
+    ui.painter().galley(pos2(rect.min.x, y), galley, HOT);
+    if hovered {
+        let uy = rect.center().y + 7.0;
+        ui.painter().extend(Shape::dashed_line(&[pos2(rect.min.x, uy), pos2(rect.max.x, uy)], Stroke::new(1.0, HOT), 2.0, 2.0));
+    }
+    if resp.clicked_by(egui::PointerButton::Primary) { // not keyboard Enter, which would reopen the field right after committing
+        ui.data_mut(|d| d.insert_temp(id, HotEdit { text: format!("{:.*}", decimals, value), fresh: true }));
+    }
+    if resp.dragged() {
+        let dx = resp.drag_delta().x as f64;
+        let m = ui.input(|i| i.modifiers);
+        let mul = if m.shift { 10.0 } else if m.ctrl { 0.1 } else { 1.0 };
+        if dx != 0.0 {
+            *value += dx * speed * mul;
+            return true;
+        }
+    }
+    false
+}
+
+/// `+ - * /` with left-to-right precedence for `*` and `/`; enough for typed field math.
+fn eval(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    let mut total = 0.0;
+    let mut sign = 1.0;
+    for term in split_keep(&s, &['+', '-']) {
+        match term.as_str() {
+            "+" => sign = 1.0,
+            "-" => sign = -sign,
+            t if !t.trim().is_empty() => {
+                let mut acc: Option<f64> = None;
+                let mut op = '*';
+                for part in split_keep(t, &['*', '/']) {
+                    match part.as_str() {
+                        "*" | "/" => op = part.chars().next()?,
+                        p => {
+                            let v: f64 = p.trim().parse().ok()?;
+                            acc = Some(match (acc, op) {
+                                (None, _) => v,
+                                (Some(a), '*') => a * v,
+                                (Some(a), _) => a / v,
+                            });
+                        }
+                    }
+                }
+                total += sign * acc?;
+                sign = 1.0;
+            }
+            _ => {}
+        }
+    }
+    total.is_finite().then_some(total)
+}
+
+fn split_keep(s: &str, ops: &[char]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if ops.contains(&c) {
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.push(c.to_string());
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// AE stopwatch icon: blue when the property is animated.
+pub fn stopwatch(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, ROW), Sense::click());
+    let c = rect.center() + vec2(0.0, 1.0);
+    let col = if active { HOT } else if resp.hovered() { TEXT } else { MUTED };
+    let p = ui.painter();
+    p.circle_stroke(c, 5.0, Stroke::new(1.2, col));
+    p.line_segment([c + vec2(0.0, -5.0), c + vec2(0.0, -7.5)], Stroke::new(1.5, col));
+    p.line_segment([c, c + vec2(2.5, -2.5)], Stroke::new(1.2, col));
+    resp.on_hover_text(if active { "Stop animating (removes all keyframes)" } else { "Animate this property" })
+}
+
+pub enum KeyNav {
+    None,
+    Prev,
+    Toggle,
+    Next,
+}
+
+/// `◀ ◆ ▶` keyframe navigator; the middle diamond is filled when a key sits at the current time.
+pub fn key_nav(ui: &mut egui::Ui, animated: bool, on_key: bool, has_prev: bool, has_next: bool) -> KeyNav {
+    let (rect, _) = ui.allocate_exact_size(vec2(36.0, ROW), Sense::hover());
+    let mut out = KeyNav::None;
+    let cells = [(rect.min.x + 6.0, 0), (rect.center().x, 1), (rect.max.x - 6.0, 2)];
+    for (x, i) in cells {
+        let c = pos2(x, rect.center().y);
+        let hit = Rect::from_center_size(c, vec2(12.0, ROW));
+        let resp = ui.interact(hit, egui::Id::unique(("keynav", rect.min.x as i32, rect.min.y as i32, i)), Sense::click());
+        let enabled = match i {
+            0 => has_prev,
+            2 => has_next,
+            _ => animated,
+        };
+        let col = if !enabled { Color32::from_white_alpha(30) } else if resp.hovered() { TEXT } else { TEXT2 };
+        let p = ui.painter();
+        match i {
+            0 => {
+                p.add(Shape::convex_polygon(vec![c + vec2(2.5, -3.5), c + vec2(2.5, 3.5), c + vec2(-2.5, 0.0)], col, Stroke::NONE));
+            }
+            2 => {
+                p.add(Shape::convex_polygon(vec![c + vec2(-2.5, -3.5), c + vec2(-2.5, 3.5), c + vec2(2.5, 0.0)], col, Stroke::NONE));
+            }
+            _ => {
+                if animated {
+                    let fill = if on_key { HOT } else { Color32::TRANSPARENT };
+                    diamond(p, c, 4.0, fill, Stroke::new(1.0, if on_key { HOT } else { col }));
+                }
+            }
+        }
+        if enabled && resp.clicked() {
+            out = match i {
+                0 => KeyNav::Prev,
+                2 => KeyNav::Next,
+                _ => KeyNav::Toggle,
+            };
+        }
+    }
+    out
+}
+
+pub fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, stroke: Stroke) {
+    p.add(Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, stroke));
+}
+
+/// Twirl arrow (▸ / ▾).
+pub fn twirl(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, ROW), Sense::click());
+    let c = rect.center();
+    let col = if resp.hovered() { TEXT } else { TEXT2 };
+    // the arrow swings open on a spring instead of snapping
+    let angle = spring(ui.ctx(), resp.id.with("turn"), if open { std::f32::consts::FRAC_PI_2 } else { 0.0 });
+    let (s, co) = angle.sin_cos();
+    let rot = |v: Vec2| c + vec2(v.x * co - v.y * s, v.x * s + v.y * co);
+    let pts = vec![rot(vec2(-1.5, -3.5)), rot(vec2(-1.5, 3.5)), rot(vec2(2.5, 0.0))];
+    ui.painter().add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    resp
+}
+
+/// Square icon button with a painted icon; `on` shows the pressed state.
+pub fn icon_button(ui: &mut egui::Ui, on: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
+    let (slot, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let k = spring(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.82 } else { 1.0 });
+    let rect = scaled(slot, k);
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, R_CONTROL, Color32::from_rgb(0x1A, 0x21, 0x40));
+    } else if resp.hovered() {
+        p.rect_filled(rect, R_CONTROL, theme::RAISED);
+    }
+    let col = if on { HOT } else if resp.hovered() { TEXT } else { TEXT2 };
+    paint(p, rect.shrink(6.0), col);
+    resp.on_hover_text(tip)
+}
+
+/// Dialog buttons: equal width, primary filled with the brand blue, secondary as an outline.
+pub fn dialog_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
+    let (slot, resp) = ui.allocate_exact_size(vec2(88.0, 26.0), Sense::click());
+    let k = spring(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 });
+    let rect = scaled(slot, k);
+    let p = ui.painter();
+    let r = R_CONTROL as f32;
+    if primary {
+        let fill = if resp.hovered() { Color32::from_rgb(0x3A, 0x66, 0xFF) } else { BRAND };
+        p.rect_filled(rect, r, fill);
+        p.text(rect.center(), Align2::CENTER_CENTER, label, theme::medium(12.0), Color32::WHITE);
+    } else {
+        let stroke = if resp.hovered() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(60) };
+        p.rect_stroke(rect, r, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        p.text(rect.center(), Align2::CENTER_CENTER, label, theme::medium(12.0), TEXT);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Thin panel header row like AE's "Layer Transform      Reset".
+pub fn header(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, text, theme::medium(12.0), TEXT2);
+    ui.painter().hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, LINE));
+}
+
+/// Layer label colors (AE-style), muted to sit on the dark ramp.
+pub const LABELS: [Color32; 6] = [
+    Color32::from_rgb(0xA8, 0x4B, 0x4B),
+    Color32::from_rgb(0xA8, 0x8E, 0x45),
+    Color32::from_rgb(0x4A, 0x6E, 0xB8),
+    Color32::from_rgb(0x4E, 0x91, 0x6B),
+    Color32::from_rgb(0x84, 0x5E, 0xA8),
+    Color32::from_rgb(0x4E, 0x8E, 0x9A),
+];
+
+/// Slim slider: a 2 px rail filled in blue up to a small round knob, then the value as hot text
+/// (drag or click to type). Clicking the rail rounds to `step`.
+pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, step: f64, decimals: usize, suffix: &str) -> bool {
+    let (lo, hi) = (*range.start(), *range.end());
+    let (rect, resp) = ui.allocate_exact_size(vec2(170.0, ROW), Sense::click_and_drag());
+    let rail = Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 2.0));
+    let mut changed = false;
+    if (resp.dragged() || resp.clicked())
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let f = ((p.x - rail.min.x) / rail.width()).clamp(0.0, 1.0) as f64;
+        let v = (((lo + f * (hi - lo)) / step).round() * step).clamp(lo, hi);
+        if (v - *value).abs() > 1e-9 {
+            *value = v;
+            changed = true;
+        }
+    }
+    let x = rail.min.x + (((*value - lo) / (hi - lo)).clamp(0.0, 1.0) as f32) * rail.width();
+    let p = ui.painter();
+    p.rect_filled(rail, 1.0, LINE);
+    p.rect_filled(rail.with_max_x(x), 1.0, theme::BRAND_LINE);
+    let active = resp.hovered() || resp.dragged();
+    p.circle_filled(pos2(x, rail.center().y), if active { 6.0 } else { 5.0 }, TEXT);
+    let mut v = *value;
+    if hot_value(ui, ("slider", resp.id), &mut v, (hi - lo) / 300.0, decimals, suffix) {
+        *value = v.clamp(lo, hi);
+        changed = true;
+    }
+    changed
+}
+
+pub fn hot_color() -> Color32 {
+    HOT
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::eval;
+
+    #[test]
+    fn typed_math() {
+        assert_eq!(eval("1080/2"), Some(540.0));
+        assert_eq!(eval("10 + 2*3"), Some(16.0));
+        assert_eq!(eval("-5"), Some(-5.0));
+        assert_eq!(eval("100 - 25"), Some(75.0));
+        assert_eq!(eval("1,5"), Some(1.5));
+        assert_eq!(eval("abc"), None);
+        assert_eq!(eval("1/0"), None);
+    }
+}
+
+// ---------------------------------------------------------------- color picker
+
+/// sRGB → HSV (h, s, v all 0..1). Plain sRGB HSV like AE's picker, not egui's linear one.
+pub fn rgb_to_hsv([r, g, b]: [u8; 3]) -> [f32; 3] {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    [h, if max == 0.0 { 0.0 } else { d / max }, max]
+}
+
+pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [u8; 3] {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - (h6 % 2.0 - 1.0).abs());
+    let (r, g, b) = match h6 as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [r, g, b].map(|u| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+#[derive(Clone)]
+struct PickerState {
+    hsv: [f32; 3],
+    hex: String,
+}
+
+/// Swatch that opens a compact picker: saturation/brightness square, hue strip, hex and R G B.
+/// No emoji, no copy buttons; drag anywhere in the square or strip. Returns true on change.
+pub fn color_button(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, color: &mut [u8; 3]) -> bool {
+    let id = egui::Id::unique((ui.scope_id(), salt));
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 16.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, rgb(*color));
+    p.rect_stroke(rect, 2.0, Stroke::new(1.0, Color32::from_white_alpha(if resp.hovered() { 90 } else { 40 })), egui::StrokeKind::Inside);
+    let mut state: Option<PickerState> = ui.data(|d| d.get_temp(id));
+    if resp.clicked() {
+        state = match state {
+            Some(_) => None,
+            None => Some(PickerState { hsv: rgb_to_hsv(*color), hex: hex_of(*color) }),
+        };
+    }
+    let Some(mut st) = state else {
+        ui.data_mut(|d| d.remove::<PickerState>(id));
+        return false;
+    };
+    let mut changed = false;
+    let area = egui::Area::new(id.with("popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+                .corner_radius(theme::R_CARD)
+                .inner_margin(10)
+                .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(110) })
+                .show(ui, |ui| {
+                    let size = vec2(200.0, 140.0);
+                    // saturation (x) / brightness (y) square, drawn as a fine mesh
+                    let (sq, sq_resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                    let mut mesh = egui::Mesh::default();
+                    let n = 24;
+                    for j in 0..=n {
+                        for i in 0..=n {
+                            let (s, v) = (i as f32 / n as f32, 1.0 - j as f32 / n as f32);
+                            let pos = sq.min + vec2(sq.width() * i as f32 / n as f32, sq.height() * j as f32 / n as f32);
+                            mesh.colored_vertex(pos, rgb(hsv_to_rgb([st.hsv[0], s, v])));
+                        }
+                    }
+                    for j in 0..n {
+                        for i in 0..n {
+                            let a = j * (n + 1) + i;
+                            mesh.add_triangle(a, a + 1, a + n + 1);
+                            mesh.add_triangle(a + 1, a + n + 2, a + n + 1);
+                        }
+                    }
+                    ui.painter().add(mesh);
+                    if let Some(pos) = sq_resp.interact_pointer_pos().filter(|_| sq_resp.is_pointer_button_down_on()) {
+                        st.hsv[1] = ((pos.x - sq.min.x) / sq.width()).clamp(0.0, 1.0);
+                        st.hsv[2] = 1.0 - ((pos.y - sq.min.y) / sq.height()).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    let knob = sq.min + vec2(st.hsv[1] * sq.width(), (1.0 - st.hsv[2]) * sq.height());
+                    ui.painter().circle_stroke(knob, 5.0, Stroke::new(2.0, Color32::WHITE));
+                    ui.painter().circle_stroke(knob, 6.5, Stroke::new(1.0, Color32::from_black_alpha(120)));
+
+                    ui.add_space(8.0);
+                    let (strip, strip_resp) = ui.allocate_exact_size(vec2(size.x, 10.0), Sense::click_and_drag());
+                    let mut hue = egui::Mesh::default();
+                    let n = 36;
+                    for i in 0..=n {
+                        let t = i as f32 / n as f32;
+                        let c = rgb(hsv_to_rgb([t, 1.0, 1.0]));
+                        hue.colored_vertex(pos2(strip.min.x + strip.width() * t, strip.min.y), c);
+                        hue.colored_vertex(pos2(strip.min.x + strip.width() * t, strip.max.y), c);
+                    }
+                    for i in 0..n {
+                        let a = (i * 2) as u32;
+                        hue.add_triangle(a, a + 1, a + 2);
+                        hue.add_triangle(a + 1, a + 3, a + 2);
+                    }
+                    ui.painter().add(hue);
+                    if let Some(pos) = strip_resp.interact_pointer_pos().filter(|_| strip_resp.is_pointer_button_down_on()) {
+                        st.hsv[0] = ((pos.x - strip.min.x) / strip.width()).clamp(0.0, 0.9999);
+                        changed = true;
+                    }
+                    let hx = strip.min.x + st.hsv[0] * strip.width();
+                    ui.painter().rect_stroke(Rect::from_center_size(pos2(hx, strip.center().y), vec2(5.0, 14.0)), 1.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Middle);
+
+                    if changed {
+                        *color = hsv_to_rgb(st.hsv);
+                        st.hex = hex_of(*color);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Hex").font(theme::body(11.0)).color(MUTED));
+                        let hex = ui.add(egui::TextEdit::singleline(&mut st.hex).font(theme::mono(12.0)).desired_width(68.0).char_limit(7));
+                        if hex.changed()
+                            && let Some(c) = parse_hex(&st.hex)
+                        {
+                            *color = c;
+                            st.hsv = rgb_to_hsv(c);
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        let mut rgbv = color.map(|c| c as f64);
+                        for (k, label) in ["R", "G", "B"].iter().enumerate() {
+                            ui.label(RichText::new(*label).font(theme::body(11.0)).color(MUTED));
+                            if hot_value(ui, ("rgb", k), &mut rgbv[k], 1.0, 0, "") {
+                                color[k] = rgbv[k].round().clamp(0.0, 255.0) as u8;
+                                st.hsv = rgb_to_hsv(*color);
+                                st.hex = hex_of(*color);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+        });
+    // click outside closes it (the swatch click itself toggles above)
+    let clicked_outside = ui.input(|i| i.pointer.any_pressed())
+        && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos) && !rect.contains(pos));
+    if clicked_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.data_mut(|d| d.remove::<PickerState>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, st));
+    }
+    changed
+}
+
+fn hex_of(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    #[test]
+    fn hsv_roundtrip_and_hex() {
+        for c in [[0, 0, 0], [255, 255, 255], [28, 79, 253], [255, 0, 0], [12, 200, 90], [128, 128, 128]] {
+            assert_eq!(hsv_to_rgb(rgb_to_hsv(c)), c);
+        }
+        assert_eq!(parse_hex("#1C4FFD"), Some([28, 79, 253]));
+        assert_eq!(hex_of([28, 79, 253]), "#1C4FFD");
+        assert_eq!(parse_hex("12"), None);
+    }
+}
+
+// ---------------------------------------------------------------- motion
+
+/// Spring speed from Settings › App animation (0 = no springs: Reduced or Off).
+pub fn motion(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::NULL.with("km_motion"))).unwrap_or(1.0)
+}
+
+/// Underdamped spring toward `target`: overshoots a little and settles, which reads as playful
+/// without being slow. Interruptible every frame; with motion off it jumps straight to the target.
+pub fn spring(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    let m = motion(ctx);
+    if m == 0.0 {
+        return target;
+    }
+    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0) * m;
+    let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
+    let (k, c) = (520.0, 24.0);
+    // two half steps keep it stable at low frame rates
+    for _ in 0..2 {
+        let a = k * (target - x) - c * v;
+        v += a * dt * 0.5;
+        x += v * dt * 0.5;
+    }
+    if (x - target).abs() < 1e-3 && v.abs() < 1e-2 {
+        x = target;
+        v = 0.0;
+    } else {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (x, v)));
+    x
+}
+
+/// Ease that overshoots slightly before settling (for things arriving on screen).
+pub fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let (c1, c3) = (1.70158, 2.70158);
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
+/// Rect scaled about its center (press squash, pop-in).
+pub fn scaled(r: Rect, k: f32) -> Rect {
+    Rect::from_center_size(r.center(), r.size() * k)
+}
+
+/// Hover lift (px) and press squash (scale) for a clickable card, both on springs.
+pub fn card_motion(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
+    let ctx = ui.ctx();
+    let lift = spring(ctx, resp.id.with("lift"), if resp.hovered() { 4.0 } else { 0.0 });
+    let press = spring(ctx, resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.95 } else { 1.0 });
+    (lift, press)
+}
+
+/// Eye (layer visible): an almond outline with a pupil; crossed out when hidden.
+pub fn eye_icon(p: &egui::Painter, r: Rect, c: Color32, open: bool) {
+    let c = if open { c } else { Color32::from_white_alpha(70) };
+    let ctr = r.center();
+    let (w, h) = (r.width() * 0.5 + 1.0, r.height() * 0.34);
+    let lid = |sign: f32| -> Vec<Pos2> {
+        (0..=12)
+            .map(|i| {
+                let t = i as f32 / 12.0;
+                let x = -w + 2.0 * w * t;
+                let y = sign * h * (1.0 - (x / w).powi(2));
+                ctr + vec2(x, y)
+            })
+            .collect()
+    };
+    p.add(Shape::line(lid(-1.0), Stroke::new(1.1, c)));
+    p.add(Shape::line(lid(1.0), Stroke::new(1.1, c)));
+    if open {
+        p.circle_filled(ctr, 1.9, c);
+    } else {
+        p.line_segment([ctr + vec2(-w, h + 1.0), ctr + vec2(w, -h - 1.0)], Stroke::new(1.1, c));
+    }
+}
+
+/// Speaker (layer sound on/off): a speaker cone with sound waves, or with an x when muted.
+pub fn speaker_icon(p: &egui::Painter, r: Rect, c: Color32, on: bool) {
+    let c = if on { c } else { Color32::from_white_alpha(70) };
+    let ctr = r.center() - vec2(2.0, 0.0);
+    let body = vec![ctr + vec2(-4.0, -1.6), ctr + vec2(-1.5, -1.6), ctr + vec2(1.5, -4.0), ctr + vec2(1.5, 4.0), ctr + vec2(-1.5, 1.6), ctr + vec2(-4.0, 1.6)];
+    p.add(Shape::convex_polygon(body, c, Stroke::NONE));
+    if on {
+        for (rad, n) in [(3.2f32, 6), (5.6, 8)] {
+            let arc: Vec<Pos2> = (0..=n).map(|i| {
+                let a = -0.8 + 1.6 * i as f32 / n as f32;
+                ctr + vec2(2.2 + rad * a.cos(), rad * a.sin())
+            }).collect();
+            p.add(Shape::line(arc, Stroke::new(1.0, c)));
+        }
+    } else {
+        let x = ctr + vec2(5.0, 0.0);
+        p.line_segment([x + vec2(-2.0, -2.0), x + vec2(2.0, 2.0)], Stroke::new(1.1, c));
+        p.line_segment([x + vec2(2.0, -2.0), x + vec2(-2.0, 2.0)], Stroke::new(1.1, c));
+    }
+}

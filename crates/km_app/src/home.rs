@@ -1,0 +1,416 @@
+//! Home screen (Vault: 24 - Screen Home) and the New project dialog (25).
+use crate::app::{Action, HomeNav, KhaosApp, NewProjectForm, file_name};
+use crate::theme::{self, BG, BRAND_LINE, DEEP, LINE, MUTED, R_CARD, R_CONTROL, RAISED, TEXT, TEXT2};
+use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, vec2};
+use km_core::project::PRESETS;
+use std::path::PathBuf;
+
+pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    egui::Panel::left("home_nav")
+        .exact_size(240.0)
+        .resizable(false)
+        .frame(Frame::new().fill(DEEP).inner_margin(Margin::symmetric(12, 16)).stroke(Stroke::new(1.0, LINE)))
+        .show(ui, |ui| nav(ui, app));
+
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(BG).inner_margin(Margin { left: 32, right: 32, top: 24, bottom: 24 }))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                banners(ui, app);
+                match app.home_nav {
+                    HomeNav::Home => home_page(ui, app),
+                    HomeNav::Projects => projects_page(ui, app),
+                    HomeNav::Templates => empty(ui, "Templates", "Ready-made projects arrive in a later phase"),
+                    HomeNav::Plugins => empty(ui, "Plugins", "Luau plugins arrive in phase 4. Plugin folders will be listed here"),
+                    HomeNav::Learn => learn_page(ui),
+                }
+            });
+        });
+}
+
+fn nav(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.add(egui::Image::new((app.logo.id(), vec2(28.0, 28.0))).corner_radius(R_CONTROL));
+        ui.label(RichText::new("Khaos Motion").font(theme::medium(17.0)).color(TEXT));
+    });
+    ui.add_space(24.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (nav, label) in [
+        (HomeNav::Home, "Home"),
+        (HomeNav::Projects, "Projects"),
+        (HomeNav::Templates, "Templates"),
+        (HomeNav::Plugins, "Plugins"),
+        (HomeNav::Learn, "Learn"),
+    ] {
+        if nav_item(ui, label, app.home_nav == nav).clicked() {
+            app.home_nav = nav;
+        }
+    }
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        ui.label(RichText::new(format!("v{} · open source", km_core::APP_VERSION)).font(theme::mono(11.0)).color(MUTED));
+        ui.add_space(8.0);
+        if nav_item(ui, "Donate", false).on_hover_text(format!("Support Khaos Motion: {}", km_core::DONATE_URL)).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(km_core::DONATE_URL));
+        }
+        if nav_item(ui, "Settings", false).clicked() {
+            app.actions.push(Action::OpenSettings);
+        }
+    });
+}
+
+pub fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let p = ui.painter();
+    if active || resp.hovered() {
+        p.rect_filled(rect, R_CONTROL, RAISED);
+    }
+    if active {
+        p.rect_filled(egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, theme::BRAND);
+    }
+    let color = if active { TEXT } else { TEXT2 };
+    p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, label, theme::body(14.0), color);
+    resp
+}
+
+fn banners(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    let mut dismiss = None;
+    for (i, text) in app.banners.iter().enumerate() {
+        Frame::new()
+            .fill(theme::AMBER_BG)
+            .stroke(Stroke::new(1.0, theme::AMBER.gamma_multiply(0.2)))
+            .corner_radius(R_CARD)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    let c = r.center();
+                    ui.painter().add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -6.0), c + vec2(6.5, 5.0), c + vec2(-6.5, 5.0)], Color32::TRANSPARENT, Stroke::new(1.3, theme::AMBER)));
+                    ui.painter().vline(c.x, c.y - 2.0..=c.y + 1.5, Stroke::new(1.3, theme::AMBER));
+                    ui.label(RichText::new(text).color(theme::AMBER));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("×").color(theme::AMBER)).frame(false)).on_hover_text("Dismiss").clicked() {
+                            dismiss = Some(i);
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+    }
+    if let Some(i) = dismiss {
+        app.banners.remove(i);
+    }
+    if !app.banners.is_empty() {
+        ui.add_space(8.0);
+    }
+}
+
+fn home_page(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("New project").font(theme::medium(28.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::keycap(ui, "Ctrl N");
+            ui.add(egui::TextEdit::singleline(&mut app.search).hint_text("Search").desired_width(220.0));
+        });
+    });
+    ui.add_space(20.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+        for (i, p) in PRESETS.into_iter().enumerate() {
+            let size = format!("{} × {}", p.width, p.height);
+            let (a, rise) = stagger(ui, app, i);
+            if ui.scope(|ui| { ui.multiply_opacity(a); preset_card(ui, p.name, &size, Some((p.width as f32, p.height as f32)), rise) }).inner.clicked() {
+                let name = app.untitled_name();
+                app.actions.push(Action::NewProject { name, width: p.width, height: p.height });
+            }
+        }
+        let (a, rise) = stagger(ui, app, PRESETS.len());
+        if ui.scope(|ui| { ui.multiply_opacity(a); preset_card(ui, "Custom", "any size, any fps", None, rise) }).inner.clicked() {
+            app.actions.push(Action::OpenNewProjectDialog);
+        }
+    });
+    ui.add_space(16.0);
+
+    let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let stroke = Stroke::new(1.0, if hovering_files { BRAND_LINE } else { Color32::from_white_alpha(40) });
+    let r = rect.shrink(0.5);
+    for (a, b) in [(r.left_top(), r.right_top()), (r.right_top(), r.right_bottom()), (r.right_bottom(), r.left_bottom()), (r.left_bottom(), r.left_top())] {
+        ui.painter().extend(egui::Shape::dashed_line(&[a, b], stroke, 6.0, 4.0));
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Drop a video, image or .kmo file anywhere to start",
+        theme::body(14.0),
+        if hovering_files { theme::BRAND_TEXT } else { TEXT2 },
+    );
+    ui.add_space(28.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Recent").font(theme::medium(18.0)).color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Open file").clicked() {
+                app.actions.push(Action::OpenDialog);
+            }
+        });
+    });
+    ui.add_space(12.0);
+    let recent = filtered_recent(app);
+    if recent.is_empty() {
+        ui.label(RichText::new(if app.search.is_empty() { "Projects you save show up here" } else { "No project matches that search" }).color(MUTED));
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
+        for (i, path) in recent.into_iter().enumerate() {
+            let (a, rise) = stagger(ui, app, 6 + i);
+            ui.scope(|ui| {
+                ui.multiply_opacity(a);
+                recent_card(ui, app, &path, rise);
+            });
+        }
+    });
+}
+
+/// Cards pop in one after another (45 ms apart) when Home appears: fade plus a rise that
+/// overshoots a touch. Returns (opacity, y offset). Off when app animation is off.
+fn stagger(ui: &egui::Ui, app: &KhaosApp, i: usize) -> (f32, f32) {
+    use km_core::settings::UiAnimation;
+    if app.settings.appearance.animation != UiAnimation::On {
+        return (1.0, 0.0);
+    }
+    let speed = app.settings.appearance.animation_speed as f64;
+    let t = ((ui.input(|inp| inp.time) - app.screen_since - i as f64 * 0.045 / speed) / (0.38 / speed)) as f32;
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    (crate::app::ease_out(t * 1.6), (1.0 - crate::widgets::ease_out_back(t)) * 22.0)
+}
+
+fn filtered_recent(app: &KhaosApp) -> Vec<PathBuf> {
+    let q = app.search.to_lowercase();
+    app.settings.recent.iter().filter(|p| q.is_empty() || file_name(p).to_lowercase().contains(&q)).cloned().collect()
+}
+
+fn preset_card(ui: &mut egui::Ui, name: &str, size: &str, aspect: Option<(f32, f32)>, rise: f32) -> egui::Response {
+    let (slot, resp) = ui.allocate_exact_size(vec2(168.0, 152.0), Sense::click());
+    let (lift, press) = crate::widgets::card_motion(ui, &resp);
+    let rect = crate::widgets::scaled(slot.translate(vec2(0.0, rise - lift)), press);
+    let p = ui.painter();
+    if lift > 0.5 {
+        p.rect_filled(slot.translate(vec2(0.0, 6.0)).shrink(6.0), R_CARD, Color32::from_black_alpha((lift * 18.0) as u8));
+    }
+    let fill = if resp.hovered() { RAISED } else { theme::PANEL };
+    p.rect(rect, R_CARD, fill, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let shape_center = rect.center_top() + vec2(0.0, 56.0);
+    match aspect {
+        Some((w, h)) => {
+            let s = 72.0 / w.max(h);
+            let shape = egui::Rect::from_center_size(shape_center, vec2(w * s, h * s));
+            p.rect(shape, R_CONTROL, RAISED, Stroke::new(1.5, Color32::from_white_alpha(80)), StrokeKind::Inside);
+        }
+        None => {
+            let shape = egui::Rect::from_center_size(shape_center, vec2(60.0, 60.0));
+            p.rect_stroke(shape, R_CONTROL, Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
+            p.text(shape.center(), Align2::CENTER_CENTER, "+", theme::body(24.0), TEXT2);
+        }
+    }
+    p.text(rect.center_bottom() - vec2(0.0, 38.0), Align2::CENTER_CENTER, name, theme::medium(15.0), TEXT);
+    p.text(rect.center_bottom() - vec2(0.0, 18.0), Align2::CENTER_CENTER, size, theme::mono(11.0), MUTED);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Tone for a thumbnail, stable per name. Muted, so the caption carries it.
+fn tone(name: &str) -> Color32 {
+    const TONES: [[u8; 3]; 5] = [[0x2B, 0x21, 0x1B], [0x1B, 0x2A, 0x31], [0x23, 0x1F, 0x31], [0x2D, 0x29, 0x18], [0x1C, 0x29, 0x1E]];
+    let h = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let [r, g, b] = TONES[(h % 5) as usize];
+    Color32::from_rgb(r, g, b)
+}
+
+fn ago(path: &PathBuf) -> Option<String> {
+    let secs = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?.as_secs();
+    Some(match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} hours ago", secs / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} days ago", secs / 86_400),
+    })
+}
+
+fn recent_card(ui: &mut egui::Ui, app: &mut KhaosApp, path: &PathBuf, rise: f32) {
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let when = ago(path);
+    let missing = when.is_none();
+    let (slot, resp) = ui.allocate_exact_size(vec2(168.0, 299.0 + 44.0), Sense::click());
+    let (lift, press) = crate::widgets::card_motion(ui, &resp);
+    let rect = crate::widgets::scaled(slot.translate(vec2(0.0, rise - lift)), press);
+    let thumb = egui::Rect::from_min_size(rect.min, vec2(168.0, 299.0));
+    let p = ui.painter();
+    p.rect_filled(thumb, R_CARD, tone(&name));
+    p.rect_filled(
+        egui::Rect::from_min_max(thumb.left_bottom() - vec2(0.0, 112.0), thumb.right_bottom()),
+        CornerRadius { nw: 0, ne: 0, sw: R_CARD, se: R_CARD },
+        Color32::from_black_alpha(56),
+    );
+    let short: String = name.split_whitespace().take(2).collect::<Vec<_>>().join(" ").to_uppercase();
+    theme::caption(p, thumb.center(), &short, 22.0);
+    let border = if resp.hovered() { Color32::from_white_alpha(60) } else { LINE };
+    p.rect_stroke(thumb, R_CARD, Stroke::new(1.0, border), StrokeKind::Inside);
+    if missing {
+        p.rect_filled(thumb, R_CARD, Color32::from_black_alpha(140));
+        p.text(thumb.center_bottom() - vec2(0.0, 20.0), Align2::CENTER_CENTER, "File not found", theme::body(12.0), theme::AMBER);
+    }
+    let galley = p.layout(name.clone(), theme::medium(14.0), if missing { MUTED } else { TEXT }, 168.0);
+    p.galley(thumb.left_bottom() + vec2(0.0, 8.0), galley, TEXT);
+    p.text(thumb.left_bottom() + vec2(0.0, 30.0), Align2::LEFT_TOP, when.unwrap_or_else(|| "moved or deleted".into()), theme::body(12.0), MUTED);
+
+    let resp = resp.on_hover_text(path.display().to_string());
+    if resp.clicked() {
+        if missing {
+            app.actions.push(Action::RemoveRecent(path.clone()));
+        } else {
+            app.actions.push(Action::Open(path.clone()));
+        }
+    }
+    resp.context_menu(|ui| {
+        if !missing && ui.button("Open").clicked() {
+            app.actions.push(Action::Open(path.clone()));
+        }
+        if ui.button("Remove from list").clicked() {
+            app.actions.push(Action::RemoveRecent(path.clone()));
+        }
+    });
+}
+
+fn projects_page(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    ui.label(RichText::new("Projects").font(theme::medium(28.0)).color(TEXT));
+    ui.add_space(16.0);
+    if app.settings.recent.is_empty() {
+        ui.label(RichText::new("No saved projects yet").color(MUTED));
+    }
+    for path in app.settings.recent.clone() {
+        let row = ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            ui.label(RichText::new(file_name(&path)).color(TEXT));
+            ui.label(RichText::new(path.parent().map(|d| d.display().to_string()).unwrap_or_default()).font(theme::mono(11.0)).color(MUTED));
+        });
+        if row.response.interact(Sense::click()).clicked() {
+            app.actions.push(Action::Open(path));
+        }
+    }
+}
+
+fn learn_page(ui: &mut egui::Ui) {
+    ui.label(RichText::new("Shortcuts").font(theme::medium(28.0)).color(TEXT));
+    ui.add_space(16.0);
+    egui::Grid::new("keys").spacing(vec2(24.0, 10.0)).show(ui, |ui| {
+        for (keys, what) in [
+            ("Ctrl N", "New project"),
+            ("Ctrl O", "Open project"),
+            ("Ctrl S", "Save"),
+            ("Ctrl Shift S", "Save as"),
+            ("Ctrl I", "Import media"),
+            ("Ctrl Z", "Undo"),
+            ("Ctrl D", "Duplicate layer"),
+            ("Del", "Delete layer"),
+            ("Ctrl wheel or = / -", "Zoom the timeline"),
+            ("Wheel / middle drag", "Zoom / move the composition view"),
+            ("Ctrl Shift Z", "Redo"),
+            ("Space", "Play and pause"),
+            ("Ctrl ,", "Settings"),
+        ] {
+            theme::keycap(ui, keys);
+            ui.label(RichText::new(what).color(TEXT2));
+            ui.end_row();
+        }
+    });
+}
+
+pub fn empty(ui: &mut egui::Ui, title: &str, text: &str) {
+    ui.label(RichText::new(title).font(theme::medium(28.0)).color(TEXT));
+    ui.add_space(12.0);
+    ui.label(RichText::new(text).color(MUTED));
+}
+
+pub fn new_project_form(ui: &mut egui::Ui, form: &mut NewProjectForm, close: &mut bool, create: &mut Option<NewProjectForm>) {
+    use crate::widgets::{dialog_button, hot_value};
+    ui.set_width(440.0);
+    ui.label(RichText::new("New project").font(theme::medium(13.0)).color(TEXT));
+    ui.add_space(12.0);
+    let label = |ui: &mut egui::Ui, text: &str| {
+        let (r, _) = ui.allocate_exact_size(vec2(96.0, 20.0), Sense::hover());
+        ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, theme::body(12.0), TEXT2);
+    };
+    egui::Grid::new("np").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+        label(ui, "Name:");
+        ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(280.0).font(theme::body(12.0)));
+        ui.end_row();
+
+        label(ui, "Preset:");
+        let current = PRESETS.iter().find(|p| p.width == form.width && p.height == form.height).map(|p| p.name).unwrap_or("Custom");
+        egui::ComboBox::from_id_salt("preset").selected_text(RichText::new(current).font(theme::body(12.0))).width(280.0).show_ui(ui, |ui| {
+            for p in PRESETS {
+                if ui.selectable_label(current == p.name, p.name).clicked() {
+                    form.width = p.width;
+                    form.height = p.height;
+                }
+            }
+        });
+        ui.end_row();
+
+        let (mut w, mut h) = (form.width as f64, form.height as f64);
+        label(ui, "Width:");
+        if hot_value(ui, "np_w", &mut w, 2.0, 0, " px") {
+            form.width = w.clamp(16.0, 8192.0) as u32;
+        }
+        ui.end_row();
+        label(ui, "Height:");
+        if hot_value(ui, "np_h", &mut h, 2.0, 0, " px") {
+            form.height = h.clamp(16.0, 8192.0) as u32;
+        }
+        ui.end_row();
+
+        label(ui, "Frame rate:");
+        ui.horizontal(|ui| {
+            if hot_value(ui, "np_fps", &mut form.fps, 0.1, 2, " fps") {
+                form.fps = form.fps.clamp(1.0, 240.0);
+            }
+            ui.add_space(12.0);
+            for fps in [24.0, 25.0, 30.0, 60.0] {
+                if theme::segment(ui, form.fps == fps, &format!("{fps}")).clicked() {
+                    form.fps = fps;
+                }
+            }
+        });
+        ui.end_row();
+
+        label(ui, "Duration:");
+        if hot_value(ui, "np_dur", &mut form.duration, 0.1, 2, " s") {
+            form.duration = form.duration.clamp(0.1, 3600.0);
+        }
+        ui.end_row();
+
+        label(ui, "Background:");
+        crate::widgets::color_button(ui, "np_bg", &mut form.background);
+        ui.end_row();
+    });
+    ui.add_space(8.0);
+    let note = if form.width % 2 == 1 || form.height % 2 == 1 { "Odd sizes are rounded up to even numbers, which video encoders need" } else { "Drag a blue number sideways to change it, or click it to type" };
+    ui.label(RichText::new(note).font(theme::body(11.0)).color(MUTED));
+    ui.add_space(16.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let can = !form.name.trim().is_empty();
+        if (dialog_button(ui, "OK", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))) && can {
+            *create = Some(form.clone());
+        }
+        if dialog_button(ui, "Cancel", false).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *close = true;
+        }
+    });
+}

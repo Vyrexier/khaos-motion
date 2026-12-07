@@ -1,0 +1,36 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app;
+mod audio;
+mod editor;
+mod home;
+mod media;
+mod render;
+mod settings_ui;
+mod theme;
+mod widgets;
+
+pub const LOGO_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/khaos-k.png"));
+
+fn main() -> eframe::Result {
+    // Prefer Direct3D 12 on the discrete GPU unless the user overrides it (WGPU_BACKEND / WGPU_POWER_PREF)
+    for (k, v) in [("WGPU_BACKEND", if cfg!(windows) { "dx12" } else { "primary" }), ("WGPU_POWER_PREF", "high")] {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: set once at startup, before any other thread exists
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    let icon = image::load_from_memory(LOGO_PNG).expect("logo png").to_rgba8();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Khaos Motion")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1024.0, 640.0])
+            .with_drag_and_drop(true)
+            .with_maximized(true)
+            .with_decorations(false) // one title bar, drawn by the app (app::title_bar)
+            .with_icon(egui::IconData { width: icon.width(), height: icon.height(), rgba: icon.into_raw() }),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native("Khaos Motion", options, Box::new(|cc| Ok(Box::new(app::KhaosApp::new(cc)))))
+}

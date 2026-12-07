@@ -1,0 +1,1297 @@
+//! App state, actions and everything that touches files. Screens only push `Action`s.
+use crate::{editor, home, settings_ui, theme};
+use egui::{Color32, RichText};
+use km_core::file::{self, Lock, SessionMarker};
+use km_core::project::{Comp, LayerKind, MediaKind, Project};
+use km_core::settings::{Settings, UiAnimation};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Editor,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HomeNav {
+    Home,
+    Projects,
+    Templates,
+    Plugins,
+    Learn,
+}
+
+#[derive(Clone)]
+pub struct NewProjectForm {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration: f64,
+    pub background: [u8; 3],
+}
+
+#[derive(Clone)]
+pub enum Action {
+    NewProject { name: String, width: u32, height: u32 },
+    OpenNewProjectDialog,
+    CreateProject(NewProjectForm),
+    OpenDialog,
+    Open(PathBuf),
+    Save,
+    SaveAs,
+    CloseProject,
+    Quit,
+    /// Run the inner action without the unsaved-changes check.
+    Force(Box<Action>),
+    SaveAnd(Box<Action>),
+    ImportDialog,
+    DropFiles(Vec<PathBuf>),
+    Undo,
+    Redo,
+    OpenSettings,
+    CloseSettings,
+    RemoveRecent(PathBuf),
+    Recover(PathBuf),
+    DismissRecovery,
+    FirstRunDone,
+    Export,
+    CancelExport,
+}
+
+pub struct ConfirmButton {
+    pub label: String,
+    pub primary: bool,
+    /// shown apart on the left, for the "throw it away" choice
+    pub left: bool,
+    pub action: Option<Action>,
+}
+
+pub struct Confirm {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<ConfirmButton>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ToastKind {
+    Info,
+    Error,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub until: f64,
+    pub undo: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tab {
+    Project,
+    Viewer,
+    Properties,
+    Timeline,
+}
+
+pub struct Doc {
+    pub project: Project,
+    pub path: Option<PathBuf>,
+    pub dirty: bool,
+    pub needs_autosave: bool,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    frame_start: Option<Project>,
+    pending: Option<Project>,
+    _lock: Option<Lock>,
+    /// primary selection: what Properties and the graph show
+    pub selected: Option<Uuid>,
+    /// other selected layers (Ctrl/Shift click, marquee); never contains `selected`
+    pub also: Vec<Uuid>,
+    /// property row shown in the value graph: transform groups first, then the layer's sliders
+    pub graph_prop: usize,
+    pub time: f64,
+    pub playing: bool,
+    pub show_graph: bool,
+    /// timeline view: first visible second and visible length (`None` = whole comp)
+    pub view_start: f64,
+    pub view_len: Option<f64>,
+    /// viewer zoom (`None` = fit) and pan in screen points
+    pub view_zoom: Option<f32>,
+    pub view_pan: egui::Vec2,
+    pub dock: egui_dock::DockState<Tab>,
+    pub preview_res: crate::render::PreviewRes,
+    /// Auto preview level (0 = Full … 3 = Quarter) and frame counters that move it
+    pub auto_level: usize,
+    pub slow_frames: u32,
+    pub fast_frames: u32,
+    /// true while the playhead follows the sound card's clock
+    pub audio_clock: bool,
+    /// sound analysis asked for from a menu, run by the app (it owns the decoded sound)
+    pub audio_request: Option<(AudioTool, Vec<Uuid>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AudioTool {
+    /// AE "Convert Audio to Keyframes": a new layer with the loudness keyed every frame
+    Amplitude,
+    /// markers on the layer at every beat; the value is the sensitivity 0..1
+    Beats(f32),
+}
+
+impl Doc {
+    pub fn new(project: Project, path: Option<PathBuf>, lock: Option<Lock>) -> Self {
+        // splits keep the old node first (left/top) with `fraction` of the space
+        let mut dock = egui_dock::DockState::new(vec![Tab::Project]);
+        let s = dock.main_surface_mut();
+        let [top, _] = s.split_below(egui_dock::NodeIndex::root(), 0.70, vec![Tab::Timeline]);
+        let [_, viewer] = s.split_right(top, 0.17, vec![Tab::Viewer]);
+        s.split_right(viewer, 0.74, vec![Tab::Properties]);
+        let selected = project.comp().layers.first().map(|l| l.id);
+        Doc {
+            project,
+            path,
+            dirty: false,
+            needs_autosave: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            frame_start: None,
+            pending: None,
+            _lock: lock,
+            selected,
+            also: Vec::new(),
+            graph_prop: 0,
+            time: 0.0,
+            playing: false,
+            show_graph: false,
+            view_start: 0.0,
+            view_len: None,
+            view_zoom: None,
+            view_pan: egui::Vec2::ZERO,
+            preview_res: crate::render::PreviewRes::Auto,
+            auto_level: 0,
+            slow_frames: 0,
+            fast_frames: 0,
+            audio_clock: false,
+            audio_request: None,
+            dock,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.{}", self.project.name, file::EXT))
+    }
+
+    // shortcut: undo snapshots the whole project each frame; fine for phase 1 sizes,
+    // switch to command-based undo (Vault 13 - UI Layers, layer 6) when projects get large.
+    pub fn begin_frame(&mut self) {
+        self.frame_start = Some(self.project.clone());
+    }
+
+    /// Groups everything changed during one drag or one text edit into a single undo step.
+    pub fn end_frame(&mut self, interacting: bool, max_steps: usize) {
+        if let Some(before) = self.frame_start.take()
+            && before != self.project
+        {
+            self.pending.get_or_insert(before);
+            self.dirty = true;
+            self.needs_autosave = true;
+        }
+        if !interacting {
+            self.commit(max_steps);
+        }
+    }
+
+    fn commit(&mut self, max_steps: usize) {
+        if let Some(before) = self.pending.take() {
+            self.undo.push(before);
+            if self.undo.len() > max_steps {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    pub fn undo(&mut self, max_steps: usize) -> bool {
+        self.commit(max_steps);
+        let Some(prev) = self.undo.pop() else { return false };
+        self.redo.push(std::mem::replace(&mut self.project, prev));
+        self.after_history();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        self.undo.push(std::mem::replace(&mut self.project, next));
+        self.after_history();
+        true
+    }
+
+    fn after_history(&mut self) {
+        self.dirty = true;
+        self.needs_autosave = true;
+        let comp = self.project.comp();
+        if !self.selected.is_some_and(|id| comp.layers.iter().any(|l| l.id == id)) {
+            self.selected = comp.layers.first().map(|l| l.id);
+        }
+    }
+
+    pub fn select_only(&mut self, id: Option<Uuid>) {
+        self.selected = id;
+        self.also.clear();
+    }
+
+    pub fn is_selected(&self, id: Uuid) -> bool {
+        self.selected == Some(id) || self.also.contains(&id)
+    }
+
+    /// Every selected layer, primary first, in stack order after that; drops ids that no longer exist.
+    pub fn selection(&self) -> Vec<Uuid> {
+        let layers = &self.project.comp().layers;
+        let mut out: Vec<Uuid> = self.selected.into_iter().collect();
+        out.extend(layers.iter().map(|l| l.id).filter(|id| self.also.contains(id)));
+        out.retain(|id| layers.iter().any(|l| l.id == *id));
+        out
+    }
+
+    /// Click with AE modifiers: plain = only this, Ctrl = add/remove, Shift = range in stack order.
+    pub fn click_select(&mut self, id: Uuid, mods: egui::Modifiers) {
+        if mods.command {
+            if self.selected == Some(id) {
+                self.selected = self.also.pop();
+            } else if let Some(i) = self.also.iter().position(|x| *x == id) {
+                self.also.remove(i);
+            } else {
+                if let Some(prev) = self.selected {
+                    self.also.push(prev);
+                }
+                self.selected = Some(id);
+            }
+        } else if mods.shift
+            && let Some(anchor) = self.selected
+        {
+            let ids: Vec<Uuid> = self.project.comp().layers.iter().map(|l| l.id).collect();
+            if let (Some(a), Some(b)) = (ids.iter().position(|x| *x == anchor), ids.iter().position(|x| *x == id)) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                self.also = ids[lo..=hi].iter().copied().filter(|x| *x != anchor).collect();
+            }
+        } else if !self.is_selected(id) {
+            self.select_only(Some(id));
+        } else {
+            // clicking one of several selected layers keeps the group (so it can be dragged) and makes it primary
+            if let Some(prev) = self.selected.replace(id) {
+                self.also.retain(|x| *x != id);
+                self.also.push(prev);
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.pending.is_some()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+pub struct KhaosApp {
+    pub settings: Settings,
+    settings_path: PathBuf,
+    settings_saved: Settings,
+    pub screen: Screen,
+    pub settings_return: Screen,
+    pub settings_page: settings_ui::Page,
+    pub home_nav: HomeNav,
+    pub search: String,
+    pub doc: Option<Doc>,
+    pub new_project: Option<NewProjectForm>,
+    pub confirm: Option<Confirm>,
+    pub toasts: Vec<Toast>,
+    pub banners: Vec<String>,
+    pub logo: egui::TextureHandle,
+    pub total_ram: u64,
+    pub actions: Vec<Action>,
+    last_autosave: f64,
+    last_title: String,
+    _session: SessionMarker,
+    pub gpu: Option<crate::render::Renderer>,
+    pub audio: crate::audio::Audio,
+    export: Option<ExportJob>,
+    /// first frame time, for the intro
+    started: Option<f64>,
+    /// when the current screen appeared, for its fade-in
+    pub screen_since: f64,
+    shown_screen: Option<Screen>,
+}
+
+impl KhaosApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (settings, warning) = Settings::load_from(&Settings::path());
+        theme::install_fonts(&cc.egui_ctx);
+        // Ctrl +/- belongs to the timeline; interface size lives in Settings
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        theme::apply(&cc.egui_ctx, &settings);
+        let img = image::load_from_memory(crate::LOGO_PNG).expect("logo png").to_rgba8();
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let total_ram = sys.total_memory();
+        let (session, crashed) = SessionMarker::start(|pid| sys.process(sysinfo::Pid::from_u32(pid)).is_some());
+        let mut app = KhaosApp {
+            settings_saved: settings.clone(),
+            settings,
+            settings_path: Settings::path(),
+            screen: Screen::Home,
+            settings_return: Screen::Home,
+            settings_page: settings_ui::Page::General,
+            home_nav: HomeNav::Home,
+            search: String::new(),
+            doc: None,
+            new_project: None,
+            confirm: None,
+            toasts: Vec::new(),
+            banners: warning.into_iter().collect(),
+            logo,
+            total_ram,
+            actions: Vec::new(),
+            last_autosave: 0.0,
+            last_title: String::new(),
+            _session: session,
+            gpu: None,
+            audio: crate::audio::Audio::new(),
+            export: None,
+            started: None,
+            screen_since: 0.0,
+            shown_screen: None,
+        };
+        // `khaos-motion.exe project.kmo` (double-click in Explorer once the installer registers .kmo)
+        // a .kmo opens; pictures and clips start a project the way dropping them on Home does
+        let arg_path = std::env::args_os().nth(1).map(PathBuf::from);
+        if let Some(path) = arg_path.filter(|p| p.extension().is_some_and(|e| e == file::EXT) || MediaKind::from_path(p) != MediaKind::Other) {
+            app.actions.push(Action::DropFiles(vec![path]));
+        } else if crashed && let Some(path) = file::newest_autosave() {
+            app.confirm = Some(Confirm {
+                title: "Recover your work?".into(),
+                body: "Khaos Motion closed unexpectedly last time. The latest autosave is ready to open".into(),
+                buttons: vec![
+                    ConfirmButton { label: "Discard".into(), primary: false, left: true, action: Some(Action::DismissRecovery) },
+                    ConfirmButton { label: "Recover".into(), primary: true, left: false, action: Some(Action::Recover(path)) },
+                ],
+            });
+        } else if app.settings.general.open_last_project
+            && let Some(path) = app.settings.recent.first().cloned()
+        {
+            app.actions.push(Action::Open(path));
+        }
+        app
+    }
+
+    pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>, kind: ToastKind) {
+        let until = ctx.input(|i| i.time) + 4.0;
+        self.toasts.push(Toast { text: text.into(), kind, until, undo: false });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn toast_undo(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        self.toast(ctx, text, ToastKind::Info);
+        if let Some(t) = self.toasts.last_mut() {
+            t.undo = true;
+        }
+    }
+
+    fn open_doc(&mut self, project: Project, path: Option<PathBuf>) {
+        let mut lock = None;
+        if let Some(p) = &path {
+            match Lock::acquire(p) {
+                Ok((l, Some(pid))) if pid != std::process::id() => {
+                    self.banners.push(format!("{} may already be open in another window (process {pid})", file_name(p)));
+                    lock = Some(l);
+                }
+                Ok((l, _)) => lock = Some(l),
+                Err(_) => {}
+            }
+            self.settings.push_recent(p.clone());
+        }
+        self.doc = Some(Doc::new(project, path, lock));
+        self.screen = Screen::Editor;
+    }
+
+    fn new_doc(&mut self, form: &NewProjectForm) {
+        let mut comp = Comp::new("Main", form.width, form.height, form.fps, form.duration);
+        comp.background = form.background;
+        let mut project = Project::new(&form.name, comp);
+        let size = (project.comp().height as f32 / 10.0).clamp(24.0, 400.0);
+        project.comp_mut().add_layer(LayerKind::Text { text: "Title".into(), size, color: [255, 255, 255] }, "Title");
+        self.open_doc(project, None);
+    }
+
+    fn default_form(&self, name: &str, width: u32, height: u32) -> NewProjectForm {
+        NewProjectForm {
+            name: name.into(),
+            width,
+            height,
+            fps: self.settings.timeline.default_fps,
+            duration: self.settings.timeline.default_duration,
+            background: [0, 0, 0],
+        }
+    }
+
+    pub fn untitled_name(&self) -> String {
+        let n = self.settings.recent.len() + 1;
+        format!("Untitled {n}")
+    }
+
+    /// True if the action may run now; otherwise asks about unsaved changes first.
+    fn guard(&mut self, action: &Action) -> bool {
+        let Some(doc) = &self.doc else { return true };
+        if !doc.dirty {
+            return true;
+        }
+        let forced = Action::Force(Box::new(action.clone()));
+        self.confirm = Some(Confirm {
+            title: format!("Save changes to {}?", doc.title()),
+            body: "Your changes will be lost if you don't save them".into(),
+            buttons: vec![
+                ConfirmButton { label: "Cancel".into(), primary: false, left: false, action: None },
+                ConfirmButton { label: "Don't save".into(), primary: false, left: true, action: Some(forced.clone()) },
+                ConfirmButton { label: "Save".into(), primary: true, left: false, action: Some(Action::SaveAnd(Box::new(forced))) },
+            ],
+        });
+        false
+    }
+
+    /// Returns false if saving failed or was cancelled.
+    fn save(&mut self, ctx: &egui::Context, save_as: bool) -> bool {
+        let Some(doc) = &mut self.doc else { return false };
+        let path = match (&doc.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Khaos Motion project", &[file::EXT])
+                    .set_file_name(format!("{}.{}", doc.project.name, file::EXT))
+                    .save_file();
+                match picked {
+                    Some(p) => p,
+                    None => return false,
+                }
+            }
+        };
+        match file::save(&doc.project, &path) {
+            Ok(()) => {
+                if doc.path.as_ref() != Some(&path) {
+                    doc._lock = Lock::acquire(&path).ok().map(|(l, _)| l);
+                    doc.path = Some(path.clone());
+                }
+                doc.dirty = false;
+                self.settings.push_recent(path);
+                self.toast(ctx, "Saved", ToastKind::Info);
+                true
+            }
+            Err(e) => {
+                self.toast(ctx, format!("Couldn't save: {e}"), ToastKind::Error);
+                false
+            }
+        }
+    }
+
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match file::load(&path) {
+            Ok(project) => self.open_doc(project, Some(path)),
+            Err(e) => self.toast(ctx, format!("Couldn't open {}: {e}", file_name(&path)), ToastKind::Error),
+        }
+    }
+
+    fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let media: Vec<PathBuf> = paths.into_iter().filter(|p| MediaKind::from_path(p) != MediaKind::Other).collect();
+        if media.is_empty() {
+            self.toast(ctx, "Those files can't be imported yet", ToastKind::Error);
+            return;
+        }
+        // probe every file first (size, fps, length), in parallel
+        let infos: Vec<Result<km_core::project::MediaInfo, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = media.iter().map(|p| sc.spawn(move || crate::media::probe(p, MediaKind::from_path(p)))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("probe crashed".into()))).collect()
+        });
+        if self.doc.is_none() {
+            // a dropped clip makes a project with its size, frame rate and length, like AE/AM
+            let stem = media[0].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut form = self.default_form(&stem, 1080, 1920);
+            if let Some(Ok(info)) = infos.first() {
+                form.width = info.width;
+                form.height = info.height;
+                if info.fps > 0.0 {
+                    form.fps = (info.fps * 1000.0).round() / 1000.0;
+                }
+                if info.duration > 0.0 {
+                    form.duration = info.duration;
+                }
+            }
+            self.new_doc(&form);
+            if let Some(doc) = &mut self.doc {
+                doc.project.comp_mut().layers.clear(); // no placeholder title on a clip project
+            }
+        }
+        let mut problems = Vec::new();
+        let Some(doc) = &mut self.doc else { return };
+        doc.begin_frame();
+        let count = media.len();
+        for (path, info) in media.into_iter().zip(infos) {
+            let name = file_name(&path);
+            let id = doc.project.import(path);
+            match info {
+                Ok(i) => {
+                    if let Some(m) = doc.project.media.iter_mut().find(|m| m.id == id) {
+                        m.info = Some(i);
+                    }
+                }
+                Err(e) => problems.push(format!("{name}: {e}")),
+            }
+            let layer = doc.project.comp_mut().add_layer(LayerKind::Media { media: id }, &name);
+            // a video layer lasts as long as the clip
+            let dur = doc.project.media.iter().find(|m| m.id == id).and_then(|m| m.info).map(|i| i.duration).unwrap_or(0.0);
+            if dur > 0.0
+                && let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == layer)
+            {
+                l.end = l.start + dur;
+            }
+            doc.select_only(Some(layer));
+        }
+        self.banners.extend(problems.into_iter().map(|p| format!("Couldn't read {p}")));
+        let Some(doc) = &mut self.doc else { return };
+        doc.end_frame(false, self.settings.general.undo_steps as usize);
+        self.toast_undo(ctx, format!("Imported {count} file{}", if count == 1 { "" } else { "s" }));
+    }
+
+    fn run(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Force(inner) => self.run_forced(ctx, *inner),
+            Action::SaveAnd(next) => {
+                if self.save(ctx, false) {
+                    self.run(ctx, *next);
+                }
+            }
+            a @ (Action::NewProject { .. } | Action::CreateProject(_) | Action::Open(_) | Action::OpenDialog | Action::CloseProject | Action::Quit | Action::Recover(_)) => {
+                if self.guard(&a) {
+                    self.run_forced(ctx, a);
+                }
+            }
+            Action::OpenNewProjectDialog => {
+                self.new_project = Some(self.default_form(&self.untitled_name(), 1080, 1920));
+            }
+            Action::Save => {
+                self.save(ctx, false);
+            }
+            Action::SaveAs => {
+                self.save(ctx, true);
+            }
+            Action::ImportDialog => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Media", &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "wav", "mp3", "flac"])
+                    .pick_files()
+                {
+                    self.import(ctx, paths);
+                }
+            }
+            Action::DropFiles(paths) => {
+                if let Some(kmo) = paths.iter().find(|p| p.extension().is_some_and(|e| e == file::EXT)).cloned() {
+                    self.run(ctx, Action::Open(kmo));
+                } else {
+                    self.import(ctx, paths);
+                }
+            }
+            Action::Undo => {
+                let steps = self.settings.general.undo_steps as usize;
+                if let Some(doc) = &mut self.doc {
+                    doc.undo(steps);
+                }
+            }
+            Action::Redo => {
+                if let Some(doc) = &mut self.doc {
+                    doc.redo();
+                }
+            }
+            Action::OpenSettings => {
+                if self.screen != Screen::Settings {
+                    self.settings_return = self.screen;
+                    self.screen = Screen::Settings;
+                }
+            }
+            Action::CloseSettings => self.screen = self.settings_return,
+            Action::RemoveRecent(path) => self.settings.recent.retain(|p| p != &path),
+            Action::DismissRecovery => {}
+            Action::FirstRunDone => self.settings.general.first_run_done = true,
+            Action::Export => self.start_export(ctx),
+            Action::CancelExport => {
+                if let Some(job) = self.export.take() {
+                    job.encoder.cancel();
+                    let _ = std::fs::remove_file(&job.path);
+                    if let Some(w) = &job.wav {
+                        let _ = std::fs::remove_file(w);
+                    }
+                    self.toast(ctx, "Export cancelled", ToastKind::Info);
+                }
+            }
+        }
+    }
+
+    fn run_forced(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::NewProject { name, width, height } => {
+                let form = self.default_form(&name, width, height);
+                self.new_doc(&form);
+            }
+            Action::CreateProject(form) => {
+                self.new_project = None;
+                self.new_doc(&form);
+            }
+            Action::Open(path) => self.open_path(ctx, path),
+            Action::OpenDialog => {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Khaos Motion project", &[file::EXT]).pick_file() {
+                    self.open_path(ctx, path);
+                }
+            }
+            Action::Recover(path) => match file::load(&path) {
+                Ok(project) => {
+                    self.open_doc(project, None);
+                    if let Some(doc) = &mut self.doc {
+                        doc.dirty = true;
+                    }
+                    self.toast(ctx, "Recovered from autosave. Save it to keep it", ToastKind::Info);
+                }
+                Err(e) => self.toast(ctx, format!("Couldn't recover: {e}"), ToastKind::Error),
+            },
+            Action::CloseProject => {
+                self.doc = None;
+                self.screen = Screen::Home;
+            }
+            Action::Quit => {
+                if let Some(doc) = &mut self.doc {
+                    doc.dirty = false; // already answered; don't ask again on the next close request
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            other => self.run(ctx, other),
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut as K, Modifiers as M};
+        let hit = |m: M, k: Key| ctx.input_mut(|i| i.consume_shortcut(&K::new(m, k)));
+        let ctrl_shift = M::COMMAND | M::SHIFT;
+        if hit(ctrl_shift, Key::S) {
+            self.actions.push(Action::SaveAs);
+        } else if hit(M::COMMAND, Key::S) {
+            self.actions.push(Action::Save);
+        }
+        if hit(M::COMMAND, Key::O) {
+            self.actions.push(Action::OpenDialog);
+        }
+        if hit(M::COMMAND, Key::N) {
+            self.actions.push(Action::OpenNewProjectDialog);
+        }
+        if hit(M::COMMAND, Key::I) {
+            self.actions.push(Action::ImportDialog);
+        }
+        if hit(M::COMMAND, Key::M) {
+            self.actions.push(Action::Export);
+        }
+        if hit(M::COMMAND, Key::Comma) {
+            self.actions.push(Action::OpenSettings);
+        }
+        if !ctx.text_edit_focused() {
+            if hit(ctrl_shift, Key::Z) || hit(M::COMMAND, Key::Y) {
+                self.actions.push(Action::Redo);
+            } else if hit(M::COMMAND, Key::Z) {
+                self.actions.push(Action::Undo);
+            }
+        }
+    }
+
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let every = self.settings.general.autosave_minutes as f64 * 60.0;
+        if now - self.last_autosave < every {
+            return;
+        }
+        self.last_autosave = now;
+        if let Some(doc) = &mut self.doc
+            && doc.needs_autosave
+        {
+            match file::autosave(&doc.project) {
+                Ok(_) => doc.needs_autosave = false,
+                Err(e) => self.banners.push(format!("Autosave failed: {e}")),
+            }
+        }
+    }
+
+    fn save_settings_if_changed(&mut self, ctx: &egui::Context) {
+        if self.settings != self.settings_saved && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings.clamp();
+            if let Err(e) = self.settings.save_to(&self.settings_path) {
+                self.banners.push(format!("Couldn't save settings: {e}"));
+            }
+            if self.settings.appearance != self.settings_saved.appearance {
+                theme::apply(ctx, &self.settings);
+            }
+            self.settings_saved = self.settings.clone();
+        }
+    }
+
+    fn window_title(&mut self, ctx: &egui::Context) {
+        let title = match &self.doc {
+            Some(doc) => format!("{}{} - Khaos Motion", if doc.dirty { "• " } else { "" }, doc.title()),
+            None => "Khaos Motion".into(),
+        };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
+    fn overlays(&mut self, ctx: &egui::Context) {
+        if let Some(form) = &mut self.new_project {
+            let mut close = false;
+            let mut create = None;
+            egui::Modal::new(egui::Id::unique("new_project")).frame(modal_frame(ctx)).show(ctx, |ui| {
+                home::new_project_form(ui, form, &mut close, &mut create);
+            });
+            if close {
+                self.new_project = None;
+            }
+            if let Some(f) = create {
+                self.actions.push(Action::CreateProject(f));
+            }
+        }
+
+        if let Some(confirm) = &self.confirm {
+            let mut chosen: Option<Option<Action>> = None;
+            let modal = egui::Modal::new(egui::Id::unique("confirm"))
+                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(theme::R_CARD).fill(theme::PANEL))
+                .backdrop_color(Color32::from_black_alpha(140));
+            let resp = modal.show(ctx, |ui| {
+                ui.set_width(420.0);
+                // header, like AE's dialog title strip
+                egui::Frame::new().fill(theme::DEEP).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&confirm.title).font(theme::medium(13.0)).color(theme::TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("×").size(15.0).color(theme::MUTED)).frame(false)).on_hover_text("Cancel (Esc)").clicked() {
+                                chosen = Some(None);
+                            }
+                        });
+                    });
+                });
+                egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 14, bottom: 16 }).show(ui, |ui| {
+                    ui.label(RichText::new(&confirm.body).font(theme::body(12.0)).color(theme::TEXT2));
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for b in confirm.buttons.iter().filter(|b| b.left) {
+                            if crate::widgets::dialog_button(ui, &b.label, false).clicked() {
+                                chosen = Some(b.action.clone());
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            for b in confirm.buttons.iter().filter(|b| !b.left).rev() {
+                                let r = crate::widgets::dialog_button(ui, &b.label, b.primary);
+                                if r.clicked() || (b.primary && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    chosen = Some(b.action.clone());
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+            if resp.should_close() && chosen.is_none() {
+                chosen = Some(None); // Esc or click outside = cancel
+            }
+            if let Some(action) = chosen {
+                self.confirm = None;
+                if let Some(a) = action {
+                    self.actions.push(a);
+                }
+            }
+        }
+
+        if !self.settings.general.first_run_done && self.confirm.is_none() {
+            let mut done = false;
+            egui::Modal::new(egui::Id::unique("first_run")).frame(modal_frame(ctx)).show(ctx, |ui| {
+                settings_ui::first_run(ui, &mut self.settings, &mut done);
+            });
+            if done {
+                self.actions.push(Action::FirstRunDone);
+            }
+        }
+
+        let now = ctx.input(|i| i.time);
+        self.toasts.retain(|t| t.until > now);
+        if !self.toasts.is_empty() {
+            let mut undo = false;
+            egui::Area::new(egui::Id::unique("toasts"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    for t in &self.toasts {
+                        egui::Frame::new()
+                            .fill(theme::RAISED)
+                            .stroke(egui::Stroke::new(1.0, if t.kind == ToastKind::Error { theme::RED } else { theme::LINE }))
+                            .corner_radius(theme::R_CARD)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let color = if t.kind == ToastKind::Error { Color32::from_rgb(0xF2, 0x9A, 0x9C) } else { theme::TEXT };
+                                    ui.label(RichText::new(&t.text).color(color));
+                                    if t.undo && ui.link("Undo").clicked() {
+                                        undo = true;
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            if undo {
+                self.actions.push(Action::Undo);
+                self.toasts.retain(|t| !t.undo);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+const INTRO: f64 = 0.9;
+
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Short intro: the K mark settles in, a thin bar fills, then it hands over to Home.
+fn intro_screen(ui: &mut egui::Ui, logo: &egui::TextureHandle, t: f32) {
+    let rect = ui.max_rect();
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, theme::BG);
+    let appear = ease_out(t / 0.35);
+    let leave = 1.0 - ease_out(((t - 0.75) / 0.25).max(0.0));
+    let a = appear * leave;
+    let size = 72.0 * (0.55 + 0.45 * crate::widgets::ease_out_back(t / 0.45)); // pops in with a small overshoot
+    let c = rect.center() - egui::vec2(0.0, 24.0);
+    let tint = Color32::from_white_alpha((a * 255.0) as u8);
+    p.image(logo.id(), egui::Rect::from_center_size(c, egui::vec2(size, size)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+    let rise = (1.0 - appear) * 8.0;
+    p.text(c + egui::vec2(0.0, 58.0 + rise), egui::Align2::CENTER_CENTER, "Khaos Motion", theme::medium(18.0), theme::TEXT.gamma_multiply(a));
+    let bar = egui::Rect::from_center_size(c + egui::vec2(0.0, 90.0), egui::vec2(160.0, 2.0));
+    p.rect_filled(bar, 1.0, Color32::from_white_alpha((a * 20.0) as u8));
+    let fill = ease_out((t / 0.8).min(1.0));
+    p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, 2.0)), 1.0, theme::BRAND_LINE.gamma_multiply(a));
+}
+
+/// The app's only title bar: logo, editor menus, the file name, and window buttons.
+/// The window has no Windows decorations, so dragging, double-click maximize and edge resizing live here.
+fn title_bar(ui: &mut egui::Ui, app: &mut KhaosApp) {
+    use egui::{Align2, Rect, Sense, Stroke, vec2};
+    const H: f32 = 32.0;
+    let ctx = ui.ctx().clone();
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    egui::Panel::top("title_bar").exact_size(H).frame(egui::Frame::new().fill(theme::DEEP)).show(ui, |ui| {
+        let bar = ui.max_rect();
+        // the empty bar moves the window; widgets added after this sit on top of it
+        let drag = ui.interact(bar, egui::Id::unique("title_drag"), Sense::click_and_drag());
+        if drag.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if drag.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        // Home and Settings already show the brand in their sidebar, so the bar stays empty there
+        let in_editor = app.screen == Screen::Editor && app.doc.is_some();
+        if in_editor && let Some(doc) = &app.doc {
+            let title = format!("{}{}", if doc.dirty { "• " } else { "" }, doc.title());
+            ui.painter().text(bar.center(), Align2::CENTER_CENTER, title, theme::body(12.0), theme::TEXT2);
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            row.add_space(10.0);
+            let logo = egui::Image::new((app.logo.id(), vec2(18.0, 18.0))).corner_radius(theme::R_CONTROL);
+            if row.add(egui::Button::image(logo).frame(false)).on_hover_text("Close project and go Home").clicked() {
+                app.actions.push(Action::CloseProject);
+            }
+            row.add_space(4.0);
+            crate::editor::menus(&mut row, app);
+        }
+
+        // window buttons, Windows-sized (46 × 32)
+        let mut x = bar.max.x;
+        for kind in [2, 1, 0] {
+            x -= 46.0;
+            let r = Rect::from_min_size(egui::pos2(x, bar.min.y), vec2(46.0, H));
+            let resp = ui.interact(r, egui::Id::unique(("winbtn", kind)), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, 0.0, if kind == 2 { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { theme::RAISED });
+            }
+            let c = r.center();
+            let st = Stroke::new(1.0, if resp.hovered() { Color32::WHITE } else { theme::TEXT2 });
+            match kind {
+                0 => {
+                    p.hline(c.x - 5.0..=c.x + 5.0, c.y, st);
+                }
+                1 if maximized => {
+                    p.rect_stroke(Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(8.0, 8.0)), 0.0, st, egui::StrokeKind::Inside);
+                    p.line_segment([c + vec2(-3.0, -5.0), c + vec2(5.0, -5.0)], st);
+                    p.line_segment([c + vec2(5.0, -5.0), c + vec2(5.0, 3.0)], st);
+                }
+                1 => {
+                    p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), 0.0, st, egui::StrokeKind::Inside);
+                }
+                _ => {
+                    p.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], st);
+                    p.line_segment([c + vec2(5.0, -5.0), c + vec2(-5.0, 5.0)], st);
+                }
+            }
+            if resp.clicked() {
+                ctx.send_viewport_cmd(match kind {
+                    0 => egui::ViewportCommand::Minimized(true),
+                    1 => egui::ViewportCommand::Maximized(!maximized),
+                    _ => egui::ViewportCommand::Close, // goes through the unsaved-changes check
+                });
+            }
+        }
+    });
+}
+
+/// Without Windows decorations the window edges need their own resize handles.
+fn resize_edges(ctx: &egui::Context) {
+    use egui::ResizeDirection as D;
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let r = ctx.content_rect();
+    const E: f32 = 5.0;
+    let (l, rt, t, b) = (pos.x - r.min.x < E, r.max.x - pos.x < E, pos.y - r.min.y < E, r.max.y - pos.y < E);
+    let dir = match (l, rt, t, b) {
+        (true, _, true, _) => Some((D::NorthWest, egui::CursorIcon::ResizeNorthWest)),
+        (_, true, true, _) => Some((D::NorthEast, egui::CursorIcon::ResizeNorthEast)),
+        (true, _, _, true) => Some((D::SouthWest, egui::CursorIcon::ResizeSouthWest)),
+        (_, true, _, true) => Some((D::SouthEast, egui::CursorIcon::ResizeSouthEast)),
+        (true, ..) => Some((D::West, egui::CursorIcon::ResizeWest)),
+        (_, true, ..) => Some((D::East, egui::CursorIcon::ResizeEast)),
+        (_, _, true, _) => Some((D::North, egui::CursorIcon::ResizeNorth)),
+        (.., true) => Some((D::South, egui::CursorIcon::ResizeSouth)),
+        _ => None,
+    };
+    if let Some((d, icon)) = dir {
+        ctx.set_cursor_icon(icon);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
+    }
+}
+
+struct ExportJob {
+    encoder: crate::media::Encoder,
+    path: PathBuf,
+    comp: km_core::project::Comp,
+    media: Vec<km_core::project::Media>,
+    frame: u64,
+    total: u64,
+    started: f64,
+    /// temporary sound mix, removed when the export ends
+    wav: Option<PathBuf>,
+}
+
+impl KhaosApp {
+    /// Feed the mixer and let the sound card drive the playhead while playing.
+    fn sync_audio(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        for m in doc.project.media.iter().filter(|m| m.info.is_some_and(|i| i.has_audio)) {
+            self.audio.want(&m.path);
+        }
+        self.audio.collect();
+        let comp = doc.project.comp();
+        let clips = crate::audio::clips(comp, &doc.project.media, &self.audio.cache);
+        let clock = self.audio.sync(doc.playing, doc.time, comp.work(), clips);
+        doc.audio_clock = clock.is_some();
+        if let Some(t) = clock {
+            doc.time = t;
+        }
+    }
+
+    /// Amplitude layers and beat markers from the selected layers' sound.
+    fn run_audio_tool(&mut self, ctx: &egui::Context) {
+        use km_core::beat;
+        use km_core::project::{LayerKind, Marker, Slider};
+        let Some(doc) = &mut self.doc else { return };
+        let Some((tool, ids)) = doc.audio_request.take() else { return };
+        let comp = doc.project.comp();
+        let jobs: Vec<(Uuid, PathBuf)> = ids
+            .iter()
+            .filter_map(|id| {
+                let l = comp.layers.iter().find(|l| l.id == *id)?;
+                let LayerKind::Media { media } = l.kind else { return None };
+                let m = doc.project.media.iter().find(|m| m.id == media && m.info.is_some_and(|i| i.has_audio))?;
+                Some((*id, m.path.clone()))
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.toast(ctx, "Select a layer that has sound", ToastKind::Error);
+            return;
+        }
+        let paths: Vec<PathBuf> = jobs.iter().map(|j| j.1.clone()).collect();
+        self.audio.ensure(&paths);
+        let Some(doc) = &mut self.doc else { return };
+        let comp = doc.project.comp_mut();
+        let fps = comp.fps;
+        let rate = crate::audio::RATE;
+        let mut found = 0usize;
+        let mut new_layer = None;
+        for (id, path) in jobs {
+            let Some(d) = self.audio.cache.get(&path) else { continue };
+            let Some(l) = comp.layers.iter().find(|l| l.id == id) else { continue };
+            let (start, end, name) = (l.start, l.end, l.name.clone());
+            // only the part of the sound that plays inside the layer's bar
+            let len = (((end - start) * rate as f64) as usize * 2).min(d.samples.len());
+            let sound = &d.samples[..len];
+            match tool {
+                AudioTool::Amplitude => {
+                    let lv = beat::levels(sound, rate, fps);
+                    let nid = comp.add_layer(LayerKind::Null, &format!("{name} amplitude"));
+                    let nl = &mut comp.layers[0];
+                    nl.start = start;
+                    nl.end = end;
+                    nl.sliders = ["Left Channel", "Right Channel", "Both Channels"]
+                        .iter()
+                        .enumerate()
+                        .map(|(c, n)| Slider { name: (*n).into(), prop: beat::keyed(lv.iter().map(|x| (x[c] as f64 * 1000.0).round() / 10.0), start, fps) })
+                        .collect();
+                    new_layer = Some(nid);
+                }
+                AudioTool::Beats(sens) => {
+                    let Some(l) = comp.layers.iter_mut().find(|l| l.id == id) else { continue };
+                    for b in beat::beats(sound, rate, sens) {
+                        let t = ((start + b) * fps).round() / fps;
+                        if !l.markers.iter().any(|m| (m.t - t).abs() < 0.5 / fps) {
+                            l.markers.push(Marker { t, label: "beat".into() });
+                            found += 1;
+                        }
+                    }
+                    l.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+                }
+            }
+        }
+        match tool {
+            AudioTool::Amplitude => {
+                if let Some(nid) = new_layer {
+                    doc.select_only(Some(nid));
+                    doc.graph_prop = crate::editor::TRANSFORM_GROUPS + 2; // Both Channels
+                    doc.show_graph = true;
+                }
+            }
+            AudioTool::Beats(_) => self.toast(ctx, format!("{found} beat markers added. J / K jump between them, M adds or removes one"), ToastKind::Info),
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &self.doc else { return };
+        if !crate::media::available() {
+            self.toast(ctx, "FFmpeg was not found, so export is unavailable", ToastKind::Error);
+            return;
+        }
+        let name = doc.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| doc.project.name.clone());
+        let Some(path) = rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name(format!("{name}.mp4")).save_file() else { return };
+        let comp = doc.project.comp().clone();
+        let media = doc.project.media.clone();
+        self.begin_export(ctx, path, comp, media);
+    }
+
+    fn begin_export(&mut self, ctx: &egui::Context, path: PathBuf, comp: km_core::project::Comp, media: Vec<km_core::project::Media>) {
+        let (ws, we) = comp.work();
+        let total = ((we - ws) * comp.fps).round().max(1.0) as u64;
+        // sound: mix every audible layer of the work area into a temporary WAV for the encoder
+        let sound_files: Vec<PathBuf> = media.iter().filter(|m| m.info.is_some_and(|i| i.has_audio)).map(|m| m.path.clone()).collect();
+        self.audio.ensure(&sound_files);
+        let clips = crate::audio::clips(&comp, &media, &self.audio.cache);
+        let wav = (!clips.is_empty()).then(|| std::env::temp_dir().join(format!("khaos-motion-mix-{}.wav", std::process::id())));
+        if let Some(w) = &wav
+            && let Err(e) = crate::audio::write_wav(w, &clips, ws, we)
+        {
+            self.toast(ctx, format!("Couldn't mix the sound: {e}"), ToastKind::Error);
+            return;
+        }
+        match crate::media::Encoder::start(&path, [comp.width, comp.height], comp.fps, wav.as_deref()) {
+            Ok(encoder) => self.export = Some(ExportJob { encoder, path, media, comp, frame: 0, total, started: ctx.input(|i| i.time), wav }),
+            Err(e) => self.toast(ctx, format!("Couldn't start export: {e}"), ToastKind::Error),
+        }
+    }
+
+    /// Render a few frames per UI frame so the window stays responsive while exporting.
+    fn pump_export(&mut self, ctx: &egui::Context, rs: Option<&eframe::egui_wgpu::RenderState>) {
+        let (Some(job), Some(gpu), Some(rs)) = (self.export.as_mut(), self.gpu.as_mut(), rs) else { return };
+        let (ws, _) = job.comp.work();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let mut error = None;
+        while job.frame < job.total && std::time::Instant::now() < deadline {
+            let t = ws + job.frame as f64 / job.comp.fps;
+            let px = gpu.render_to_cpu(rs, &job.comp, &job.media, t);
+            if let Err(e) = job.encoder.write(&px) {
+                error = Some(e);
+                break;
+            }
+            job.frame += 1;
+        }
+        ctx.request_repaint();
+        if error.is_none() && job.frame < job.total {
+            return;
+        }
+        let job = self.export.take().expect("job");
+        if let Some(w) = &job.wav {
+            let _ = std::fs::remove_file(w);
+        }
+        let secs = ctx.input(|i| i.time) - job.started;
+        let (codec, path) = (job.encoder.codec, job.path.clone());
+        let result = match error {
+            Some(e) => {
+                job.encoder.cancel();
+                Err(e)
+            }
+            None => job.encoder.finish(),
+        };
+        match result {
+            Ok(()) => self.toast(ctx, format!("Exported {} in {secs:.1} s ({codec})", file_name(&path)), ToastKind::Info),
+            Err(e) => self.toast(ctx, format!("Export failed: {e}"), ToastKind::Error),
+        }
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.export else { return };
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("export")).frame(modal_frame(ctx)).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Exporting").font(theme::medium(13.0)).color(theme::TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new(file_name(&job.path)).font(theme::body(12.0)).color(theme::TEXT2));
+            ui.add_space(12.0);
+            let k = job.frame as f32 / job.total.max(1) as f32;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 2.0, theme::RAISED);
+            ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(r.width() * k, 4.0)), 2.0, theme::BRAND_LINE);
+            ui.add_space(8.0);
+            let elapsed = ctx.input(|i| i.time) - job.started;
+            let left = if job.frame > 0 { elapsed / job.frame as f64 * (job.total - job.frame) as f64 } else { 0.0 };
+            ui.label(RichText::new(format!("Frame {} of {}  ·  {:.0} s left  ·  {}", job.frame, job.total, left, job.encoder.codec)).font(theme::mono(11.0)).color(theme::MUTED));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::widgets::dialog_button(ui, "Cancel", false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.actions.push(Action::CancelExport);
+        }
+    }
+}
+
+fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).inner_margin(24).corner_radius(theme::R_CARD)
+}
+
+pub fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+impl eframe::App for KhaosApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let rs = frame.wgpu_render_state().cloned();
+        if self.gpu.is_none()
+            && let Some(rs) = &rs
+        {
+            self.gpu = Some(crate::render::Renderer::new(rs, theme::DISPLAY_FONT));
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && self.doc.as_ref().is_some_and(|d| d.dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.actions.push(Action::Quit);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.actions.push(Action::DropFiles(dropped));
+        }
+        self.shortcuts(&ctx);
+
+        let now = ctx.input(|i| i.time);
+        let started = *self.started.get_or_insert(now);
+        let anim = self.settings.appearance.animation;
+        let speed = self.settings.appearance.animation_speed as f64;
+        let intro = if anim == UiAnimation::On { INTRO / speed } else { 0.0 };
+        if now - started < intro {
+            intro_screen(ui, &self.logo, ((now - started) / intro) as f32);
+            ctx.request_repaint();
+            return;
+        }
+        if self.shown_screen != Some(self.screen) {
+            self.shown_screen = Some(self.screen);
+            self.screen_since = now;
+        }
+        let fade = match anim {
+            UiAnimation::On => 0.28 / speed,
+            UiAnimation::Reduced => 0.12,
+            UiAnimation::Off => 0.0,
+        };
+        let k = if fade > 0.0 { ((now - self.screen_since) / fade).clamp(0.0, 1.0) as f32 } else { 1.0 };
+        if k < 1.0 {
+            ui.multiply_opacity(ease_out(k));
+            ctx.request_repaint();
+        }
+
+        resize_edges(&ctx);
+        title_bar(ui, self);
+
+        let steps = self.settings.general.undo_steps as usize;
+        if let Some(doc) = &mut self.doc {
+            doc.begin_frame();
+        }
+        match self.screen {
+            Screen::Home => home::show(ui, self),
+            Screen::Editor if self.doc.is_some() => {
+                self.sync_audio();
+                editor::show(ui, self, rs.as_ref());
+                self.run_audio_tool(&ctx);
+            }
+            Screen::Editor => self.screen = Screen::Home,
+            Screen::Settings => settings_ui::show(ui, self),
+        }
+        let interacting = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
+        if let Some(doc) = &mut self.doc {
+            doc.end_frame(interacting, steps);
+        }
+
+        self.overlays(&ctx);
+        self.pump_export(&ctx, rs.as_ref());
+        self.export_dialog(&ctx);
+        for action in std::mem::take(&mut self.actions) {
+            self.run(&ctx, action);
+        }
+        self.autosave(&ctx);
+        self.save_settings_if_changed(&ctx);
+        self.window_title(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.settings.clamp();
+        let _ = self.settings.save_to(&self.settings_path);
+    }
+}

@@ -1,0 +1,393 @@
+//! The project data model. Every piece has a stable UUID so renames never break references.
+use crate::anim::Prop;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Uuid,
+    pub name: String,
+    pub media: Vec<Media>,
+    pub comps: Vec<Comp>,
+    pub active_comp: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Media {
+    pub id: Uuid,
+    pub name: String,
+    /// Absolute path when imported; relinking also tries it relative to the project file.
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    /// filled by probing the file on import (FFmpeg for video, the image header for pictures)
+    #[serde(default)]
+    pub info: Option<MediaInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    pub width: u32,
+    pub height: u32,
+    /// frames per second (0 for still images)
+    pub fps: f64,
+    /// seconds (0 for still images)
+    pub duration: f64,
+    /// the file has a sound track
+    #[serde(default)]
+    pub has_audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    Other,
+}
+
+impl MediaKind {
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" => MediaKind::Image,
+            "mp4" | "mov" | "mkv" | "webm" | "avi" => MediaKind::Video,
+            "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" => MediaKind::Audio,
+            _ => MediaKind::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comp {
+    pub id: Uuid,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// seconds
+    pub duration: f64,
+    pub background: [u8; 3],
+    /// index 0 is the top layer, like AE
+    pub layers: Vec<Layer>,
+    /// AE work area: playback loops inside it. `None` end = the whole comp.
+    #[serde(default)]
+    pub work_start: f64,
+    #[serde(default)]
+    pub work_end: Option<f64>,
+    /// comp markers (beats, cuts, notes)
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    /// seconds, comp time
+    pub t: f64,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: LayerKind,
+    pub start: f64,
+    pub end: f64,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    pub transform: Transform,
+    /// parent layer (AE "Parent & Link"): this layer's transform is relative to the parent's
+    #[serde(default)]
+    pub parent: Option<Uuid>,
+    /// layer markers, in comp time
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    /// speaker switch: the layer's sound plays and exports
+    #[serde(default = "yes")]
+    pub audio_on: bool,
+    /// a sound-only copy of a video layer ("Separate audio"); nothing is drawn
+    #[serde(default)]
+    pub audio_only: bool,
+    /// AE "Slider Control" effects: named numbers that can be keyframed (audio amplitude lives here)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sliders: Vec<Slider>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Slider {
+    pub name: String,
+    pub prop: Prop,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Layer {
+    /// Slide the layer in time, keyframes included (AE: dragging the layer bar).
+    pub fn shift_time(&mut self, dt: f64) {
+        self.start += dt;
+        self.end += dt;
+        for (_, _, p) in self.transform.props_mut() {
+            for k in &mut p.keys {
+                k.t += dt;
+            }
+        }
+        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()) {
+            k.t += dt;
+        }
+        for m in &mut self.markers {
+            m.t += dt;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LayerKind {
+    Solid { color: [u8; 3], width: u32, height: u32 },
+    Text { text: String, size: f32, color: [u8; 3] },
+    Media { media: Uuid },
+    /// invisible handle that other layers parent to (AE Null Object)
+    Null,
+    /// parent that also carries visibility and opacity to its children, shown nested in the timeline
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transform {
+    pub x: Prop,
+    pub y: Prop,
+    /// percent
+    pub scale: Prop,
+    /// degrees
+    pub rotation: Prop,
+    /// percent
+    pub opacity: Prop,
+}
+
+impl Transform {
+    pub fn centered(comp: &Comp) -> Self {
+        Transform {
+            x: Prop::new(comp.width as f64 / 2.0),
+            y: Prop::new(comp.height as f64 / 2.0),
+            scale: Prop::new(100.0),
+            rotation: Prop::new(0.0),
+            opacity: Prop::new(100.0),
+        }
+    }
+
+    /// (label, unit, prop) in display order.
+    pub fn props_mut(&mut self) -> [(&'static str, &'static str, &mut Prop); 5] {
+        [
+            ("Position X", "px", &mut self.x),
+            ("Position Y", "px", &mut self.y),
+            ("Scale", "%", &mut self.scale),
+            ("Rotation", "°", &mut self.rotation),
+            ("Opacity", "%", &mut self.opacity),
+        ]
+    }
+}
+
+/// Size presets shown on the Home screen.
+#[derive(Clone, Copy, Debug)]
+pub struct Preset {
+    pub name: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub const PRESETS: [Preset; 4] = [
+    Preset { name: "9:16 Shorts", width: 1080, height: 1920 },
+    Preset { name: "16:9 YouTube", width: 1920, height: 1080 },
+    Preset { name: "1:1 Square", width: 1080, height: 1080 },
+    Preset { name: "4:5 Post", width: 1080, height: 1350 },
+];
+
+/// Video encoders need even sizes; odd input is rounded up.
+pub fn even(n: u32) -> u32 {
+    (n.max(2) + 1) & !1
+}
+
+impl Comp {
+    pub fn new(name: &str, width: u32, height: u32, fps: f64, duration: f64) -> Self {
+        Comp {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            width: even(width),
+            height: even(height),
+            fps: fps.clamp(1.0, 240.0),
+            duration: duration.max(1.0 / fps.max(1.0)),
+            background: [0, 0, 0],
+            layers: Vec::new(),
+            work_start: 0.0,
+            work_end: None,
+            markers: Vec::new(),
+        }
+    }
+
+    /// Work area as (start, end) seconds, always inside the comp and at least one frame long.
+    pub fn work(&self) -> (f64, f64) {
+        let frame = 1.0 / self.fps;
+        let end = self.work_end.unwrap_or(self.duration).clamp(frame, self.duration);
+        (self.work_start.clamp(0.0, end - frame), end)
+    }
+
+    pub fn set_work(&mut self, start: f64, end: f64) {
+        let frame = 1.0 / self.fps;
+        let end = self.snap(end).clamp(frame, self.duration);
+        self.work_start = self.snap(start).clamp(0.0, end - frame);
+        self.work_end = if (end - self.duration).abs() < 1e-9 { None } else { Some(end) };
+    }
+
+    /// Does this media item carry sound (probed on import)?
+    pub fn media_has_audio(&self, media: &[Media], id: Uuid) -> bool {
+        media.iter().any(|m| m.id == id && m.info.is_some_and(|i| i.has_audio))
+    }
+
+    /// Copy a layer just above itself, like AE's Ctrl+D.
+    pub fn duplicate_layer(&mut self, id: Uuid) -> Option<Uuid> {
+        let i = self.layers.iter().position(|l| l.id == id)?;
+        let mut copy = self.layers[i].clone();
+        copy.id = Uuid::new_v4();
+        copy.name = format!("{} copy", copy.name);
+        let new_id = copy.id;
+        self.layers.insert(i, copy);
+        Some(new_id)
+    }
+
+    /// `up` moves toward the top of the stack (index 0).
+    pub fn move_layer(&mut self, id: Uuid, up: bool) {
+        let Some(i) = self.layers.iter().position(|l| l.id == id) else { return };
+        let j = if up { i.checked_sub(1) } else { (i + 1 < self.layers.len()).then_some(i + 1) };
+        if let Some(j) = j {
+            self.layers.swap(i, j);
+        }
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        (self.duration * self.fps).round() as u64
+    }
+
+    /// Snap a time to the nearest frame.
+    pub fn snap(&self, t: f64) -> f64 {
+        (t * self.fps).round() / self.fps
+    }
+
+    pub fn add_layer(&mut self, kind: LayerKind, name: &str) -> Uuid {
+        let layer = Layer {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            kind,
+            start: 0.0,
+            end: self.duration,
+            visible: true,
+            locked: false,
+            transform: Transform::centered(self),
+            parent: None,
+            markers: Vec::new(),
+            audio_on: true,
+            audio_only: false,
+            sliders: Vec::new(),
+        };
+        let id = layer.id;
+        self.layers.insert(0, layer);
+        id
+    }
+}
+
+impl Project {
+    pub fn new(name: &str, comp: Comp) -> Self {
+        Project { id: Uuid::new_v4(), name: name.to_owned(), media: Vec::new(), active_comp: comp.id, comps: vec![comp] }
+    }
+
+    pub fn comp(&self) -> &Comp {
+        self.comps.iter().find(|c| c.id == self.active_comp).unwrap_or(&self.comps[0])
+    }
+
+    pub fn comp_mut(&mut self) -> &mut Comp {
+        let id = self.active_comp;
+        let i = self.comps.iter().position(|c| c.id == id).unwrap_or(0);
+        &mut self.comps[i]
+    }
+
+    pub fn import(&mut self, path: PathBuf) -> Uuid {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let media = Media { id: Uuid::new_v4(), name, kind: MediaKind::from_path(&path), path, info: None };
+        let id = media.id;
+        self.media.push(media);
+        id
+    }
+
+    /// A project must always have at least one comp; fix files that lost theirs.
+    pub fn validate(&mut self) {
+        if self.comps.is_empty() {
+            self.comps.push(Comp::new("Main", 1080, 1920, 30.0, 15.0));
+        }
+        if !self.comps.iter().any(|c| c.id == self.active_comp) {
+            self.active_comp = self.comps[0].id;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_sizes_and_snap() {
+        assert_eq!(even(1081), 1082);
+        assert_eq!(even(1080), 1080);
+        let c = Comp::new("c", 1079, 1920, 30.0, 15.0);
+        assert_eq!(c.width, 1080);
+        assert_eq!(c.frame_count(), 450);
+        assert!((c.snap(1.016) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shift_moves_bar_and_keys() {
+        let mut c = Comp::new("c", 1080, 1920, 30.0, 10.0);
+        let id = c.add_layer(LayerKind::Text { text: "A".into(), size: 10.0, color: [0; 3] }, "A");
+        let l = c.layers.iter_mut().find(|l| l.id == id).unwrap();
+        l.transform.x.keys = vec![crate::anim::Key::new(1.0, 0.0)];
+        l.shift_time(2.0);
+        assert_eq!((l.start, l.end, l.transform.x.keys[0].t), (2.0, 12.0, 3.0));
+    }
+
+    #[test]
+    fn work_area_duplicate_and_reorder() {
+        let mut c = Comp::new("c", 1080, 1920, 30.0, 10.0);
+        assert_eq!(c.work(), (0.0, 10.0));
+        c.set_work(2.0, 4.0);
+        assert_eq!(c.work(), (2.0, 4.0));
+        c.set_work(5.0, 3.0); // start past end is pulled back
+        assert!(c.work().0 < c.work().1);
+        c.set_work(0.0, 99.0);
+        assert_eq!(c.work_end, None);
+        let a = c.add_layer(LayerKind::Text { text: "A".into(), size: 10.0, color: [0; 3] }, "A");
+        let b = c.add_layer(LayerKind::Text { text: "B".into(), size: 10.0, color: [0; 3] }, "B");
+        let a2 = c.duplicate_layer(a).unwrap();
+        assert_eq!(c.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["B", "A copy", "A"]);
+        c.move_layer(a2, true);
+        assert_eq!(c.layers[0].id, a2);
+        c.move_layer(a2, true); // already on top
+        assert_eq!(c.layers[0].id, a2);
+        c.move_layer(b, false);
+        assert_eq!(c.layers[2].id, b);
+    }
+
+    #[test]
+    fn layers_insert_on_top_and_validate() {
+        let mut p = Project::new("p", Comp::new("c", 1080, 1920, 30.0, 10.0));
+        p.comp_mut().add_layer(LayerKind::Text { text: "A".into(), size: 96.0, color: [255; 3] }, "A");
+        p.comp_mut().add_layer(LayerKind::Text { text: "B".into(), size: 96.0, color: [255; 3] }, "B");
+        assert_eq!(p.comp().layers[0].name, "B");
+        p.comps.clear();
+        p.validate();
+        assert_eq!(p.comps.len(), 1);
+        assert_eq!(p.active_comp, p.comps[0].id);
+    }
+}
