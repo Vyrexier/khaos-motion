@@ -77,8 +77,34 @@ pub fn hot_value(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug
 }
 
 /// `+ - * /` with left-to-right precedence for `*` and `/`; enough for typed field math.
+/// Text typed with the Thai keyboard layout still on: Thai digits, and the keys of the number row
+/// (Kedmanee: ๅ / - ภ ถ ุ ึ ค ต จ for 1 2 3 4 5 6 7 8 9 0, ใ for the dot) read as the digits on them.
+fn thai_keys(s: &str) -> String {
+    if !s.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c)) {
+        return s.to_owned();
+    }
+    s.chars()
+        .map(|c| match c {
+            '๐'..='๙' => char::from(b'0' + (c as u32 - '๐' as u32) as u8),
+            'ๅ' => '1',
+            '/' => '2',
+            '-' => '3',
+            'ภ' => '4',
+            'ถ' => '5',
+            'ุ' => '6',
+            'ึ' => '7',
+            'ค' => '8',
+            'ต' => '9',
+            'จ' => '0',
+            'ข' => '-',
+            'ใ' => '.',
+            c => c,
+        })
+        .collect()
+}
+
 fn eval(s: &str) -> Option<f64> {
-    let s = s.trim().replace(',', ".");
+    let s = thai_keys(s.trim()).replace(',', ".");
     let mut total = 0.0;
     let mut sign = 1.0;
     for term in split_keep(&s, &['+', '-']) {
@@ -298,6 +324,16 @@ pub fn hot_color() -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::eval;
+
+    #[test]
+    fn eval_reads_math_and_thai_layout() {
+        assert_eq!(eval("12.5"), Some(12.5));
+        assert_eq!(eval("10+5*2"), Some(20.0));
+        assert_eq!(eval("/ถ"), Some(25.0)); // "25" typed with the Thai layout on
+        assert_eq!(eval("๓๐"), Some(30.0));
+        assert_eq!(eval("ๅใถ"), Some(1.5));
+        assert_eq!(eval("abc"), None);
+    }
 
     #[test]
     fn typed_math() {
@@ -606,3 +642,4 @@ pub fn speaker_icon(p: &egui::Painter, r: Rect, c: Color32, on: bool) {
         p.line_segment([x + vec2(2.0, -2.0), x + vec2(-2.0, 2.0)], Stroke::new(1.1, c));
     }
 }
+

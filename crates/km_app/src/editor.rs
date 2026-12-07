@@ -2909,7 +2909,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     ui.data_mut(|d| d.insert_temp(tid, !open));
                 }
                 let (chip, _) = row_ui.allocate_exact_size(vec2(10.0, ROW), Sense::hover());
-                row_ui.painter().rect_filled(Rect::from_center_size(chip.center(), vec2(9.0, 9.0)), 1.0, LABELS[li % LABELS.len()]);
+                row_ui.painter().rect_filled(Rect::from_center_size(chip.center(), vec2(9.0, 9.0)), 1.0, LABELS[layer.label_index() % LABELS.len()]);
                 // fixed-width number column: "9" and "10" must not push the names sideways
                 let (num, _) = row_ui.allocate_exact_size(vec2(NUM_W, ROW), Sense::hover());
                 row_ui.painter().text(num.right_center(), Align2::RIGHT_CENTER, format!("{}", li + 1), theme::mono(11.0), MUTED);
@@ -3310,7 +3310,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     }
                     bar_resp.context_menu(|ui| layer_menu(ui, doc));
                     row_resp.context_menu(|ui| layer_menu(ui, doc));
-                    let c = LABELS[label_idx(*id) % LABELS.len()];
+                    let c = LABELS[layer.label_index() % LABELS.len()];
                     let selected = doc.is_selected(*id);
                     let fill = if selected { c } else { c.gamma_multiply(0.7) };
                     lp.rect_filled(bar, 3.0, fill);
@@ -3342,10 +3342,39 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     }
                 }
                 RowKind::Group(g) => {
-                    for kt in group_key_times(group_props_ref(layer, has_sound(layer, &doc.project.media), *g)) {
+                    let sound = has_sound(layer, &doc.project.media);
+                    let times = group_key_times(group_props_ref(layer, sound, *g));
+                    let fr = 1.0 / comp.fps;
+                    for (k, &kt) in times.iter().enumerate() {
+                        // drag a keyframe along the row (all values of the row's keys at that time move together),
+                        // never past its neighbours; click jumps the playhead to it
+                        let at = pos2(x_of(kt), r.center().y);
+                        let kr = ui.interact(Rect::from_center_size(at, vec2(11.0, 11.0)).intersect(shown), ui.make_persistent_id(("lane_key", *id, *g, k)), Sense::click_and_drag());
+                        if kr.hovered() || kr.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if kr.clicked() {
+                            jump = Some(kt);
+                        }
+                        if kr.dragged()
+                            && let Some(pos) = kr.interact_pointer_pos()
+                        {
+                            let lo = if k > 0 { times[k - 1] + fr } else { f64::MIN };
+                            let hi = times.get(k + 1).map(|n| n - fr).unwrap_or(f64::MAX);
+                            let to = comp.snap(t_of(pos.x)).clamp(lo, hi.max(lo));
+                            if (to - kt).abs() > 1e-9
+                                && let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == *id)
+                            {
+                                for p in group_props(l, sound, *g) {
+                                    for key in p.keys.iter_mut().filter(|key| (key.t - kt).abs() < KEY_EPS) {
+                                        key.t = to;
+                                    }
+                                }
+                            }
+                        }
                         let on = (kt - doc.time).abs() < 0.5 / comp.fps;
-                        let fill = if on { widgets::hot_color() } else { Color32::from_rgb(0xB4, 0xB4, 0xB8) };
-                        diamond(lp, pos2(x_of(kt), r.center().y), 4.5, fill, Stroke::new(1.0, DEEP));
+                        let fill = if on || kr.dragged() { widgets::hot_color() } else if kr.hovered() { Color32::WHITE } else { Color32::from_rgb(0xB4, 0xB4, 0xB8) };
+                        diamond(lp, at, 4.5, fill, Stroke::new(1.0, DEEP));
                     }
                 }
             }

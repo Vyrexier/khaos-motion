@@ -112,6 +112,9 @@ pub struct Layer {
     /// a sound-only copy of a video layer ("Separate audio"); nothing is drawn
     #[serde(default)]
     pub audio_only: bool,
+    /// label color slot (AE label); `None` = picked from the id, so it never changes with the stack order
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<u8>,
     /// AE "Slider Control" effects: named numbers that can be keyframed (audio amplitude lives here)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sliders: Vec<Slider>,
@@ -199,6 +202,14 @@ fn yes() -> bool {
 }
 
 impl Layer {
+    /// Which label color the layer wears: its own, or one picked from its id.
+    pub fn label_index(&self) -> usize {
+        match self.label {
+            Some(l) => l as usize,
+            None => self.id.as_bytes().iter().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(*b as usize)),
+        }
+    }
+
     /// Second of the source media that plays at comp time `t`.
     pub fn source_time(&self, t: f64) -> f64 {
         match &self.time_remap {
@@ -375,6 +386,7 @@ impl Comp {
     pub fn duplicate_layer(&mut self, id: Uuid) -> Option<Uuid> {
         let i = self.layers.iter().position(|l| l.id == id)?;
         let mut copy = self.layers[i].clone();
+        copy.label = Some((copy.label_index() % 240) as u8); // the copy wears the same color
         copy.id = Uuid::new_v4();
         copy.name = format!("{} copy", copy.name);
         let new_id = copy.id;
@@ -392,6 +404,7 @@ impl Comp {
             return None;
         }
         let mut tail = l.clone();
+        tail.label = Some((tail.label_index() % 240) as u8); // both pieces keep the color
         tail.id = Uuid::new_v4();
         tail.source_origin = Some(l.source_origin.unwrap_or(l.start));
         tail.start = t;
@@ -439,6 +452,7 @@ impl Comp {
             time_remap: None,
             audio_levels: Default::default(),
             source_origin: None,
+            label: None,
             effects: Vec::new(),
             masks: Vec::new(),
             follow: None,
