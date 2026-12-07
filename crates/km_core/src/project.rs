@@ -274,9 +274,24 @@ pub struct Transform {
     pub rotation: Prop,
     /// percent
     pub opacity: Prop,
+    /// Scale Y in percent once the Scale link is off (AE's chain icon); `None` = same as Scale.
+    /// shortcut: only the layer's own picture stretches; children get the uniform Scale, upgrade with a full 2D matrix in rig
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_y: Option<Prop>,
 }
 
 impl Transform {
+    /// Height stretch of the layer's own picture: Scale Y over Scale (1 when linked).
+    pub fn stretch(&self, t: f64) -> f64 {
+        match &self.scale_y {
+            Some(sy) => {
+                let sx = self.scale.value_at(t);
+                if sx.abs() < 1e-9 { 1.0 } else { sy.value_at(t) / sx }
+            }
+            None => 1.0,
+        }
+    }
+
     pub fn centered(comp: &Comp) -> Self {
         Transform {
             x: Prop::new(comp.width as f64 / 2.0),
@@ -284,6 +299,7 @@ impl Transform {
             scale: Prop::new(100.0),
             rotation: Prop::new(0.0),
             opacity: Prop::new(100.0),
+            scale_y: None,
         }
     }
 

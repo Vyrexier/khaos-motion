@@ -206,6 +206,8 @@ pub struct Renderer {
     masks: HashMap<uuid::Uuid, MaskTex>,
     /// the last render had every video frame exact
     last_exact: bool,
+    /// rendering at draft resolution while a drag edits the comp
+    draft: bool,
     pub adapter: String,
     pub threads: usize,
 }
@@ -307,6 +309,7 @@ impl Renderer {
             cache: FrameCache::default(),
             masks: HashMap::new(),
             last_exact: false,
+            draft: false,
             adapter: format!("{:?} · {}", info.backend, info.name),
             threads,
         };
@@ -525,11 +528,16 @@ impl Renderer {
     /// Time snaps to the comp's frames. A frame already in the RAM cache is copied back instead
     /// of rendered (AE's green bar); otherwise it is rendered and, once exact, read back into the
     /// cache in the background. Skips the GPU work when nothing that affects the picture changed.
-    pub fn render(&mut self, rs: &egui_wgpu::RenderState, comp: &Comp, media: &[Media], t: f64, res: f32) -> (egui::TextureId, [u32; 2]) {
+    /// `interactive`: the mouse is held (dragging a layer or a value). Edits made then render at
+    /// half resolution and skip the cache, like AE's adaptive resolution; letting go renders full.
+    pub fn render(&mut self, rs: &egui_wgpu::RenderState, comp: &Comp, media: &[Media], t: f64, res: f32, interactive: bool) -> (egui::TextureId, [u32; 2]) {
         let arrived = self.collect_decoded(rs);
         self.collect_readbacks(rs);
         let frame = (t * comp.fps).round() as i64;
         let t = frame as f64 / comp.fps;
+        let changed = self.last.as_ref().is_none_or(|(c, ..)| c != comp);
+        self.draft = interactive && (changed || self.draft);
+        let res = if self.draft { (res * 0.5).max(0.05) } else { res };
         let size = [((comp.width as f32 * res).round() as u32).clamp(1, 8192), ((comp.height as f32 * res).round() as u32).clamp(1, 8192)];
         let need_target = self.target.as_ref().is_none_or(|tg| tg.size != size);
         if need_target {
@@ -549,7 +557,7 @@ impl Renderer {
             self.target = Some(Target { texture, view, id, size });
         }
         // compare, don't serialize: audio-to-keyframes comps hold thousands of keys (MBs of JSON per frame)
-        let comp_same = self.last.as_ref().is_some_and(|(c, ..)| c == comp);
+        let comp_same = !changed;
         if !comp_same || arrived {
             self.cache.clear(); // any edit (or a picture finishing loading) changes every cached frame
         }
@@ -589,7 +597,7 @@ impl Renderer {
         let mut enc = self.encode(rs, &tg.view, size, comp, &built, false);
         // only a finished picture goes in the cache: no image still loading, every video frame exact
         let bytes = padded_row(size[0]) as u64 * size[1] as u64;
-        let cache_it = exact && self.waiting.is_empty() && self.cache.bytes + self.cache.pending_bytes() + bytes <= self.cache.budget;
+        let cache_it = exact && !self.draft && self.waiting.is_empty() && self.cache.bytes + self.cache.pending_bytes() + bytes <= self.cache.budget;
         let readback = cache_it.then(|| {
             let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor { label: Some("km_cache_readback"), size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             enc.copy_texture_to_buffer(
@@ -813,14 +821,15 @@ impl Renderer {
                     km_core::rig::world(comp, layer.id, ts)
                 };
                 let Some(w) = w else { continue };
-                let h = size / 2.0;
+                let h = vec2(size.x / 2.0, size.y / 2.0 * layer.transform.stretch(ts) as f32);
                 let corners = [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].map(|v| {
                     let (x, y) = w.to_world(v.x as f64, v.y as f64);
                     pos2(x as f32, y as f32)
                 });
                 // Shake moves the picture inside the layer's frame, not the frame
                 let base = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                let (uvs, mode) = match fx::shake(&layer.effects, if blur_drop { ts } else { layer.local_time(ts) }) {
+                let hits: Vec<f64> = layer.markers.iter().map(|m| if blur_drop { m.t } else { layer.local_time(m.t) }).collect();
+                let (uvs, mode) = match fx::shake(&layer.effects, if blur_drop { ts } else { layer.local_time(ts) }, &hits) {
                     None => (base, 0.0),
                     Some(sh) => {
                         let (s, c) = (-(sh.rotation as f32).to_radians()).sin_cos();

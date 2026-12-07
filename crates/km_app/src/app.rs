@@ -108,6 +108,8 @@ pub enum Tab {
     Effects,
     /// AE Effect Controls: the selected layer's effects only
     EffectControls,
+    /// AE Tracker: track points, Stabilize, Apply to another layer
+    Tracker,
 }
 
 pub struct Doc {
@@ -148,6 +150,8 @@ pub struct Doc {
     /// a point being tracked, and the comp time it started from
     pub tracking: Option<crate::tracker::Job>,
     pub tracking_from: f64,
+    /// why the last track stopped early (lost the point), shown in the Tracker panel
+    pub track_note: Option<String>,
     /// Pen tool (G) instead of Selection (V)
     pub pen: bool,
 }
@@ -198,6 +202,7 @@ impl Doc {
             audio_request: None,
             tracking: None,
             tracking_from: 0.0,
+            track_note: None,
             pen: false,
             dock,
         }
@@ -213,6 +218,16 @@ impl Doc {
 
     // shortcut: undo snapshots the whole project each frame; fine for phase 1 sizes,
     // switch to command-based undo (Vault 13 - UI Layers, layer 6) when projects get large.
+    /// Bring a panel forward, or put it back if it was closed.
+    pub fn open_tab(&mut self, tab: Tab) {
+        match self.dock.find_tab(&tab) {
+            Some(at) => {
+                let _ = self.dock.set_active_tab(at);
+            }
+            None => self.dock.push_to_focused_leaf(tab),
+        }
+    }
+
     pub fn begin_frame(&mut self) {
         self.frame_start = Some(self.project.clone());
     }

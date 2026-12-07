@@ -15,14 +15,21 @@ pub struct Track {
     pub feature: f64,
     /// half the search box, source pixels
     pub search: f64,
+    /// stop tracking when the match is less sure than this (0..1, AE "If confidence is below")
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f64,
     pub x: Prop,
     pub y: Prop,
 }
 
 impl Track {
     pub fn new(name: String, x: f64, y: f64) -> Self {
-        Track { id: Uuid::new_v4(), name, feature: 16.0, search: 48.0, x: Prop::new(x), y: Prop::new(y) }
+        Track { id: Uuid::new_v4(), name, feature: 16.0, search: 48.0, min_confidence: default_min_confidence(), x: Prop::new(x), y: Prop::new(y) }
     }
+}
+
+fn default_min_confidence() -> f64 {
+    0.7
 }
 
 /// A grey frame, row by row.
@@ -75,6 +82,19 @@ fn ssd(img: &Gray, cx: isize, cy: isize, r: isize, tpl: &[f32], step: isize) -> 
         }
     }
     e
+}
+
+/// How alike the patch at (cx, cy) is to `tpl`, -1..1 (1 = same; normalized cross-correlation,
+/// so a brightness or contrast change doesn't lower it but a different feature does).
+pub fn confidence(img: &Gray, tpl: &[f32], r: usize, cx: f64, cy: f64) -> f32 {
+    let c = patch(img, cx, cy, r);
+    let (mut ct, mut cc, mut tt) = (0.0f32, 0.0f32, 0.0f32);
+    for (a, b) in c.iter().zip(tpl) {
+        ct += a * b;
+        cc += a * a;
+        tt += b * b;
+    }
+    if cc < 1e-3 || tt < 1e-3 { 0.0 } else { ct / (cc * tt).sqrt() }
 }
 
 /// Where the feature `tpl` (radius `r`, centered on `from`) moved to in `img`, searching `search`
@@ -148,6 +168,12 @@ mod tests {
             let f = frame(x, y);
             at = find(&Gray { w: 96, h: 96, px: &f }, &tpl, 8, at, 12);
             assert!((at.0 - x as f64).abs() < 0.6 && (at.1 - y as f64).abs() < 0.6, "frame {k}: {at:?} vs {x},{y}");
+            assert!(confidence(&Gray { w: 96, h: 96, px: &f }, &tpl, 8, at.0, at.1) > 0.9);
         }
+        // the square gone: the best match is poor
+        let empty: Vec<u8> = (0..96 * 96).map(|i| ((i % 96 * 7 + i / 96 * 13) % 40) as u8).collect();
+        let g = Gray { w: 96, h: 96, px: &empty };
+        let lost = find(&g, &tpl, 8, at, 12);
+        assert!(confidence(&g, &tpl, 8, lost.0, lost.1) < 0.6);
     }
 }

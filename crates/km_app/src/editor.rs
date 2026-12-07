@@ -29,6 +29,7 @@ struct Group {
     decimals: usize,
 }
 
+const SCALE_GROUP: usize = 1;
 const GROUPS: [Group; 4] = [
     Group { name: "Position", props: &[0, 1], unit: "", speed: 1.0, decimals: 1 },
     Group { name: "Scale", props: &[2], unit: "%", speed: 0.5, decimals: 1 },
@@ -97,7 +98,7 @@ fn extra(layer: &Layer, sound: bool, g: usize) -> Extra {
 
 /// Param rows of a closed effect or mask are not shown (its header's twirl).
 fn row_hidden(ui: &egui::Ui, layer: &Layer, sound: bool, g: usize) -> bool {
-    let open = |id: (&str, Uuid)| ui.data(|d| d.get_temp::<bool>(ui.make_persistent_id(id))).unwrap_or(true);
+    let open = |id: (&str, Uuid)| ui.data(|d| d.get_temp::<bool>(egui::Id::unique(id))).unwrap_or(true);
     g >= GROUPS.len()
         && match extra(layer, sound, g) {
             Extra::EffectParam(e, _) => layer.effects.get(e).is_some_and(|fx| !open(("fx_open", fx.id))),
@@ -140,6 +141,8 @@ fn row_info(layer: &Layer, sound: bool, g: usize) -> RowInfo {
 
 fn group_props(layer: &mut Layer, sound: bool, g: usize) -> Vec<&mut Prop> {
     match GROUPS.get(g) {
+        // Scale: X, and Y once the link is off
+        Some(_) if g == SCALE_GROUP => std::iter::once(&mut layer.transform.scale).chain(layer.transform.scale_y.as_mut()).collect(),
         Some(gr) => layer.transform.props_mut().into_iter().enumerate().filter(|(i, _)| gr.props.contains(i)).map(|(_, (_, _, p))| p).collect(),
         None => match extra(layer, sound, g) {
             Extra::Remap => layer.time_remap.iter_mut().collect(),
@@ -162,6 +165,7 @@ fn group_props(layer: &mut Layer, sound: bool, g: usize) -> Vec<&mut Prop> {
 fn group_props_ref(layer: &Layer, sound: bool, g: usize) -> Vec<&Prop> {
     let tr = &layer.transform;
     match GROUPS.get(g) {
+        Some(_) if g == SCALE_GROUP => std::iter::once(&tr.scale).chain(tr.scale_y.as_ref()).collect(),
         Some(gr) => gr.props.iter().map(|&i| [&tr.x, &tr.y, &tr.scale, &tr.rotation, &tr.opacity][i]).collect(),
         None => match extra(layer, sound, g) {
             Extra::Remap => layer.time_remap.iter().collect(),
@@ -390,15 +394,9 @@ pub fn menus(ui: &mut egui::Ui, app: &mut KhaosApp) {
             }
         });
         ui.menu_button("Window", |ui| {
-            for (tab, name) in [(Tab::Properties, "Properties"), (Tab::EffectControls, "Effect Controls"), (Tab::Effects, "Effects & Presets"), (Tab::Audio, "Audio"), (Tab::Queue, "Render Queue"), (Tab::Project, "Project")] {
+            for (tab, name) in [(Tab::Properties, "Properties"), (Tab::EffectControls, "Effect Controls"), (Tab::Effects, "Effects & Presets"), (Tab::Audio, "Audio"), (Tab::Tracker, "Tracker"), (Tab::Queue, "Render Queue"), (Tab::Project, "Project")] {
                 if ui.button(name).clicked() {
-                    // bring the panel forward, or put it back if it was closed
-                    match doc.dock.find_tab(&tab) {
-                        Some(at) => {
-                            let _ = doc.dock.set_active_tab(at);
-                        }
-                        None => doc.dock.push_to_focused_leaf(tab),
-                    }
+                    doc.open_tab(tab);
                 }
             }
             ui.separator();
@@ -538,6 +536,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Tab::Timeline => comp.into(),
             Tab::Audio => "Audio".into(),
             Tab::Effects => "Effects & Presets".into(),
+            Tab::Tracker => "Tracker".into(),
             Tab::EffectControls => match self.doc.selected.and_then(|id| self.doc.project.comp().layers.iter().find(|l| l.id == id)) {
                 Some(l) => format!("Effect Controls  {}", l.name).into(),
                 None => "Effect Controls".into(),
@@ -568,6 +567,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Tab::Audio => padded(ui, |ui| audio_panel(ui, self.doc, self.peak)),
             Tab::Effects => padded(ui, |ui| effect_library(ui, self.doc)),
             Tab::EffectControls => padded(ui, |ui| effect_controls(ui, self.doc, self.easy)),
+            Tab::Tracker => padded(ui, |ui| tracker_panel(ui, self.doc)),
             Tab::Queue => padded(ui, |ui| crate::export_ui::queue_panel(ui, &mut self.queue.lock(), self.actions, self.webhook_on)),
         }
     }
@@ -658,6 +658,18 @@ fn group_row(ui: &mut egui::Ui, layer: &mut Layer, sound: bool, g: usize, t: f64
         *graph_sel = g;
     }
     let n = props.len();
+    // AE's chain: Scale X and Y move together until it is clicked off
+    let link_click = g == SCALE_GROUP
+        && icon_button(ui, n == 1, if n == 1 { "Scale X and Y are linked: click to set them apart" } else { "Link Scale X and Y again" }, |p, r, c| {
+            // two chain links side by side: overlapping when linked, pulled apart when not
+            let w = if n == 1 { r.width() * 0.62 } else { r.width() * 0.4 };
+            let h = (r.height() * 0.55).max(5.0);
+            let cy = r.center().y;
+            for x in [r.min.x, r.max.x - w] {
+                p.rect_stroke(Rect::from_min_size(pos2(x, cy - h / 2.0), vec2(w, h)), h / 2.0, Stroke::new(1.3, c), StrokeKind::Inside);
+            }
+        })
+        .clicked();
     let set = |props: &mut Vec<&mut Prop>, vals: &[f64]| {
         for (p, v) in props.iter_mut().zip(vals) {
             let before = p.keys.len();
@@ -699,6 +711,14 @@ fn group_row(ui: &mut egui::Ui, layer: &mut Layer, sound: bool, g: usize, t: f64
             }
         }
     }
+    drop(props);
+    if link_click {
+        let tr = &mut layer.transform;
+        tr.scale_y = match tr.scale_y {
+            Some(_) => None,
+            None => Some(tr.scale.clone()),
+        };
+    }
     jump
 }
 
@@ -706,7 +726,7 @@ fn group_row(ui: &mut egui::Ui, layer: &mut Layer, sound: bool, g: usize, t: f64
 fn effect_header(ui: &mut egui::Ui, layer: &mut Layer, e: usize) {
     let Some(fx) = layer.effects.get(e) else { return };
     let (id, kind, on) = (fx.id, fx.kind, fx.enabled);
-    let open_id = ui.make_persistent_id(("fx_open", id));
+    let open_id = egui::Id::unique(("fx_open", id)); // global: the timeline reads the same switch
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(true);
     if twirl(ui, open).clicked() {
         ui.data_mut(|d| d.insert_temp(open_id, !open));
@@ -760,7 +780,7 @@ fn effect_header(ui: &mut egui::Ui, layer: &mut Layer, e: usize) {
 fn mask_header(ui: &mut egui::Ui, layer: &mut Layer, m: usize) {
     let Some(mask) = layer.masks.get(m) else { return };
     let id = mask.id;
-    let open_id = ui.make_persistent_id(("mask_open", id));
+    let open_id = egui::Id::unique(("mask_open", id));
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(true);
     if twirl(ui, open).clicked() {
         ui.data_mut(|d| d.insert_temp(open_id, !open));
@@ -1411,7 +1431,7 @@ fn layer_menu(ui: &mut egui::Ui, doc: &mut Doc) {
     }
     if ui.button("Reset transform").clicked() {
         for l in comp.layers.iter_mut().filter(|l| ids.contains(&l.id)) {
-            l.transform = Transform { x: Prop::new(cw / 2.0), y: Prop::new(ch / 2.0), scale: Prop::new(100.0), rotation: Prop::new(0.0), opacity: Prop::new(100.0) };
+            l.transform = Transform { x: Prop::new(cw / 2.0), y: Prop::new(ch / 2.0), scale: Prop::new(100.0), rotation: Prop::new(0.0), opacity: Prop::new(100.0), scale_y: None };
         }
         ui.close();
     }
@@ -1488,7 +1508,8 @@ fn viewer(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render:
             })
             .collect();
         r.trim_videos(&on_screen);
-        let (tex, size) = r.render(rs, &comp, &doc.project.media, doc.time, res);
+        let interactive = !doc.playing && ui.input(|i| i.pointer.any_down());
+        let (tex, size) = r.render(rs, &comp, &doc.project.media, doc.time, res, interactive);
         if doc.playing || r.loading() > 0 {
             ui.ctx().request_repaint();
         }
@@ -1514,7 +1535,7 @@ fn viewer(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render:
             continue;
         }
         let size = crate::render::layer_box(layer, gpu.as_ref().map(|(r, _)| &**r), &doc.project.media);
-        let p = Placed { id: layer.id, center: frame.min + vec2(w.x as f32, w.y as f32) * s, size: size * w.scale as f32 * s, angle: w.rot as f32 };
+        let p = Placed { id: layer.id, center: frame.min + vec2(w.x as f32, w.y as f32) * s, size: size * vec2(1.0, layer.transform.stretch(t) as f32) * w.scale as f32 * s, angle: w.rot as f32 };
         if matches!(layer.kind, LayerKind::Null) {
             // nulls don't render; show them as an outlined square with a cross, like AE
             let c = corners(&p);
@@ -1728,6 +1749,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     let mut graph_sel = doc.graph_prop;
     let graph_before = graph_sel; // a menu may also set it this frame
     let mut delete = false;
+    let mut open_tracker = false;
     let mut ungroup_flag = false;
     let mut jump = None;
     let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| has_sound(l, &doc.project.media));
@@ -1739,9 +1761,6 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     // layers with masks this one could ride along
     let path_sources: Vec<(Uuid, String, Vec<String>)> =
         doc.project.comp().layers.iter().filter(|l| l.id != id && !l.masks.is_empty()).map(|l| (l.id, l.name.clone(), l.masks.iter().map(|m| m.name.clone()).collect())).collect();
-    let tracking_now = doc.tracking.as_ref().filter(|j| j.layer == id).map(|j| (j.track, j.done_frames.load(std::sync::atomic::Ordering::Relaxed) as f32 / j.frames.max(1) as f32));
-    let mut track_request: Option<TrackOp> = None;
-    let track_targets: Vec<(Uuid, String)> = doc.project.comp().layers.iter().filter(|l| l.id != id && !l.audio_only).map(|l| (l.id, l.name.clone())).collect();
     let Some(layer) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == id) else {
         doc.select_only(None);
         return;
@@ -1759,7 +1778,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let reset = ui.add(egui::Label::new(RichText::new("Reset").font(theme::body(12.0)).color(widgets::hot_color())).sense(Sense::click()));
             if reset.on_hover_text("Back to the center, 100%, no rotation (removes keyframes)").clicked() {
-                layer.transform = Transform { x: Prop::new(cw / 2.0), y: Prop::new(ch / 2.0), scale: Prop::new(100.0), rotation: Prop::new(0.0), opacity: Prop::new(100.0) };
+                layer.transform = Transform { x: Prop::new(cw / 2.0), y: Prop::new(ch / 2.0), scale: Prop::new(100.0), rotation: Prop::new(0.0), opacity: Prop::new(100.0), scale_y: None };
             }
         });
     });
@@ -1812,8 +1831,8 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
         section(ui, layer, &|e| matches!(e, Extra::Levels), &mut jump, &mut graph_sel);
         ui.label(RichText::new("Left, right in dB  ·  0 = as recorded  ·  more in the Audio panel").font(theme::body(11.0)).color(MUTED));
     }
-    if is_video {
-        tracking_ui(ui, layer, &track_targets, &mut track_request, tracking_now);
+    if is_video && ui.link(RichText::new("Track or stabilize this clip: Window › Tracker").font(theme::body(11.0))).clicked() {
+        open_tracker = true;
     }
     if !layer.sliders.is_empty() || !layer.effects.is_empty() {
         ui.add_space(8.0);
@@ -1894,8 +1913,8 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     if let Some(tj) = jump {
         doc.time = tj;
     }
-    if let Some(op) = track_request {
-        track_op(doc, id, op, t);
+    if open_tracker {
+        doc.open_tab(Tab::Tracker);
     }
 
     // Parent & Link: applies to every selected layer at once (AM links one layer at a time)
@@ -2045,7 +2064,7 @@ fn path_ui(ui: &mut egui::Ui, layer: &mut Layer, sources: &[(Uuid, String, Vec<S
     }
 }
 
-/// Tracker actions, run after Properties lets go of the layer.
+/// Tracker actions, run after the panel lets go of the layer.
 enum TrackOp {
     Add,
     Track(Uuid),
@@ -2053,12 +2072,37 @@ enum TrackOp {
     Delete(Uuid),
     Apply(Uuid, Uuid),
     Stabilize(Uuid),
+    MinConfidence(Uuid, f64),
 }
 
-/// AE Tracker, in Properties for video layers: points, Track ▶, Apply to a layer, Stabilize.
+/// AE Tracker panel (Window › Tracker): track points of the selected video layer, then Stabilize
+/// it or make another layer (a text, a null) follow the point.
+fn tracker_panel(ui: &mut egui::Ui, doc: &mut Doc) {
+    let comp = doc.project.comp();
+    let layer = doc.selected.and_then(|id| comp.layers.iter().find(|l| l.id == id));
+    let video = layer.filter(|l| matches!(l.kind, LayerKind::Media { media } if doc.project.media.iter().any(|m| m.id == media && m.kind == MediaKind::Video)));
+    let Some(layer) = video.cloned() else {
+        ui.label(RichText::new("Select a video layer to track or stabilize it").font(theme::body(12.0)).color(MUTED));
+        return;
+    };
+    let id = layer.id;
+    ui.label(RichText::new(&layer.name).font(theme::medium(13.0)).color(TEXT));
+    let running = doc.tracking.as_ref().filter(|j| j.layer == id).map(|j| (j.track, j.done_frames.load(std::sync::atomic::Ordering::Relaxed) as f32 / j.frames.max(1) as f32));
+    let targets: Vec<(Uuid, String)> = comp.layers.iter().filter(|l| l.id != id && !l.audio_only).map(|l| (l.id, l.name.clone())).collect();
+    let t = comp.snap(doc.time);
+    let mut op = None;
+    tracking_ui(ui, &layer, &targets, &mut op, running);
+    if let Some(note) = &doc.track_note {
+        ui.add_space(6.0);
+        ui.label(RichText::new(note).font(theme::body(11.0)).color(theme::AMBER));
+    }
+    if let Some(op) = op {
+        track_op(doc, id, op, t);
+    }
+}
+
 fn tracking_ui(ui: &mut egui::Ui, layer: &Layer, targets: &[(Uuid, String)], op: &mut Option<TrackOp>, running: Option<(Uuid, f32)>) {
     ui.add_space(8.0);
-    widgets::header(ui, "Tracking");
     for tr in &layer.tracks {
         ui.horizontal(|ui| {
             ui.label(RichText::new(&tr.name).font(theme::medium(12.0)).color(TEXT));
@@ -2071,13 +2115,20 @@ fn tracking_ui(ui: &mut egui::Ui, layer: &Layer, targets: &[(Uuid, String)], op:
                     }
                 }
                 _ => {
-                    if ui.add_enabled(running.is_none(), egui::Button::new("Track ▶")).on_hover_text("Follows the point from the playhead to the end of the layer").clicked() {
+                    if ui.add_enabled(running.is_none(), egui::Button::new("Track forward")).on_hover_text("Follows the point from the playhead to the end of the layer, and stops if it loses it").clicked() {
                         *op = Some(TrackOp::Track(tr.id));
                     }
                     if ui.small_button("Delete").clicked() {
                         *op = Some(TrackOp::Delete(tr.id));
                     }
                 }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Stop below").font(theme::body(11.0)).color(TEXT2));
+            let mut v = tr.min_confidence * 100.0;
+            if hot_value(ui, ("track_conf", tr.id), &mut v, 0.5, 0, "% match") {
+                *op = Some(TrackOp::MinConfidence(tr.id, (v / 100.0).clamp(0.0, 0.99)));
             }
         });
         let keys = tr.x.keys.len();
@@ -2120,6 +2171,11 @@ fn track_op(doc: &mut Doc, layer_id: Uuid, op: TrackOp, t: f64) {
                 l.tracks.push(km_core::track::Track::new(format!("Track Point {n}"), 0.0, 0.0));
             }
         }
+        TrackOp::MinConfidence(tid, v) => {
+            if let Some(tr) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == layer_id).and_then(|l| l.tracks.iter_mut().find(|tr| tr.id == tid)) {
+                tr.min_confidence = v;
+            }
+        }
         TrackOp::Delete(tid) => {
             if let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == layer_id) {
                 l.tracks.retain(|tr| tr.id != tid);
@@ -2149,7 +2205,9 @@ fn track_op(doc: &mut Doc, layer_id: Uuid, op: TrackOp, t: f64) {
                 start: (tr.x.value_at(t0) + hx, tr.y.value_at(t0) + hy),
                 feature: tr.feature,
                 search: tr.search,
+                min_confidence: tr.min_confidence,
             }));
+            doc.track_note = None;
             doc.tracking_from = t0;
         }
         TrackOp::Apply(tid, target) => {
@@ -2208,7 +2266,8 @@ fn poll_tracking(doc: &mut Doc) {
     let Ok(result) = job.result.try_recv() else { return };
     let (layer_id, tid) = (job.layer, job.track);
     doc.tracking = None;
-    let Ok(points) = result else { return };
+    let Ok((points, stop)) = result else { return };
+    doc.track_note = stop;
     let comp = doc.project.comp_mut();
     let fps = comp.fps;
     let t0 = doc.tracking_from;
@@ -2251,7 +2310,7 @@ fn world_box(doc: &Doc, id: Uuid, t: f64, renderer: Option<&crate::render::Rende
     let comp = doc.project.comp();
     let layer = comp.layers.iter().find(|l| l.id == id)?;
     let w = km_core::rig::world(comp, id, t)?;
-    let size = crate::render::layer_box(layer, renderer, &doc.project.media) * w.scale as f32;
+    let size = crate::render::layer_box(layer, renderer, &doc.project.media) * vec2(1.0, layer.transform.stretch(t) as f32) * w.scale as f32;
     let p = Placed { id, center: pos2(w.x as f32, w.y as f32), size, angle: w.rot as f32 };
     Some(Rect::from_points(&corners(&p)))
 }
@@ -2691,11 +2750,6 @@ enum RowKind {
     Group(usize),
 }
 
-fn is_animated(layer: &Layer) -> bool {
-    let tr = &layer.transform;
-    [&tr.x, &tr.y, &tr.scale, &tr.rotation, &tr.opacity].iter().any(|p| p.animated()) || layer.sliders.iter().any(|s| s.prop.animated())
-}
-
 fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached: &[i64]) {
     let comp = doc.project.comp().clone();
     let full = ui.available_rect_before_wrap();
@@ -2779,7 +2833,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         }
         rows.push((layer.id, RowKind::Layer));
         let tid = ui.make_persistent_id(("twirl", layer.id));
-        if ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(is_animated(layer) || doc.selected == Some(layer.id)) {
+        if ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false) {
             let sound = has_sound(layer, &doc.project.media);
             for g in 0..row_count(layer, sound) {
                 if !row_hidden(ui, layer, sound, g) {
@@ -2850,7 +2904,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     row_ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 }
                 let tid = ui.make_persistent_id(("twirl", *id));
-                let open = ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(is_animated(layer) || selected);
+                let open = ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
                 if twirl(&mut row_ui, open).clicked() {
                     ui.data_mut(|d| d.insert_temp(tid, !open));
                 }
@@ -3144,6 +3198,9 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
             jump = Some(tj);
         }
     } else {
+        // marquee: drag on empty lane space to select every layer whose bar it touches (Shift adds)
+        let marquee = ui.interact(body, ui.make_persistent_id("lane_marquee"), Sense::drag());
+        let mut bars: Vec<(Uuid, Rect)> = Vec::new();
         for (i, (id, kind)) in rows.iter().enumerate() {
             let r = Rect::from_min_size(pos2(body.min.x, row_top(i)), vec2(body.width(), ROW));
             if r.max.y <= body.min.y || r.min.y > body.max.y {
@@ -3159,6 +3216,39 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     // click a row to select its layer; drag the bar to slide it in time (keys move with it)
                     let row_resp = ui.interact(shown, ui.make_persistent_id(("lane_row", *id)), Sense::click());
                     let bar_resp = ui.interact(bar.intersect(shown), ui.make_persistent_id(("lane_bar", *id)), Sense::click_and_drag());
+                    bars.push((*id, bar));
+                    // trim like AE: drag either end of the bar to move the in or out point; the picture stays put in time
+                    let grip = |x: f32| Rect::from_center_size(pos2(x, bar.center().y), vec2(8.0, bar.height())).intersect(shown);
+                    let trims = [(true, ui.interact(grip(bar.min.x), ui.make_persistent_id(("trim_in", *id)), Sense::drag())), (false, ui.interact(grip(bar.max.x), ui.make_persistent_id(("trim_out", *id)), Sense::drag()))];
+                    for (is_in, tr) in &trims {
+                        if tr.hovered() || tr.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if tr.dragged()
+                            && let Some(pos) = tr.interact_pointer_pos()
+                        {
+                            let fr = 1.0 / comp.fps;
+                            let tt = comp.snap(t_of(pos.x));
+                            // a clip can't show before its first frame or after its last (a time-remapped one can hold)
+                            let origin = layer.source_origin.unwrap_or(layer.start);
+                            let len = match layer.kind {
+                                LayerKind::Media { media } if layer.time_remap.is_none() => doc.project.media.iter().find(|m| m.id == media).and_then(|m| m.info).map(|i| i.duration).filter(|d| *d > 0.0),
+                                _ => None,
+                            };
+                            let (lo, hi) = len.map(|d| (origin, origin + d)).unwrap_or((f64::MIN, f64::MAX));
+                            if let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == *id) {
+                                if *is_in {
+                                    if l.time_remap.is_none() {
+                                        l.source_origin = Some(origin);
+                                    }
+                                    l.start = tt.clamp(lo, l.end - fr);
+                                } else {
+                                    l.end = tt.clamp(l.start + fr, hi);
+                                }
+                            }
+                        }
+                    }
+                    let trimming = trims.iter().any(|(_, tr)| tr.dragged() || tr.hovered());
                     let mods = ui.input(|i| i.modifiers);
                     if row_resp.clicked() || bar_resp.clicked() || bar_resp.drag_started() {
                         doc.click_select(*id, mods);
@@ -3173,6 +3263,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                         ui.ctx().set_cursor_icon(if bar_resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                     }
                     if bar_resp.dragged_by(egui::PointerButton::Primary)
+                        && !trimming
                         && let Some((orig, dx)) = ui.data(|d| d.get_temp::<(f64, f32)>(origin_id))
                     {
                         let dx = dx + bar_resp.drag_delta().x;
@@ -3259,6 +3350,17 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 }
             }
             lp.hline(r.x_range(), r.max.y, Stroke::new(1.0, Color32::from_white_alpha(5)));
+        }
+        if marquee.dragged()
+            && let (Some(a), Some(b)) = (ui.input(|i| i.pointer.press_origin()), marquee.interact_pointer_pos())
+        {
+            let area = Rect::from_two_pos(a, b);
+            bp.rect(area, 0.0, BRAND_LINE.gamma_multiply(0.12), Stroke::new(1.0, BRAND_LINE), StrokeKind::Inside);
+            let hit: Vec<Uuid> = bars.iter().filter(|(_, br)| br.intersects(area)).map(|(id, _)| *id).collect();
+            let mut sel = if ui.input(|i| i.modifiers.shift) { doc.selection() } else { Vec::new() };
+            sel.extend(hit.into_iter().filter(|h| !sel.contains(h)).collect::<Vec<_>>());
+            doc.select_only(sel.first().copied());
+            doc.also = sel.into_iter().skip(1).collect();
         }
     }
     // current-time indicator

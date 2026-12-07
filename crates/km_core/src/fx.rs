@@ -19,6 +19,10 @@ pub enum EffectKind {
     Color,
     ChromaKey,
     Lens,
+    TurbulentDisplace,
+    MotionTile,
+    Pixelate,
+    Bulge,
 }
 
 /// How a param is edited. `Color` takes three props (r, g, b 0..255).
@@ -57,6 +61,9 @@ const fn color(name: &'static str, rgb: u32) -> ParamDef {
 
 pub const WIGGLE_TYPES: &[&str] = &["Smooth", "Jitter", "Sine"];
 pub const EDGES: &[&str] = &["None", "Tile", "Mirror"];
+pub const SHAKE_STYLES: &[&str] = &["Camera", "Handheld", "Earthquake", "Vibrate", "Impact on markers"];
+pub const DIRECTIONS: &[&str] = &["Both", "Horizontal", "Vertical"];
+const OFF_ON: &[&str] = &["Off", "On"];
 
 const WIGGLE: &[ParamDef] = &[
     choice("Type", 0.0, WIGGLE_TYPES),
@@ -77,6 +84,9 @@ const SHAKE: &[ParamDef] = &[
     num("Twitch", 0.0, 0.0, 100.0, 0.2, 0, "%"),
     choice("Edges", 2.0, EDGES),
     num("Seed", 1.0, 0.0, 9999.0, 0.2, 0, ""),
+    choice("Style", 0.0, SHAKE_STYLES),
+    choice("Direction", 0.0, DIRECTIONS),
+    num("Decay", 0.35, 0.02, 5.0, 0.01, 2, " s"),
 ];
 const FRAME_LOCK: &[ParamDef] = &[num("Frame rate", 12.0, 1.0, 120.0, 0.1, 2, " fps"), num("Blur drop", 0.0, 0.0, 100.0, 0.2, 0, "%")];
 const MOTION_BLUR: &[ParamDef] = &[
@@ -89,6 +99,7 @@ const ZOOM_BLUR: &[ParamDef] = &[
     num("Amount", 30.0, 0.0, 100.0, 0.2, 1, "%"),
     num("Center X", 50.0, -100.0, 200.0, 0.2, 1, "%"),
     num("Center Y", 50.0, -100.0, 200.0, 0.2, 1, "%"),
+    choice("Zoom", 0.0, &["Centered (no size change)", "In", "Out"]),
 ];
 const SHARPEN: &[ParamDef] = &[num("Amount", 50.0, 0.0, 500.0, 0.5, 0, "%")];
 const GLOW: &[ParamDef] = &[
@@ -116,11 +127,37 @@ const LENS: &[ParamDef] = &[
     num("Distortion", 20.0, -100.0, 100.0, 0.2, 0, "%"),
     num("Zoom", 100.0, 10.0, 400.0, 0.2, 0, "%"),
     num("Chromatic", 0.0, 0.0, 50.0, 0.05, 1, " px"),
+    choice("Edges", 0.0, EDGES),
+];
+const TURBULENT: &[ParamDef] = &[
+    num("Amount", 40.0, 0.0, 1000.0, 0.5, 1, " px"),
+    num("Size", 120.0, 2.0, 2000.0, 0.5, 1, " px"),
+    num("Complexity", 3.0, 1.0, 6.0, 0.02, 0, ""),
+    num("Evolution", 0.0, -36000.0, 36000.0, 1.0, 0, "°"),
+    num("Speed", 60.0, -3600.0, 3600.0, 1.0, 0, "°/s"),
+    choice("Pin edges", 1.0, OFF_ON),
+    num("Seed", 1.0, 0.0, 9999.0, 0.2, 0, ""),
+];
+const MOTION_TILE: &[ParamDef] = &[
+    num("Tile width", 100.0, 1.0, 1000.0, 0.2, 1, "%"),
+    num("Tile height", 100.0, 1.0, 1000.0, 0.2, 1, "%"),
+    choice("Mirror edges", 1.0, OFF_ON),
+    num("Phase", 0.0, -360.0, 360.0, 0.5, 0, "°"),
+    choice("Phase shift", 0.0, &["Rows", "Columns"]),
+    num("Offset X", 0.0, -1000.0, 1000.0, 0.2, 1, "%"),
+    num("Offset Y", 0.0, -1000.0, 1000.0, 0.2, 1, "%"),
+];
+const PIXELATE: &[ParamDef] = &[num("Block size", 16.0, 1.0, 500.0, 0.2, 0, " px"), choice("Shape", 0.0, &["Square", "Wide", "Tall"])];
+const BULGE: &[ParamDef] = &[
+    num("Amount", 50.0, -100.0, 100.0, 0.2, 0, "%"),
+    num("Radius", 300.0, 1.0, 5000.0, 1.0, 0, " px"),
+    num("Center X", 50.0, -100.0, 200.0, 0.2, 1, "%"),
+    num("Center Y", 50.0, -100.0, 200.0, 0.2, 1, "%"),
 ];
 
 impl EffectKind {
     /// Menu order, grouped by category.
-    pub const ALL: [EffectKind; 11] = [
+    pub const ALL: [EffectKind; 15] = [
         EffectKind::Wiggle,
         EffectKind::Shake,
         EffectKind::FrameLock,
@@ -132,6 +169,10 @@ impl EffectKind {
         EffectKind::Color,
         EffectKind::ChromaKey,
         EffectKind::Lens,
+        EffectKind::TurbulentDisplace,
+        EffectKind::Bulge,
+        EffectKind::MotionTile,
+        EffectKind::Pixelate,
     ];
 
     pub fn name(self) -> &'static str {
@@ -147,6 +188,10 @@ impl EffectKind {
             EffectKind::Color => "Color Grade",
             EffectKind::ChromaKey => "Chroma Key",
             EffectKind::Lens => "Lens Distortion",
+            EffectKind::TurbulentDisplace => "Turbulent Displace",
+            EffectKind::MotionTile => "Motion Tile",
+            EffectKind::Pixelate => "Pixelate",
+            EffectKind::Bulge => "Bulge / Pinch",
         }
     }
 
@@ -157,23 +202,28 @@ impl EffectKind {
             EffectKind::Glow => "Stylize",
             EffectKind::Color => "Color",
             EffectKind::ChromaKey => "Keying",
-            EffectKind::Lens => "Distort",
+            EffectKind::Lens | EffectKind::TurbulentDisplace | EffectKind::Bulge => "Distort",
+            EffectKind::MotionTile | EffectKind::Pixelate => "Stylize",
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
             EffectKind::Wiggle => "Moves the layer randomly, like AE's wiggle(): position, size, rotation and opacity each with their own amount",
-            EffectKind::Shake => "Camera shake inside the layer's frame, with edges filled by tiling or mirroring. Add Motion Blur to blur it",
+            EffectKind::Shake => "Shake inside the layer's frame, edges filled by tiling or mirroring. Styles: camera, handheld, earthquake, vibrate, and impact hits on the layer's markers (Mark beats). Add Motion Blur to blur it",
             EffectKind::FrameLock => "Plays this layer at a lower frame rate (AE Posterize Time). Blur drop blurs across the held frames",
             EffectKind::MotionBlur => "Blurs anything that moves: keyframes, wiggle, shake and parents. 180° is a film camera",
             EffectKind::Blur => "Blurs the layer; the blur can spread past the layer's edges",
-            EffectKind::ZoomBlur => "Radial blur toward a center point, for punch-in zooms",
+            EffectKind::ZoomBlur => "Radial blur from a center point. Centered keeps the size; In / Out also push the picture",
             EffectKind::Sharpen => "Sharpens edges",
             EffectKind::Glow => "Bright parts bleed light around them",
             EffectKind::Color => "Exposure, contrast, saturation, white balance and hue",
             EffectKind::ChromaKey => "Removes a color (green or blue screen)",
-            EffectKind::Lens => "Barrel or pincushion distortion and color fringing",
+            EffectKind::Lens => "Barrel or pincushion distortion and color fringing. Edges: Tile or Mirror fills the gaps when zoomed out",
+            EffectKind::TurbulentDisplace => "Warps the picture with flowing noise. Speed animates it without keyframes",
+            EffectKind::MotionTile => "Repeats the picture in tiles, mirrored or not: shrink the tile to fill edges after zooms, shakes or lens",
+            EffectKind::Pixelate => "Big square pixels (mosaic)",
+            EffectKind::Bulge => "Swells the picture around a point, or pinches it in with a negative amount",
         }
     }
 
@@ -190,6 +240,10 @@ impl EffectKind {
             EffectKind::Color => COLOR,
             EffectKind::ChromaKey => CHROMA_KEY,
             EffectKind::Lens => LENS,
+            EffectKind::TurbulentDisplace => TURBULENT,
+            EffectKind::MotionTile => MOTION_TILE,
+            EffectKind::Pixelate => PIXELATE,
+            EffectKind::Bulge => BULGE,
         }
     }
 
@@ -345,12 +399,44 @@ pub struct ShakeAt {
     pub edges: usize,
 }
 
-pub fn shake(effects: &[Effect], t: f64) -> Option<ShakeAt> {
+/// `hits`: the layer's marker times in the same clock as `t` (Impact style shakes on each).
+pub fn shake(effects: &[Effect], t: f64, hits: &[f64]) -> Option<ShakeAt> {
     let mut out: Option<ShakeAt> = None;
     for e in effects.iter().filter(|e| e.enabled && e.kind == EffectKind::Shake) {
-        let (amount, freq, rot, zoom, twitch) = (e.value(0, t), e.value(1, t), e.value(2, t), e.value(3, t), e.value(4, t) / 100.0);
+        let (mut amount, freq, mut rot, mut zoom, twitch) = (e.value(0, t), e.value(1, t), e.value(2, t), e.value(3, t), e.value(4, t) / 100.0);
         let seed = (e.value(6, t) as u32).wrapping_mul(977);
-        let n = |c: u32| fractal(seed.wrapping_add(c * 4099), t * freq, 3);
+        let (style, dir) = (e.choice(7, t), e.choice(8, t));
+        // each style is the same noise with its own speed, detail and envelope
+        let (speed, octaves) = match style {
+            1 => (0.3, 2), // handheld: slow sway, mostly turning
+            2 => (1.6, 5), // earthquake: fast and rough, in surges
+            3 => (6.0, 1), // vibrate: a fine buzz
+            4 => (2.0, 3), // impact
+            _ => (1.0, 3), // camera
+        };
+        let env = match style {
+            1 => {
+                rot *= 1.8;
+                zoom *= 0.3;
+                1.0
+            }
+            2 => 0.45 + 0.55 * fractal(seed ^ 0xE47, t * 0.4, 1).abs() * 1.8,
+            3 => {
+                rot *= 0.2;
+                zoom *= 0.2;
+                0.35
+            }
+            // a hit at each marker that dies away over Decay; before the first one, still
+            4 => {
+                let decay = e.value(9, t).max(0.02);
+                hits.iter().filter(|h| **h <= t).map(|h| (-(t - h) / decay).exp()).fold(0.0, f64::max)
+            }
+            _ => 1.0,
+        };
+        amount *= env;
+        rot *= env;
+        zoom *= env;
+        let n = |c: u32| fractal(seed.wrapping_add(c * 4099), t * freq * speed, octaves);
         // twitch: now and then a short, strong jolt (one in ~3 steps at a quarter of the frequency)
         let step = (t * freq * 0.25).floor() as i64;
         let jolt = if twitch > 0.0 && hash(seed ^ 0x5151, step) > 0.35 {
@@ -361,8 +447,8 @@ pub fn shake(effects: &[Effect], t: f64) -> Option<ShakeAt> {
         };
         let k = 1.0 + jolt;
         let s = out.get_or_insert(ShakeAt { x: 0.0, y: 0.0, rotation: 0.0, zoom: 100.0, edges: e.choice(5, t) });
-        s.x += n(0) * amount * k;
-        s.y += n(1) * amount * k;
+        s.x += if dir == 2 { 0.0 } else { n(0) * amount * k };
+        s.y += if dir == 1 { 0.0 } else { n(1) * amount * k };
         s.rotation += n(2) * rot * k;
         s.zoom += zoom + n(3).abs() * zoom * k;
     }
@@ -459,8 +545,21 @@ mod tests {
 
     #[test]
     fn shake_is_off_without_the_effect() {
-        assert!(shake(&[], 1.0).is_none());
-        let s = shake(&[Effect::new(EffectKind::Shake)], 0.3).unwrap();
+        assert!(shake(&[], 1.0, &[]).is_none());
+        let s = shake(&[Effect::new(EffectKind::Shake)], 0.3, &[]).unwrap();
         assert!(s.x.abs() <= 30.0 && s.zoom >= 100.0 && s.edges == 2);
+        // impact: still before the hit, strong right after, calm again later
+        let mut hit = Effect::new(EffectKind::Shake);
+        hit.params[7] = Prop::new(4.0);
+        let fx = [hit];
+        let mag = |t: f64| shake(&fx, t, &[1.0]).map(|s| s.x.abs() + s.y.abs()).unwrap();
+        assert_eq!(mag(0.9), 0.0);
+        let near: f64 = (0..10).map(|i| mag(1.0 + i as f64 * 0.01)).sum();
+        let late: f64 = (0..10).map(|i| mag(4.0 + i as f64 * 0.01)).sum();
+        assert!(near > 1.0 && late < near * 0.01, "{near} {late}");
+        // horizontal only
+        let mut h = Effect::new(EffectKind::Shake);
+        h.params[8] = Prop::new(1.0);
+        assert_eq!(shake(&[h], 0.37, &[]).unwrap().y, 0.0);
     }
 }

@@ -25,6 +25,37 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 fn at(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(src, smp, uv, 0.0); }
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn inside(uv: vec2<f32>) -> f32 { return select(0.0, 1.0, all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))); }
+// read past the frame: 0 = transparent, 1 = tile, 2 = mirror
+fn edge(uv: vec2<f32>, mode: f32) -> vec4<f32> {
+    if (mode < 0.5) { return at(uv) * inside(uv); }
+    if (mode < 1.5) { return at(fract(uv)); }
+    let m = abs(uv - 2.0 * floor((uv + 1.0) * 0.5)); // triangle wave 0..1..0
+    return at(m);
+}
+fn h3(p: vec3<f32>) -> f32 { return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453) * 2.0 - 1.0; }
+// smooth value noise in 3D, about -1..1 (z = evolution)
+fn vnoise(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(mix(h3(i), h3(i + vec3<f32>(1.0, 0.0, 0.0)), u.x), mix(h3(i + vec3<f32>(0.0, 1.0, 0.0)), h3(i + vec3<f32>(1.0, 1.0, 0.0)), u.x), u.y);
+    let b = mix(mix(h3(i + vec3<f32>(0.0, 0.0, 1.0)), h3(i + vec3<f32>(1.0, 0.0, 1.0)), u.x), mix(h3(i + vec3<f32>(0.0, 1.0, 1.0)), h3(i + vec3<f32>(1.0, 1.0, 1.0)), u.x), u.y);
+    return mix(a, b, u.z);
+}
+fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
+    var s = 0.0;
+    var a = 1.0;
+    var n = 0.0;
+    var q = p;
+    for (var k = 0; k < 6; k++) {
+        if (k >= octaves) { break; }
+        s += vnoise(q) * a;
+        n += a;
+        a *= 0.5;
+        q = q * 2.03 + vec3<f32>(17.0, 31.0, 0.0);
+    }
+    return s / n;
+}
 
 // a = (dir x, dir y, sigma px, 0)
 @fragment fn blur(i: V) -> @location(0) vec4<f32> {
@@ -45,13 +76,18 @@ fn inside(uv: vec2<f32>) -> f32 { return select(0.0, 1.0, all(uv >= vec2<f32>(0.
     return sum / wsum;
 }
 
-// a = (center u, center v, amount 0..1, 0)
+// a = (center u, center v, amount 0..1, mode 0 centered / 1 in / 2 out)
 @fragment fn zoom(i: V) -> @location(0) vec4<f32> {
     let c = p.a.xy;
+    // centered spreads the samples both sides of 1, so the picture keeps its size
+    var s0 = 1.0;
+    var s1 = 1.0 - p.a.z;
+    if (p.a.w < 0.5) { s0 = 1.0 + p.a.z * 0.5; s1 = 1.0 - p.a.z * 0.5; }
+    if (p.a.w > 1.5) { s1 = 1.0 + p.a.z; }
     var sum = vec4<f32>(0.0);
     for (var k = 0; k < 48; k++) {
-        let s = 1.0 - p.a.z * f32(k) / 47.0;
-        sum += at(c + (i.uv - c) * s);
+        let s = mix(s0, s1, f32(k) / 47.0);
+        sum += at(c + (i.uv - c) * s) * inside(c + (i.uv - c) * s);
     }
     return sum / 48.0;
 }
@@ -134,24 +170,70 @@ fn inside(uv: vec2<f32>) -> f32 { return select(0.0, 1.0, all(uv >= vec2<f32>(0.
     let ug = base / vec2<f32>(p.a.w, 1.0) + 0.5;
     let ur = (base + dir) / vec2<f32>(p.a.w, 1.0) + 0.5;
     let ub = (base - dir) / vec2<f32>(p.a.w, 1.0) + 0.5;
-    let g = at(ug) * inside(ug);
-    let r = at(ur) * inside(ur);
-    let b = at(ub) * inside(ub);
+    let g = edge(ug, p.b.x);
+    let r = edge(ur, p.b.x);
+    let b = edge(ub, p.b.x);
     return vec4<f32>(r.r, g.g, b.b, max(g.a, max(r.a, b.a)));
+}
+
+// a = (amount px, size px, octaves, evolution turns), b = (pin edges, seed, 0, 0)
+@fragment fn turb(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let q = vec3<f32>(px / max(p.a.y, 1.0) + vec2<f32>(p.b.y * 13.1), p.a.w);
+    let o = i32(p.a.z);
+    var d = vec2<f32>(fbm(q, o), fbm(q + vec3<f32>(41.3, 7.7, 0.0), o)) * p.a.x;
+    // pinned: no movement at the frame's edges, so nothing pulls in from outside
+    if (p.b.x > 0.5) {
+        let e = min(min(i.uv.x, 1.0 - i.uv.x), min(i.uv.y, 1.0 - i.uv.y));
+        d *= smoothstep(0.0, 0.08, e);
+    }
+    return edge((px + d) * p.px.zw, 0.0);
+}
+
+// a = (tile w, tile h, mirror, phase 0..1), b = (phase on columns, offset u, offset v, 0)
+@fragment fn tile(i: V) -> @location(0) vec4<f32> {
+    var q = (i.uv - 0.5) / max(p.a.xy, vec2<f32>(0.001)) + 0.5 - p.b.yz / max(p.a.xy, vec2<f32>(0.001));
+    if (p.b.x > 0.5) {
+        q.y += p.a.w * (floor(q.x) % 2.0);
+    } else {
+        q.x += p.a.w * (floor(q.y) % 2.0);
+    }
+    return edge(q, select(1.0, 2.0, p.a.z > 0.5));
+}
+
+// a = (block w px, block h px, 0, 0)
+@fragment fn pixelate(i: V) -> @location(0) vec4<f32> {
+    let b = max(p.a.xy, vec2<f32>(1.0));
+    let px = (floor(i.uv * p.px.xy / b) + 0.5) * b;
+    return at(px * p.px.zw);
+}
+
+// a = (center u, center v, radius px, amount -1..1)
+@fragment fn bulge(i: V) -> @location(0) vec4<f32> {
+    let d = (i.uv - p.a.xy) * p.px.xy;
+    let r = length(d) / max(p.a.z, 1.0);
+    if (r >= 1.0) { return at(i.uv); }
+    // inside the radius: read closer to the center (swell) or farther (pinch), smooth at the rim
+    let k = 1.0 - p.a.w * (1.0 - r) * (1.0 - r);
+    return edge(p.a.xy + d * k * p.px.zw, 0.0);
 }
 "#;
 
-const ENTRIES: [&str; 9] = ["blur", "zoom", "sharpen", "glow_extract", "glow_combine", "grade", "key", "lens", "mask"];
+const ENTRIES: [&str; 13] = ["blur", "zoom", "sharpen", "glow_extract", "glow_combine", "grade", "key", "lens", "mask", "turb", "tile", "pixelate", "bulge"];
 
 /// One pixel effect with its values at the frame's time, in target pixels.
 pub enum Fx {
     Blur { sigma: f32, h: bool, v: bool },
-    Zoom { center: [f32; 2], amount: f32 },
+    Zoom { center: [f32; 2], amount: f32, mode: f32 },
     Sharpen(f32),
     Glow { threshold: f32, sigma: f32, intensity: f32, tint: [f32; 3] },
     Grade { a: [f32; 4], b: [f32; 4] },
     Key { color: [f32; 3], tolerance: f32, softness: f32, spill: f32, channel: f32 },
-    Lens { k: f32, zoom: f32, chroma: f32 },
+    Lens { k: f32, zoom: f32, chroma: f32, edges: f32 },
+    Turb { amount: f32, size: f32, octaves: f32, evolution: f32, pin: f32, seed: f32 },
+    Tile { size: [f32; 2], mirror: f32, phase: f32, columns: f32, offset: [f32; 2] },
+    Pixelate([f32; 2]),
+    Bulge { center: [f32; 2], radius: f32, amount: f32 },
 }
 
 fn lin(c: f32) -> f32 {
@@ -167,7 +249,7 @@ impl Fx {
                 let dir = e.choice(1, t);
                 Fx::Blur { sigma: v(0) * res / 2.0, h: dir != 2, v: dir != 1 }
             }
-            EffectKind::ZoomBlur => Fx::Zoom { center: [v(1) / 100.0, v(2) / 100.0], amount: (v(0) / 100.0).clamp(0.0, 0.95) },
+            EffectKind::ZoomBlur => Fx::Zoom { center: [v(1) / 100.0, v(2) / 100.0], amount: (v(0) / 100.0).clamp(0.0, 0.95), mode: e.choice(3, t) as f32 },
             EffectKind::Sharpen => Fx::Sharpen(v(0) / 100.0),
             EffectKind::Glow => Fx::Glow { threshold: v(0) / 100.0, sigma: v(1) * res / 2.0, intensity: v(2), tint: e.color(3, t).map(lin) },
             EffectKind::Color => Fx::Grade { a: [v(0), v(1), v(2), v(6)], b: [v(3), v(4), v(5).to_radians(), 0.0] },
@@ -176,7 +258,32 @@ impl Fx {
                 let channel = (0..3).max_by(|a, b| c[*a].total_cmp(&c[*b])).unwrap_or(1) as f32;
                 Fx::Key { color: c.map(lin), tolerance: v(1) / 100.0 * 0.5, softness: v(2) / 100.0 * 0.3, spill: v(3) / 100.0, channel }
             }
-            EffectKind::Lens => Fx::Lens { k: v(0) / 100.0 * 0.6, zoom: v(1) / 100.0, chroma: v(2) * res },
+            EffectKind::Lens => Fx::Lens { k: v(0) / 100.0 * 0.6, zoom: v(1) / 100.0, chroma: v(2) * res, edges: e.choice(3, t) as f32 },
+            // evolution in turns of the noise's z; Speed keeps it moving without keyframes
+            EffectKind::TurbulentDisplace => Fx::Turb {
+                amount: v(0) * res,
+                size: v(1) * res,
+                octaves: v(2).round(),
+                evolution: ((e.value(3, t) + e.value(4, t) * t) / 360.0) as f32,
+                pin: e.choice(5, t) as f32,
+                seed: v(6),
+            },
+            EffectKind::MotionTile => Fx::Tile {
+                size: [v(0) / 100.0, v(1) / 100.0],
+                mirror: e.choice(2, t) as f32,
+                phase: v(3) / 360.0,
+                columns: e.choice(4, t) as f32,
+                offset: [v(5) / 100.0, v(6) / 100.0],
+            },
+            EffectKind::Pixelate => {
+                let b = v(0) * res;
+                Fx::Pixelate(match e.choice(1, t) {
+                    1 => [b * 2.0, b],
+                    2 => [b, b * 2.0],
+                    _ => [b, b],
+                })
+            }
+            EffectKind::Bulge => Fx::Bulge { center: [v(2) / 100.0, v(3) / 100.0], radius: v(1) * res, amount: (v(0) / 100.0).clamp(-1.0, 0.95) },
             _ => return None,
         })
     }
@@ -345,8 +452,8 @@ impl FxGpu {
                 self.blur(rs, enc, pool, cur, other, sigma, h, v);
                 cur
             }
-            Fx::Zoom { center, amount } => {
-                self.pass(rs, enc, pool, 1, cur, cur, other, [center[0], center[1], amount, 0.0], [0.0; 4]);
+            Fx::Zoom { center, amount, mode } => {
+                self.pass(rs, enc, pool, 1, cur, cur, other, [center[0], center[1], amount, mode], [0.0; 4]);
                 other
             }
             Fx::Sharpen(a) => {
@@ -367,8 +474,24 @@ impl FxGpu {
                 self.pass(rs, enc, pool, 6, cur, cur, other, [color[0], color[1], color[2], tolerance], [softness, spill, channel, 0.0]);
                 other
             }
-            Fx::Lens { k, zoom, chroma } => {
-                self.pass(rs, enc, pool, 7, cur, cur, other, [k, zoom.max(0.05), chroma, w / h], [0.0; 4]);
+            Fx::Lens { k, zoom, chroma, edges } => {
+                self.pass(rs, enc, pool, 7, cur, cur, other, [k, zoom.max(0.05), chroma, w / h], [edges, 0.0, 0.0, 0.0]);
+                other
+            }
+            Fx::Turb { amount, size, octaves, evolution, pin, seed } => {
+                self.pass(rs, enc, pool, 9, cur, cur, other, [amount, size, octaves, evolution], [pin, seed, 0.0, 0.0]);
+                other
+            }
+            Fx::Tile { size, mirror, phase, columns, offset } => {
+                self.pass(rs, enc, pool, 10, cur, cur, other, [size[0], size[1], mirror, phase], [columns, offset[0], offset[1], 0.0]);
+                other
+            }
+            Fx::Pixelate(b) => {
+                self.pass(rs, enc, pool, 11, cur, cur, other, [b[0], b[1], 0.0, 0.0], [0.0; 4]);
+                other
+            }
+            Fx::Bulge { center, radius, amount } => {
+                self.pass(rs, enc, pool, 12, cur, cur, other, [center[0], center[1], radius, amount], [0.0; 4]);
                 other
             }
         }
