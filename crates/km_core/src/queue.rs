@@ -32,6 +32,9 @@ pub struct QueueItem {
     /// whether the render queue's Render button picks it up
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// the project's other comps, for comp layers (precomps) in `comp`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comps: Vec<Comp>,
 }
 
 fn yes() -> bool {
@@ -40,7 +43,7 @@ fn yes() -> bool {
 
 impl QueueItem {
     pub fn new(name: String, comp: Comp, media: Vec<Media>, output: PathBuf, preset: String, settings: ExportSettings) -> Self {
-        QueueItem { id: Uuid::new_v4(), name, comp, media, output, preset, settings, status: Status::Queued, enabled: true }
+        QueueItem { id: Uuid::new_v4(), name, comp, media, output, preset, settings, status: Status::Queued, enabled: true, comps: Vec::new() }
     }
 
     /// Frames this item writes: the work area at the output frame rate.

@@ -65,6 +65,10 @@ pub enum Action {
     /// AE Composition > Composition Settings (Ctrl K)
     OpenCompSettings,
     ApplyCompSettings(NewProjectForm),
+    /// open the Voice Over panel (record from the microphone)
+    VoiceOver,
+    /// a finished take (mono 48 kHz, dry): save it and add it as a layer starting at `at`
+    FinishVoice { take: Vec<f32>, at: f64, effects: Vec<km_core::fx::Effect> },
 }
 
 pub struct ConfirmButton {
@@ -110,6 +114,8 @@ pub enum Tab {
     EffectControls,
     /// AE Tracker: track points, Stabilize, Apply to another layer
     Tracker,
+    /// record from the microphone through live effects (Vault: 76 - Audio FX & Voice Over)
+    VoiceOver,
 }
 
 pub struct Doc {
@@ -154,6 +160,12 @@ pub struct Doc {
     pub track_note: Option<String>,
     /// Pen tool (G) instead of Selection (V)
     pub pen: bool,
+    /// 3D: the free views' cameras (Custom, then Top and Front in the 4-view layout), how many
+    /// views the Viewer shows (1, 2 or 4), the gizmo (W / E / R) and whether it uses world axes
+    pub orbits: [crate::view3d::Orbit; 3],
+    pub views: u8,
+    pub gizmo: crate::view3d::GizmoMode,
+    pub gizmo_world: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -204,6 +216,10 @@ impl Doc {
             tracking_from: 0.0,
             track_note: None,
             pen: false,
+            orbits: Default::default(),
+            views: 2,
+            gizmo: crate::view3d::GizmoMode::Move,
+            gizmo_world: false,
             dock,
         }
     }
@@ -363,7 +379,13 @@ pub struct KhaosApp {
     _session: SessionMarker,
     pub gpu: Option<crate::render::Renderer>,
     /// this frame's wgpu state (for work outside the editor's draw, like the save cover)
-    render_state: Option<eframe::egui_wgpu::RenderState>,
+    pub render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// tool calls from outside AI (Vault: 74 - MCP (AI control))
+    pub mcp: Option<crate::mcp::Bridge>,
+    /// microphone for Voice Over
+    pub voice: crate::voice::Voice,
+    /// when each open popup appeared, for its drop-in animation
+    popup_open: std::collections::HashMap<egui::LayerId, f64>,
     pub audio: crate::audio::Audio,
     pub queue: crate::queue::RenderQueue,
     export_form: Option<crate::export_ui::ExportForm>,
@@ -421,7 +443,16 @@ impl KhaosApp {
             started: None,
             screen_since: 0.0,
             shown_screen: None,
+            mcp: None,
+            voice: Default::default(),
+            popup_open: Default::default(),
         };
+        match crate::mcp::Bridge::start(cc.egui_ctx.clone(), app.settings.general.ai_tools) {
+            Ok(b) => app.mcp = Some(b),
+            Err(e) => app
+                .banners
+                .push(format!("AI tools (MCP) couldn't start: {e}")),
+        }
         // `khaos-motion.exe project.kmo` (double-click in Explorer once the installer registers .kmo)
         // a .kmo opens; pictures and clips start a project the way dropping them on Home does
         let arg_path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -459,7 +490,7 @@ impl KhaosApp {
         }
     }
 
-    fn open_doc(&mut self, project: Project, path: Option<PathBuf>) {
+    pub(crate) fn open_doc(&mut self, project: Project, path: Option<PathBuf>) {
         let mut lock = None;
         if let Some(p) = &path {
             match Lock::acquire(p) {
@@ -476,7 +507,7 @@ impl KhaosApp {
         self.screen = Screen::Editor;
     }
 
-    fn new_doc(&mut self, form: &NewProjectForm) {
+    pub(crate) fn new_doc(&mut self, form: &NewProjectForm) {
         let mut comp = Comp::new("Main", form.width, form.height, form.fps, form.duration);
         comp.background = form.background;
         let mut project = Project::new(&form.name, comp);
@@ -485,7 +516,7 @@ impl KhaosApp {
         self.open_doc(project, None);
     }
 
-    fn default_form(&self, name: &str, width: u32, height: u32) -> NewProjectForm {
+    pub(crate) fn default_form(&self, name: &str, width: u32, height: u32) -> NewProjectForm {
         NewProjectForm {
             name: name.into(),
             width,
@@ -524,7 +555,7 @@ impl KhaosApp {
     fn cover_png(&mut self) -> Option<Vec<u8>> {
         let (doc, gpu, rs) = (self.doc.as_ref()?, self.gpu.as_mut()?, self.render_state.as_ref()?);
         let comp = doc.project.comp();
-        let px = gpu.render_to_cpu(rs, comp, &doc.project.media, doc.time, false);
+        let px = gpu.render_to_cpu(rs, comp, &doc.project.comps, &doc.project.media, doc.time, false);
         let img = image::RgbaImage::from_raw(comp.width, comp.height, px)?;
         // 2× the card's 299 px height, so it stays sharp on a 200% display
         let h = 600.min(comp.height);
@@ -535,10 +566,39 @@ impl KhaosApp {
         Some(out.into_inner())
     }
 
+    /// Save a voice-over take as a WAV and put it on a new layer at `at`, with the mic's effects.
+    fn finish_voice(&mut self, ctx: &egui::Context, take: Vec<f32>, at: f64, effects: Vec<km_core::fx::Effect>) {
+        if take.len() < (crate::audio::RATE / 10) as usize {
+            self.toast(ctx, "The take was too short to keep", ToastKind::Error);
+            return;
+        }
+        let path = crate::voice::take_path(self.doc.as_ref().and_then(|d| d.path.as_deref()));
+        let stereo: Vec<f32> = take.iter().flat_map(|v| [*v, *v]).collect();
+        let saved = path.parent().map(std::fs::create_dir_all).transpose().and_then(|_| crate::audio::write_samples(&path, &stereo));
+        if let Err(e) = saved {
+            self.toast(ctx, format!("Couldn't save the take: {e}"), ToastKind::Error);
+            return;
+        }
+        let before = self.doc.as_ref().map(|d| d.project.comp().layers.len()).unwrap_or(0);
+        self.import(ctx, vec![path]);
+        let Some(doc) = &mut self.doc else { return };
+        if doc.project.comp().layers.len() == before {
+            return;
+        }
+        let n = doc.project.comp().layers.iter().filter(|l| l.name.starts_with("Voice over")).count() + 1;
+        let l = &mut doc.project.comp_mut().layers[0];
+        l.shift_time(at - l.start);
+        l.name = format!("Voice over {n}");
+        l.effects = effects.into_iter().map(|mut e| {
+            e.id = Uuid::new_v4();
+            e
+        }).collect();
+        doc.dirty = true;
+    }
+
     /// Returns false if saving failed or was cancelled.
     fn save(&mut self, ctx: &egui::Context, save_as: bool) -> bool {
-        let cover = self.cover_png();
-        let Some(doc) = &mut self.doc else { return false };
+        let Some(doc) = &self.doc else { return false };
         let path = match (&doc.path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -552,22 +612,30 @@ impl KhaosApp {
                 }
             }
         };
-        match file::save(&doc.project, &path, cover.as_deref()) {
-            Ok(()) => {
-                if doc.path.as_ref() != Some(&path) {
-                    doc._lock = Lock::acquire(&path).ok().map(|(l, _)| l);
-                    doc.path = Some(path.clone());
-                }
-                doc.dirty = false;
-                self.settings.push_recent(path);
-                self.toast(ctx, "Saved", ToastKind::Info);
-                true
-            }
+        match self.save_to(ctx, path) {
+            Ok(()) => true,
             Err(e) => {
                 self.toast(ctx, format!("Couldn't save: {e}"), ToastKind::Error);
                 false
             }
         }
+    }
+
+    /// Save the open project to `path` (with its cover), and remember it as the project's file.
+    pub(crate) fn save_to(&mut self, ctx: &egui::Context, path: PathBuf) -> Result<(), String> {
+        let cover = self.cover_png();
+        let Some(doc) = &mut self.doc else {
+            return Err("no project is open".into());
+        };
+        file::save(&doc.project, &path, cover.as_deref()).map_err(|e| e.to_string())?;
+        if doc.path.as_ref() != Some(&path) {
+            doc._lock = Lock::acquire(&path).ok().map(|(l, _)| l);
+            doc.path = Some(path.clone());
+        }
+        doc.dirty = false;
+        self.settings.push_recent(path);
+        self.toast(ctx, "Saved", ToastKind::Info);
+        Ok(())
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -577,8 +645,11 @@ impl KhaosApp {
         }
     }
 
-    fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        let media: Vec<PathBuf> = paths.into_iter().filter(|p| MediaKind::from_path(p) != MediaKind::Other).collect();
+    pub(crate) fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let media: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| MediaKind::from_path(p) != MediaKind::Other)
+            .collect();
         if media.is_empty() {
             self.toast(ctx, "Those files can't be imported yet", ToastKind::Error);
             return;
@@ -622,7 +693,16 @@ impl KhaosApp {
                 }
                 Err(e) => problems.push(format!("{name}: {e}")),
             }
-            let layer = doc.project.comp_mut().add_layer(LayerKind::Media { media: id }, &name);
+            // a 3D model becomes a model layer (and the comp goes 3D)
+            let is_model = doc.project.media.iter().any(|m| m.id == id && m.kind == MediaKind::Model);
+            let kind = if is_model {
+                let c = doc.project.comp_mut();
+                c.enable_3d();
+                LayerKind::Model { media: id, material: km_core::project::Material::Lit, size: (c.width.min(c.height) as f64 * 0.6).round(), animate: true }
+            } else {
+                LayerKind::Media { media: id }
+            };
+            let layer = doc.project.comp_mut().add_layer(kind, &name);
             // a video layer lasts as long as the clip
             let dur = doc.project.media.iter().find(|m| m.id == id).and_then(|m| m.info).map(|i| i.duration).unwrap_or(0.0);
             if dur > 0.0
@@ -683,7 +763,7 @@ impl KhaosApp {
             }
             Action::ImportDialog => {
                 if let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("Media", &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "wav", "mp3", "flac"])
+                    .add_filter("Media", &["png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "wav", "mp3", "flac", "glb", "gltf", "obj"])
                     .pick_files()
                 {
                     self.import(ctx, paths);
@@ -718,6 +798,12 @@ impl KhaosApp {
             Action::DismissRecovery => {}
             Action::FirstRunDone => self.settings.general.first_run_done = true,
             Action::Export => self.open_export(ctx),
+            Action::VoiceOver => {
+                if let Some(doc) = &mut self.doc {
+                    doc.open_tab(Tab::VoiceOver);
+                }
+            }
+            Action::FinishVoice { take, at, effects } => self.finish_voice(ctx, take, at, effects),
             Action::QueueAddProjects => self.queue_add_projects(ctx),
             Action::EditQueueItem(id) => {
                 let q = self.queue.lock();
@@ -769,35 +855,21 @@ impl KhaosApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Key, KeyboardShortcut as K, Modifiers as M};
-        let hit = |m: M, k: Key| ctx.input_mut(|i| i.consume_shortcut(&K::new(m, k)));
-        let ctrl_shift = M::COMMAND | M::SHIFT;
-        if hit(ctrl_shift, Key::S) {
-            self.actions.push(Action::SaveAs);
-        } else if hit(M::COMMAND, Key::S) {
-            self.actions.push(Action::Save);
-        }
-        if hit(M::COMMAND, Key::O) {
-            self.actions.push(Action::OpenDialog);
-        }
-        if hit(M::COMMAND, Key::N) {
-            self.actions.push(Action::OpenNewProjectDialog);
-        }
-        if hit(M::COMMAND, Key::I) {
-            self.actions.push(Action::ImportDialog);
-        }
-        if hit(M::COMMAND, Key::M) {
-            self.actions.push(Action::Export);
-        }
-        if hit(M::COMMAND, Key::Comma) {
-            self.actions.push(Action::OpenSettings);
-        }
-        if !ctx.text_edit_focused() {
-            if hit(ctrl_shift, Key::Z) || hit(M::COMMAND, Key::Y) {
-                self.actions.push(Action::Redo);
-            } else if hit(M::COMMAND, Key::Z) {
-                self.actions.push(Action::Undo);
-            }
+        use crate::keys::Cmd;
+        for cmd in crate::keys::poll(ctx, &self.settings.shortcuts) {
+            let action = match cmd {
+                Cmd::Save => Action::Save,
+                Cmd::SaveAs => Action::SaveAs,
+                Cmd::Open => Action::OpenDialog,
+                Cmd::New => Action::OpenNewProjectDialog,
+                Cmd::Import => Action::ImportDialog,
+                Cmd::Export => Action::Export,
+                Cmd::Settings => Action::OpenSettings,
+                Cmd::Undo => Action::Undo,
+                Cmd::Redo => Action::Redo,
+                _ => continue, // the editor's own (keys::pressed)
+            };
+            self.actions.push(action);
         }
     }
 
@@ -1102,7 +1174,10 @@ impl KhaosApp {
         }
         self.audio.collect();
         let comp = doc.project.comp();
-        let clips = crate::audio::clips(comp, &doc.project.media, &self.audio.cache);
+        let a = &mut self.audio;
+        let fx = &mut a.fx;
+        let clips = crate::audio::clips(comp, &doc.project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
+        fx.collect();
         let clock = self.audio.sync(doc.playing, doc.time, comp.work(), clips);
         doc.audio_clock = clock.is_some();
         if let Some(t) = clock {
@@ -1242,7 +1317,8 @@ impl KhaosApp {
         self.settings.render.last = form.settings.clone();
         self.settings.render.last_preset = form.preset.clone();
         let name = format!("{} · {}", doc.title().trim_end_matches(&format!(".{}", file::EXT)), comp.name);
-        let item = km_core::queue::QueueItem::new(name, comp, doc.project.media.clone(), form.output, form.preset, form.settings);
+        let mut item = km_core::queue::QueueItem::new(name, comp, doc.project.media.clone(), form.output, form.preset, form.settings);
+        item.comps = doc.project.comps.clone();
         self.queue.lock().add(item);
         // show the queue so the progress is in view
         if let Some(doc) = &mut self.doc {
@@ -1275,7 +1351,9 @@ impl KhaosApp {
                     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     let dir = r.output_dir.clone().or_else(|| path.parent().map(PathBuf::from)).unwrap_or_default();
                     let output = crate::export_ui::output_for(&dir, &stem, &settings);
-                    self.queue.lock().add(km_core::queue::QueueItem::new(format!("{stem} · {}", comp.name), comp, project.media.clone(), output, preset.clone(), settings.clone()));
+                    let mut item = km_core::queue::QueueItem::new(format!("{stem} · {}", comp.name), comp, project.media.clone(), output, preset.clone(), settings.clone());
+                    item.comps = project.comps.clone();
+                    self.queue.lock().add(item);
                     added += 1;
                 }
                 Err(e) => self.banners.push(format!("Couldn't add {}: {e}", file_name(&path))),
@@ -1374,6 +1452,7 @@ impl eframe::App for KhaosApp {
             Screen::Editor => self.screen = Screen::Home,
             Screen::Settings => settings_ui::show(ui, self),
         }
+        crate::mcp::pump(self, &ctx);
         let interacting = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
         if let Some(doc) = &mut self.doc {
             doc.end_frame(interacting, steps);
@@ -1388,6 +1467,7 @@ impl eframe::App for KhaosApp {
         self.autosave(&ctx);
         self.save_settings_if_changed(&ctx);
         self.window_title(&ctx);
+        crate::widgets::animate_popups(&ctx, &mut self.popup_open, anim, self.settings.appearance.animation_speed);
     }
 
     fn on_exit(&mut self) {

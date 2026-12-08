@@ -89,6 +89,8 @@ pub fn probe(path: &Path, kind: MediaKind) -> Result<MediaInfo, String> {
                 _ => Err("no sound in this file".into()),
             }
         }
+        // models are read when drawn (crate::model); no size or length to probe
+        MediaKind::Model => Ok(MediaInfo { width: 0, height: 0, fps: 0.0, duration: 0.0, has_audio: false }),
         _ => Err("not a picture or video".into()),
     }
 }

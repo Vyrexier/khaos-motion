@@ -221,17 +221,126 @@ pub struct Mask {
     pub opacity: Prop,
     /// pixels, + grows
     pub expansion: Prop,
+    /// the path's keyframes (AE Mask Path stopwatch); empty = `path` all the time
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_keys: Vec<PathKey>,
+}
+
+/// The whole shape at a time; between two keys every point moves to its match (a morph).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PathKey {
+    pub t: f64,
+    pub path: Path,
+    /// how the segment that leaves this key eases
+    #[serde(default = "linear")]
+    pub ease: crate::anim::Ease,
+}
+
+fn linear() -> crate::anim::Ease {
+    crate::anim::Ease::Linear
+}
+
+impl Path {
+    /// `n` corner points spread evenly along the path (for morphing paths with different point counts).
+    pub fn resample(&self, n: usize) -> Path {
+        let poly = self.flatten();
+        let len = length(&poly);
+        let count = if self.closed { n } else { n.max(2) };
+        let step = if self.closed { len / n as f64 } else { len / (count - 1) as f64 };
+        let points = (0..count)
+            .map(|k| Vertex { p: point_at(&poly, (k as f64 * step).min(len)).map(|(p, _)| p).unwrap_or_default(), ..Default::default() })
+            .collect();
+        Path { points, closed: self.closed }
+    }
+
+    /// The shape `k` (0..1) of the way from `self` to `to`.
+    pub fn lerp(&self, to: &Path, k: f64) -> Path {
+        let (a, b) = if self.points.len() == to.points.len() && self.closed == to.closed {
+            (self.clone(), to.clone())
+        } else {
+            let n = self.points.len().max(to.points.len()).max(24);
+            (self.resample(n), to.resample(n))
+        };
+        let mix = |x: [f64; 2], y: [f64; 2]| [x[0] + (y[0] - x[0]) * k, x[1] + (y[1] - x[1]) * k];
+        let points = a.points.iter().zip(&b.points).map(|(u, v)| Vertex { p: mix(u.p, v.p), i: mix(u.i, v.i), o: mix(u.o, v.o) }).collect();
+        Path { points, closed: if k < 0.5 { a.closed } else { b.closed } }
+    }
+}
+
+impl Mask {
+    /// The path at time `t` (morphing between its keyframes).
+    pub fn path_at(&self, t: f64) -> Path {
+        let k = &self.path_keys;
+        let (Some(first), Some(last)) = (k.first(), k.last()) else { return self.path.clone() };
+        if t <= first.t {
+            return first.path.clone();
+        }
+        if t >= last.t {
+            return last.path.clone();
+        }
+        let j = k.iter().position(|key| key.t >= t).unwrap_or(k.len() - 1);
+        let (a, b) = (&k[j - 1], &k[j]);
+        let (mut ka, mut kb) = (crate::anim::Key::new(a.t, 0.0), crate::anim::Key::new(b.t, 1.0));
+        a.ease.apply(&mut ka);
+        b.ease.apply(&mut kb);
+        a.path.lerp(&b.path, crate::anim::seg_ease(&ka, &kb, (t - a.t) / (b.t - a.t)))
+    }
+
+    /// The path to edit at `t`: once it has keys, the key at `t` (made from the shape there if
+    /// there is none yet), like editing an animated value in AE.
+    pub fn path_mut_at(&mut self, t: f64) -> &mut Path {
+        if self.path_keys.is_empty() {
+            return &mut self.path;
+        }
+        let i = match self.path_keys.iter().position(|k| (k.t - t).abs() < 1e-4) {
+            Some(i) => i,
+            None => {
+                let path = self.path_at(t);
+                self.path_keys.push(PathKey { t, path, ease: crate::anim::Ease::Linear });
+                self.path_keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+                self.path_keys.iter().position(|k| (k.t - t).abs() < 1e-4).expect("just added")
+            }
+        };
+        &mut self.path_keys[i].path
+    }
+
+    /// Stopwatch: start animating (a key at `t`), or add / remove the key at `t`.
+    pub fn toggle_path_key(&mut self, t: f64) {
+        if let Some(i) = self.path_keys.iter().position(|k| (k.t - t).abs() < 1e-4) {
+            let p = self.path_keys.remove(i).path;
+            if self.path_keys.is_empty() {
+                self.path = p; // the last key's shape stays
+            }
+        } else {
+            let path = self.path_at(t);
+            self.path_keys.push(PathKey { t, path, ease: crate::anim::Ease::Linear });
+            self.path_keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+    }
+
+    /// A key at `t` with another shape (e.g. the lower eyelid, so the upper one closes onto it).
+    pub fn key_shape(&mut self, t: f64, shape: Path) {
+        if self.path_keys.is_empty() {
+            let now = self.path.clone();
+            self.path_keys.push(PathKey { t: if t > 0.0 { 0.0 } else { t - 0.5 }, path: now, ease: crate::anim::Ease::Easy });
+        }
+        *self.path_mut_at(t) = shape;
+        if let Some(k) = self.path_keys.iter_mut().find(|k| (k.t - t).abs() < 1e-4) {
+            k.ease = crate::anim::Ease::Easy;
+        }
+    }
 }
 
 impl Mask {
     pub fn new(name: String, path: Path) -> Self {
         let mode = if path.closed { MaskMode::Add } else { MaskMode::None };
-        Mask { id: Uuid::new_v4(), name, path, mode, inverted: false, feather: Prop::new(0.0), opacity: Prop::new(100.0), expansion: Prop::new(0.0) }
+        Mask { id: Uuid::new_v4(), name, path, mode, inverted: false, feather: Prop::new(0.0), opacity: Prop::new(100.0), expansion: Prop::new(0.0), path_keys: Vec::new() }
     }
 
     /// Does this mask cut the layer? (closed and not mode None)
     pub fn cuts(&self) -> bool {
-        self.path.closed && self.mode != MaskMode::None && self.path.points.len() >= 3
+        let p = self.path_keys.first().map(|k| &k.path).unwrap_or(&self.path);
+        p.closed && self.mode != MaskMode::None && p.points.len() >= 3
     }
 }
 
@@ -245,7 +354,7 @@ pub fn mask_coverage(masks: &[Mask], t: f64, w: usize, h: usize, scale: f64, to_
     let start: f32 = if first.mode == MaskMode::Add { 0.0 } else { 1.0 };
     let mut c = vec![start; w * h];
     for m in active {
-        let poly: Vec<[f64; 2]> = m.path.flatten().into_iter().map(&to_px).collect();
+        let poly: Vec<[f64; 2]> = m.path_at(t).flatten().into_iter().map(&to_px).collect();
         let poly = offset(&poly, m.expansion.value_at(t) * scale);
         let mut cov = rasterize(&poly, w, h);
         feather(&mut cov, w, h, m.feather.value_at(t).max(0.0) * scale);
@@ -301,6 +410,18 @@ mod tests {
         add.inverted = true;
         let c = mask_coverage(&[add], 0.0, 8, 8, 1.0, |p| p).unwrap();
         assert_eq!((c[0], c[7]), (0.0, 1.0));
+        // a keyed path morphs: halfway between a 4 px and an 8 px square covers the 6 px one
+        let mut grow = Mask::new("g".into(), square(4.0));
+        grow.toggle_path_key(0.0);
+        *grow.path_mut_at(2.0) = square(8.0);
+        let mid = grow.path_at(1.0);
+        assert_eq!(mid.points[2].p, [6.0, 6.0]);
+        // different point counts morph too (resampled)
+        let tri = Path { points: [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]].map(|p| Vertex { p, ..Default::default() }).to_vec(), closed: true };
+        assert_eq!(square(4.0).lerp(&tri, 0.5).points.len(), 24);
+        grow.toggle_path_key(0.0);
+        grow.toggle_path_key(2.0);
+        assert!(grow.path_keys.is_empty() && grow.path == square(8.0));
         let open = Mask::new("o".into(), Path { closed: false, ..square(4.0) });
         assert!(mask_coverage(&[open], 0.0, 8, 8, 1.0, |p| p).is_none());
     }

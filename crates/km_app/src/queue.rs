@@ -254,7 +254,7 @@ fn render_item(rs: &RenderState, item: &QueueItem, cancel: &AtomicBool, tx: &Sen
                 cache.insert(m.path.clone(), d);
             }
         }
-        let clips = audio::clips(comp, &item.media, &cache);
+        let clips = audio::clips(comp, &item.media, &cache, &mut audio::fx_now);
         if clips.is_empty() {
             None
         } else {
@@ -278,7 +278,7 @@ fn render_item(rs: &RenderState, item: &QueueItem, cancel: &AtomicBool, tx: &Sen
                 }
                 return Err("cancelled".to_owned());
             }
-            let mut px = renderer.render_to_cpu(rs, comp, &item.media, ws + i as f64 / fps, s.alpha);
+            let mut px = renderer.render_to_cpu(rs, comp, &item.comps, &item.media, ws + i as f64 / fps, s.alpha);
             if s.alpha {
                 unpremultiply(&mut px);
             }

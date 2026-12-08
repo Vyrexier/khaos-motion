@@ -217,9 +217,403 @@ fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
     let k = 1.0 - p.a.w * (1.0 - r) * (1.0 - r);
     return edge(p.a.xy + d * k * p.px.zw, 0.0);
 }
+// a = (dir x, dir y, length px, 0)
+@fragment fn dblur(i: V) -> @location(0) vec4<f32> {
+    let d = p.a.xy * p.px.zw * p.a.z;
+    var sum = vec4<f32>(0.0);
+    for (var k = 0; k < 48; k++) {
+        let q = i.uv + d * (f32(k) / 47.0 - 0.5);
+        sum += at(q) * inside(q);
+    }
+    return sum / 48.0;
+}
+
+// a = (dir x, dir y, radius px, 0 max / 1 min)
+@fragment fn minmax(i: V) -> @location(0) vec4<f32> {
+    let n = i32(min(ceil(p.a.z), 64.0));
+    let step = p.a.z / max(f32(n), 1.0);
+    let d = p.a.xy * p.px.zw * step;
+    var m = at(i.uv);
+    for (var k = -64; k <= 64; k++) {
+        if (abs(k) > n) { continue; }
+        let q = i.uv + d * f32(k);
+        let c = at(q) * inside(q);
+        if (p.a.w < 0.5) { m = max(m, c); } else { m = min(m, c); }
+    }
+    return m;
+}
+
+// a = (center u, center v, direction rad, width px), b = (light rgb, sweep), c = (edge, edge thickness px, shape, reception)
+@fragment fn sweep(i: V) -> @location(0) vec4<f32> {
+    let o = at(i.uv);
+    let rel = i.uv * p.px.xy - p.a.xy * p.px.xy;
+    let x = abs(dot(rel, vec2<f32>(cos(p.a.z), sin(p.a.z)))) / max(p.a.w, 0.5);
+    var band = exp(-x * x * 3.0);
+    if (p.c.z < 0.5) { band = max(1.0 - x, 0.0); } else if (p.c.z > 1.5) { band = select(0.0, 1.0, x < 1.0); }
+    // rim: how far the alpha drops within the edge thickness around this pixel
+    let e = max(p.c.y, 0.5) * p.px.zw;
+    var lo = o.a;
+    for (var k = 0; k < 8; k++) {
+        let ang = f32(k) * 0.785398;
+        lo = min(lo, at(i.uv + vec2<f32>(cos(ang), sin(ang)) * e).a);
+    }
+    let rim = clamp(o.a - lo, 0.0, 1.0);
+    let light = clamp(band * p.b.w * o.a + band * p.c.x * rim, 0.0, 4.0);
+    if (p.c.w > 1.5) { // cutout: only the light, inside the layer
+        let a = clamp(light, 0.0, 1.0);
+        return vec4<f32>(p.b.rgb * a, a);
+    }
+    var rgb = o.rgb + p.b.rgb * light;
+    var a = o.a;
+    if (p.c.w > 0.5) { // composite: the band also shows where the layer is empty
+        let la = clamp(band * p.b.w, 0.0, 1.0) * (1.0 - o.a);
+        rgb += p.b.rgb * la;
+        a += la;
+    }
+    return vec4<f32>(min(rgb, vec3<f32>(a)), a);
+}
+
+// a = (center u, center v, half fov rad, reverse), b = (radius px of the fov edge, 0, 0, 0)
+@fragment fn optics(i: V) -> @location(0) vec4<f32> {
+    let c = p.a.xy * p.px.xy;
+    let d = i.uv * p.px.xy - c;
+    let r = length(d) / max(p.b.x, 1.0);
+    let f = max(p.a.z, 0.001);
+    var rs = atan(r * tan(f)) / f;
+    if (p.a.w < 0.5) {
+        if (r * f >= 1.5707) { return vec4<f32>(0.0); }
+        rs = tan(r * f) / tan(f);
+    }
+    let src = c + d * (rs / max(r, 0.00001));
+    return edge(src * p.px.zw, 0.0);
+}
+
+fn h1(x: f32) -> f32 { return fract(sin(x * 12.9898 + 78.233) * 43758.5453); }
+// a = (shift px, block px, rgb split px, step), b = (density, seed, scanlines, row px)
+@fragment fn glitch(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let s = p.a.w * 7.13 + p.b.y * 3.7;
+    let row = floor(px.y / max(p.a.y, 1.0));
+    let hit = h1(row * 1.31 + s) < p.b.x;
+    var dx = 0.0;
+    if (hit) { dx = (h1(row * 2.7 + s + 5.0) * 2.0 - 1.0) * p.a.x; }
+    // now and then a wide tear jumps further
+    let big = floor(px.y / max(p.a.y * 4.0, 1.0));
+    if (h1(big * 0.77 + s + 11.0) < p.b.x * 0.35) { dx += (h1(big + s) * 2.0 - 1.0) * p.a.x * 1.5; }
+    let uv = vec2<f32>((px.x + dx) * p.px.z, i.uv.y);
+    let o = vec2<f32>(p.a.z * select(0.35, 1.0, hit) * p.px.z, 0.0);
+    let cr = at(uv + o) * inside(uv + o);
+    let cg = at(uv) * inside(uv);
+    let cb = at(uv - o) * inside(uv - o);
+    let line = 1.0 - p.b.z * 0.6 * f32(i32(floor(px.y / max(p.b.w, 1.0))) % 2);
+    return vec4<f32>(vec3<f32>(cr.r, cg.g, cb.b) * line, max(cg.a, max(cr.a, cb.a)));
+}
+
+// a = (center u, center v, half size u, half size v), b = (style, bend, h distortion, v distortion), c = (vertical axis, 0, 0, 0)
+@fragment fn warp(i: V) -> @location(0) vec4<f32> {
+    let half = max(p.a.zw, vec2<f32>(0.0001));
+    var q = (i.uv - p.a.xy) / half;
+    let vert = p.c.x > 0.5;
+    if (vert) { q = q.yx; }
+    let b = p.b.y;
+    var s = q;
+    switch i32(p.b.x + 0.5) {
+        case 0: { // arc: rows bend around a circle below (or above) the middle
+            if (abs(b) > 0.001) {
+                let rad = 1.0 / abs(b);
+                let sg = sign(b);
+                let qy = q.y * sg;
+                let rho = length(vec2<f32>(q.x, qy - rad));
+                let phi = atan2(q.x, rad - qy);
+                s = vec2<f32>(phi * rad, (rad - rho) * sg);
+            }
+        }
+        case 1: { s.y = q.y + b * 0.5 * (1.0 - q.x * q.x); }
+        case 2: { s.y = q.y / max(1.0 + b * 0.6 * max(1.0 - q.x * q.x, 0.0), 0.05); }
+        case 3: { s.y = q.y - b * 0.3 * sin(q.x * 3.14159); }
+        case 4: { s.y = q.y - b * 0.2 * sin(q.x * 6.28318); }
+        case 5: { s.y = q.y + b * 0.5 * q.x; }
+        case 6: { s = q * (1.0 - b * 0.5 * max(1.0 - dot(q, q), 0.0)); }
+        case 7: { s.x = q.x / max(1.0 - b * 0.5 * max(1.0 - q.y * q.y, 0.0), 0.05); }
+        default: { // twist: turns most in the middle
+            let k = max(1.0 - length(q), 0.0);
+            let ang = b * 3.14159 * k * k;
+            s = vec2<f32>(q.x * cos(ang) - q.y * sin(ang), q.x * sin(ang) + q.y * cos(ang));
+        }
+    }
+    // perspective-like: one side taller (horizontal) or wider (vertical)
+    s.y = s.y / max(1.0 + p.b.z * 0.5 * q.x, 0.05);
+    s.x = s.x / max(1.0 + p.b.w * 0.5 * q.y, 0.05);
+    if (vert) { s = s.yx; }
+    return edge(p.a.xy + s * half, 0.0);
+}
+
+// a = (center u, center v, radius px, angle rad)
+@fragment fn swirl(i: V) -> @location(0) vec4<f32> {
+    let d = (i.uv - p.a.xy) * p.px.xy;
+    let r = length(d) / max(p.a.z, 1.0);
+    if (r >= 1.0) { return at(i.uv); }
+    let k = 1.0 - r;
+    let ang = -p.a.w * k * k;
+    let s = vec2<f32>(d.x * cos(ang) - d.y * sin(ang), d.x * sin(ang) + d.y * cos(ang));
+    return edge(p.a.xy + s * p.px.zw, 0.0);
+}
+
+// a = (dir x, dir y, offset px, blur px), b = (edges, 0, 0, 0)
+@fragment fn swipe(i: V) -> @location(0) vec4<f32> {
+    let d = p.a.xy * p.px.zw;
+    var sum = vec4<f32>(0.0);
+    for (var k = 0; k < 32; k++) {
+        sum += edge(i.uv - d * (p.a.z + (f32(k) / 31.0 - 0.5) * p.a.w), p.b.x);
+    }
+    return sum / 32.0;
+}
+
+// src = picture, aux = light; b.w = weight. Light adds (hot cores burn to white).
+@fragment fn add_light(i: V) -> @location(0) vec4<f32> {
+    let o = at(i.uv);
+    let g = textureSampleLevel(aux, smp, i.uv, 0.0) * p.b.w;
+    return clamp(vec4<f32>(o.rgb + g.rgb, o.a + g.a * (1.0 - o.a)), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+// a = (shadows rgb, blend), b = (midtones rgb, 0), c = (highlights rgb, 0)
+@fragment fn toner(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    if (c.a <= 0.0) { return c; }
+    let rgb = c.rgb / c.a;
+    let l = sqrt(clamp(luma(rgb), 0.0, 1.0)); // closer to how bright it looks
+    var t = mix(p.a.rgb, p.b.rgb, clamp(l * 2.0, 0.0, 1.0));
+    if (l > 0.5) { t = mix(p.b.rgb, p.c.rgb, clamp(l * 2.0 - 1.0, 0.0, 1.0)); }
+    return vec4<f32>(mix(t, rgb, p.a.w) * c.a, c.a);
+}
+
+// one ink's coverage (0..1) at pixel `px`: a screen of cells `s` px wide turned by `ang`; the cell
+// samples the picture at its middle and `ink` picks the amount from it. shape: 0 dots, 1 lines, 2 squares
+fn ht_cell(px: vec2<f32>, s: f32, ang: f32) -> vec2<f32> {
+    let cs = vec2<f32>(cos(ang), sin(ang));
+    return vec2<f32>(px.x * cs.x + px.y * cs.y, -px.x * cs.y + px.y * cs.x) / s;
+}
+fn ht_center(q: vec2<f32>, s: f32, ang: f32) -> vec2<f32> {
+    let m = (floor(q) + 0.5) * s;
+    let cs = vec2<f32>(cos(ang), sin(ang));
+    return vec2<f32>(m.x * cs.x - m.y * cs.y, m.x * cs.y + m.y * cs.x);
+}
+fn ht_cover(q: vec2<f32>, v: f32, shape: f32, s: f32) -> f32 {
+    let f = fract(q) - 0.5;
+    var d = length(f);
+    var r = sqrt(max(v, 0.0) / 3.14159265);
+    if (shape > 1.5) { d = max(abs(f.x), abs(f.y)); r = sqrt(max(v, 0.0)) * 0.5; }
+    else if (shape > 0.5) { d = abs(f.y); r = max(v, 0.0) * 0.5; }
+    let aa = 0.75 / max(s, 1.0); // about one pixel of soft edge
+    return 1.0 - smoothstep(r - aa, r + aa, d);
+}
+fn ht_straight(uv: vec2<f32>) -> vec4<f32> {
+    let c = at(uv);
+    return vec4<f32>(c.rgb / max(c.a, 1e-5), c.a);
+}
+fn ht_contrast(v: f32, k: f32) -> f32 { return clamp((v - 0.5) * k + 0.5, 0.0, 1.0); }
+// a = (cell px, angle rad, mode 0 b&w / 1 cmyk / 2 own colors, shape), b = (ink rgb, blend), c = (paper rgb, contrast factor)
+@fragment fn halftone(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let s = max(p.a.x, 2.0);
+    let k = p.c.w;
+    let orig = at(i.uv);
+    var rgb: vec3<f32>;
+    if (p.a.z > 0.5 && p.a.z < 1.5) {
+        // CMYK: four screens at their own angles (C 15°, M 75°, Y 0°, K 45° from the Angle)
+        let base = p.a.y - 0.7853982;
+        let angs = vec4<f32>(base + 0.2617994, base + 1.3089969, base, base + 0.7853982);
+        var cov = vec4<f32>(0.0);
+        for (var n = 0; n < 4; n++) {
+            let q = ht_cell(px, s, angs[n]);
+            let c = ht_straight(ht_center(q, s, angs[n]) * p.px.zw);
+            let g = pow(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+            let kk = 1.0 - max(max(g.r, g.g), g.b);
+            let cmy = (1.0 - g - kk) / max(1.0 - kk, 1e-4);
+            let amt = vec4<f32>(cmy, kk)[n];
+            cov[n] = ht_cover(q, ht_contrast(amt, k) * c.a, p.a.w, s);
+        }
+        // inks on the paper color
+        rgb = p.c.rgb * pow((vec3<f32>(1.0) - cov.xyz) * (1.0 - cov.w), vec3<f32>(2.2));
+    } else {
+        let q = ht_cell(px, s, p.a.y);
+        let c = ht_straight(ht_center(q, s, p.a.y) * p.px.zw);
+        let l = pow(clamp(luma(c.rgb), 0.0, 1.0), 1.0 / 2.2);
+        if (p.a.z < 0.5) {
+            // two colors: the ink grows where the picture is as dark (or, light ink on dark paper,
+            // as bright) as the ink, so the picture stays the right way round
+            let amt = select(1.0 - l, l, luma(p.b.rgb) > luma(p.c.rgb));
+            let cov = ht_cover(q, ht_contrast(amt, k) * c.a, p.a.w, s);
+            rgb = mix(p.c.rgb, p.b.rgb, cov);
+        } else {
+            // the picture's own colors: bright parts get big dots of their color
+            let cov = ht_cover(q, ht_contrast(l, k) * c.a, p.a.w, s);
+            rgb = mix(p.c.rgb, c.rgb, cov);
+        }
+    }
+    // the paper covers the layer's shape; mix back toward the original
+    let a = orig.a;
+    let out = vec4<f32>(rgb * a, a);
+    return mix(out, orig, p.b.w);
+}
+
+// a = (levels, solarize 0..1, blend 0..1, 0): steps even to the eye (in display gamma)
+@fragment fn posterize(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    if (c.a <= 0.0) { return c; }
+    var g = pow(clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    g = mix(g, select(g, 1.0 - g, g > vec3<f32>(0.5)) * 2.0, p.a.y);
+    let n = max(p.a.x, 2.0) - 1.0;
+    g = clamp(round(g * n) / n, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out = vec4<f32>(pow(g, vec3<f32>(2.2)) * c.a, c.a);
+    return mix(out, c, p.a.z);
+}
+
+fn h2(q: vec2<f32>, s: f32) -> vec2<f32> { return fract(sin(vec2<f32>(dot(q, vec2<f32>(127.1, 311.7)), dot(q, vec2<f32>(269.5, 183.3))) + s) * 43758.5453); }
+// a = (amount px, size px, evolution rad, seed)
+@fragment fn bubble(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let q = px / max(p.a.y, 1.0);
+    let cell = floor(q);
+    var best = 9.0;
+    var fp = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let c = cell + vec2<f32>(f32(x), f32(y));
+            let h = h2(c, p.a.w);
+            let pt = c + 0.5 + 0.38 * sin(vec2<f32>(p.a.z) + h * 6.2831);
+            let d = length(q - pt);
+            if (d < best) { best = d; fp = pt; }
+        }
+    }
+    let k = max(1.0 - best * 1.4, 0.0);
+    return edge((px - (q - fp) * p.a.x * k * k) * p.px.zw, 0.0);
+}
+
+// a = (amount px, size px, octaves, evolution turns), b = (spread, seed, 0, 0)
+@fragment fn cwarp(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let q = vec3<f32>(px / max(p.a.y, 1.0) + vec2<f32>(p.b.y * 13.1), p.a.w);
+    let o = i32(p.a.z);
+    let d = vec2<f32>(fbm(q, o), fbm(q + vec3<f32>(41.3, 7.7, 0.0), o)) * p.a.x;
+    let r = edge((px + d * (1.0 + p.b.x)) * p.px.zw, 0.0);
+    let g = edge((px + d) * p.px.zw, 0.0);
+    let b = edge((px + d * (1.0 - p.b.x)) * p.px.zw, 0.0);
+    return vec4<f32>(r.r, g.g, b.b, max(g.a, max(r.a, b.a)));
+}
+
+@fragment fn copy(i: V) -> @location(0) vec4<f32> {
+    return at(i.uv);
+}
+
+// aux = the matte layer; a.x = 0 alpha, 1 alpha inverted, 2 luma, 3 luma inverted
+@fragment fn matte(i: V) -> @location(0) vec4<f32> {
+    let m = textureSampleLevel(aux, smp, i.uv, 0.0);
+    var k = m.a;
+    // luma as it looks (gamma), of the matte over black
+    if (p.a.x > 1.5) { k = pow(clamp(luma(m.rgb), 0.0, 1.0), 1.0 / 2.2); }
+    if (abs(p.a.x - 1.0) < 0.5 || p.a.x > 2.5) { k = 1.0 - k; }
+    return at(i.uv) * k;
+}
+
+fn gam(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)); }
+fn ungam(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
+fn screen3(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> { return b + s - b * s; }
+fn hard3(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> { return select(screen3(b, 2.0 * s - 1.0), 2.0 * b * s, s <= vec3<f32>(0.5)); }
+// the blend modes on gamma colors (like AE): b = what's under, s = the layer
+fn mix_mode(m: i32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    switch m {
+        case 2: { return screen3(b, s); }
+        case 3: { return max(b, s); }
+        case 4: { return select(min(one, b / max(one - s, vec3<f32>(0.0001))), one, s >= one) * select(one, vec3<f32>(0.0), b <= vec3<f32>(0.0)); }
+        case 5: { return b * s; }
+        case 6: { return min(b, s); }
+        case 7: { return select(select(one - min(one, (one - b) / max(s, vec3<f32>(0.0001))), vec3<f32>(0.0), s <= vec3<f32>(0.0)), one, b >= one); }
+        case 8: { return hard3(s, b); }
+        case 9: {
+            let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= vec3<f32>(0.25));
+            return select(b + (2.0 * s - 1.0) * (d - b), b - (1.0 - 2.0 * s) * b * (1.0 - b), s <= vec3<f32>(0.5));
+        }
+        case 10: { return hard3(b, s); }
+        case 11: { return abs(b - s); }
+        case 12: { return b + s - 2.0 * b * s; }
+        default: { return s; }
+    }
+}
+
+// src = the layer (premultiplied), aux = the frame under it; a.x = blend mode
+@fragment fn blend(i: V) -> @location(0) vec4<f32> {
+    let s = at(i.uv);
+    let d = textureSampleLevel(aux, smp, i.uv, 0.0);
+    let m = i32(p.a.x + 0.5);
+    if (m == 1) { return min(d + s, vec4<f32>(1.0)); } // Add
+    if (s.a <= 0.0) { return d; }
+    let cs = s.rgb / s.a;
+    let cb = d.rgb / max(d.a, 0.00001);
+    let mixed = ungam(clamp(mix_mode(m, gam(cb), gam(cs)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    // W3C compositing: the mode where both are there, each alone elsewhere
+    let rgb = s.a * (1.0 - d.a) * cs + s.a * d.a * mixed + (1.0 - s.a) * d.rgb;
+    return vec4<f32>(rgb, s.a + d.a * (1.0 - s.a));
+}
+
+// aux = offsets of a grid of points (uv, in rg), a = (grid points x, grid points y, amount, 0).
+// A point moved by d shows what was at its rest place: find the source by stepping back a few times.
+@fragment fn displace(i: V) -> @location(0) vec4<f32> {
+    let n = max(p.a.xy, vec2<f32>(2.0));
+    var s = i.uv;
+    for (var k = 0; k < 5; k++) {
+        let f = (clamp(s, vec2<f32>(0.0), vec2<f32>(1.0)) * (n - 1.0) + 0.5) / n;
+        s = i.uv - textureSampleLevel(aux, smp, f, 0.0).xy * p.a.z;
+    }
+    return at(s) * inside(s);
+}
+
+// a = (center u, center v, radius px, wavelength px), b = (amplitude px, phase turns, 0, 0)
+@fragment fn ripple(i: V) -> @location(0) vec4<f32> {
+    let c = p.a.xy * p.px.xy;
+    let d = i.uv * p.px.xy - c;
+    let r = length(d);
+    if (r >= p.a.z || r < 0.001) { return at(i.uv); }
+    let off = p.b.x * sin(6.2831853 * (r / max(p.a.w, 1.0) - p.b.y)) * (1.0 - r / p.a.z);
+    return edge((c + d / r * (r + off)) * p.px.zw, 0.0);
+}
 "#;
 
-const ENTRIES: [&str; 13] = ["blur", "zoom", "sharpen", "glow_extract", "glow_combine", "grade", "key", "lens", "mask", "turb", "tile", "pixelate", "bulge"];
+const ENTRIES: [&str; 32] = [
+    "blur",
+    "zoom",
+    "sharpen",
+    "glow_extract",
+    "glow_combine",
+    "grade",
+    "key",
+    "lens",
+    "mask",
+    "turb",
+    "tile",
+    "pixelate",
+    "bulge", // 0..12
+    "dblur",
+    "minmax",
+    "sweep",
+    "optics",
+    "glitch",
+    "warp",
+    "swirl",
+    "swipe",
+    "add_light",
+    "toner",
+    "bubble",
+    "cwarp",
+    "ripple", // 13..25
+    "displace", // 26
+    "copy",     // 27
+    "matte",    // 28
+    "blend",    // 29
+    "halftone", // 30
+    "posterize", // 31
+];
 
 /// One pixel effect with its values at the frame's time, in target pixels.
 pub enum Fx {
@@ -233,7 +627,111 @@ pub enum Fx {
     Turb { amount: f32, size: f32, octaves: f32, evolution: f32, pin: f32, seed: f32 },
     Tile { size: [f32; 2], mirror: f32, phase: f32, columns: f32, offset: [f32; 2] },
     Pixelate([f32; 2]),
-    Bulge { center: [f32; 2], radius: f32, amount: f32 },
+    Bulge {
+        center: [f32; 2],
+        radius: f32,
+        amount: f32,
+    },
+    /// unit direction, length in target px
+    DirBlur {
+        dir: [f32; 2],
+        length: f32,
+    },
+    /// passes of (horizontal?, vertical?, minimum?) in order
+    Minimax {
+        radius: f32,
+        ops: Vec<(bool, bool, bool)>,
+    },
+    Sweep {
+        a: [f32; 4],
+        b: [f32; 4],
+        c: [f32; 4],
+    },
+    Optics {
+        center: [f32; 2],
+        half_fov: f32,
+        reverse: f32,
+        edge_px: f32,
+    },
+    Glitch {
+        a: [f32; 4],
+        b: [f32; 4],
+    },
+    Warp {
+        a: [f32; 4],
+        b: [f32; 4],
+        vertical: f32,
+    },
+    Swirl {
+        center: [f32; 2],
+        radius: f32,
+        angle: f32,
+    },
+    Swipe {
+        dir: [f32; 2],
+        offset: f32,
+        blur: f32,
+        edges: f32,
+    },
+    Bloom {
+        threshold: f32,
+        sigma: f32,
+        exposure: f32,
+        falloff: f32,
+        tint: [f32; 3],
+    },
+    Toner {
+        shadows: [f32; 3],
+        mids: [f32; 3],
+        highs: [f32; 3],
+        blend: f32,
+    },
+    Halftone { abc: [[f32; 4]; 3] },
+    Posterize { levels: f32, solarize: f32, blend: f32 },
+    Bubble {
+        amount: f32,
+        size: f32,
+        evolution: f32,
+        seed: f32,
+    },
+    ChromaWarp {
+        amount: f32,
+        size: f32,
+        octaves: f32,
+        evolution: f32,
+        spread: f32,
+        seed: f32,
+    },
+    Ripple {
+        center: [f32; 2],
+        radius: f32,
+        wavelength: f32,
+        amplitude: f32,
+        phase: f32,
+    },
+    /// grid points (cols + 1, rows + 1) and their offsets in target pixels
+    Displace { points: [u32; 2], offsets: Vec<[f32; 2]>, amount: f32 },
+}
+
+/// f32 → IEEE half (for the small offset texture of Mesh Warp / Liquify).
+fn half(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+    let man = b & 0x7F_FFFF;
+    if exp <= 0 {
+        return sign; // too small: zero
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | ((exp as u16) << 10) | (man >> 13) as u16
+}
+
+/// AE angles: 0° points up, clockwise. As a unit vector in y-down picture space.
+fn ae_dir(deg: f32) -> [f32; 2] {
+    let r = deg.to_radians();
+    [r.sin(), -r.cos()]
 }
 
 fn lin(c: f32) -> f32 {
@@ -283,7 +781,138 @@ impl Fx {
                     _ => [b, b],
                 })
             }
-            EffectKind::Bulge => Fx::Bulge { center: [v(2) / 100.0, v(3) / 100.0], radius: v(1) * res, amount: (v(0) / 100.0).clamp(-1.0, 0.95) },
+            EffectKind::Bulge => Fx::Bulge {
+                center: [v(2) / 100.0, v(3) / 100.0],
+                radius: v(1) * res,
+                amount: (v(0) / 100.0).clamp(-1.0, 0.95),
+            },
+            EffectKind::DirectionalBlur => Fx::DirBlur {
+                dir: ae_dir(v(0)),
+                length: v(1) * res,
+            },
+            EffectKind::Minimax => {
+                let (h, vv) = match e.choice(2, t) {
+                    1 => (true, false),
+                    2 => (false, true),
+                    _ => (true, true),
+                };
+                let ops = match e.choice(0, t) {
+                    1 => vec![(h, vv, true)],
+                    2 => vec![(h, vv, true), (h, vv, false)],
+                    3 => vec![(h, vv, false), (h, vv, true)],
+                    _ => vec![(h, vv, false)],
+                };
+                Fx::Minimax {
+                    radius: v(1) * res,
+                    ops,
+                }
+            }
+            EffectKind::LightSweep => {
+                let c = e.color(8, t).map(lin);
+                Fx::Sweep {
+                    a: [v(0) / 100.0, v(1) / 100.0, v(2).to_radians(), v(4) * res],
+                    b: [c[0], c[1], c[2], v(5) / 100.0],
+                    c: [
+                        v(6) / 100.0,
+                        v(7) * res,
+                        e.choice(3, t) as f32,
+                        e.choice(9, t) as f32,
+                    ],
+                }
+            }
+            // the FOV edge radius is filled in by `apply`, which knows the buffer size
+            EffectKind::Optics => Fx::Optics {
+                center: [v(3) / 100.0, v(4) / 100.0],
+                half_fov: (v(0) / 2.0).to_radians(),
+                reverse: e.choice(1, t) as f32,
+                edge_px: e.choice(2, t) as f32,
+            },
+            EffectKind::Glitch => {
+                // a new glitch pattern Speed times a second
+                let step = (t * e.value(4, t)).floor() as f32;
+                Fx::Glitch {
+                    a: [v(0) * res, v(1) * res, v(3) * res, step],
+                    b: [v(2) / 100.0, v(6), v(5) / 100.0, (2.0 * res).max(1.0)],
+                }
+            }
+            EffectKind::Warp => {
+                let size = v(7) / 100.0;
+                Fx::Warp {
+                    a: [v(5) / 100.0, v(6) / 100.0, size / 2.0, size / 2.0],
+                    b: [
+                        e.choice(0, t) as f32,
+                        v(1) / 100.0,
+                        v(2) / 100.0,
+                        v(3) / 100.0,
+                    ],
+                    vertical: e.choice(4, t) as f32,
+                }
+            }
+            EffectKind::Swirl => Fx::Swirl {
+                center: [v(2) / 100.0, v(3) / 100.0],
+                radius: v(1) * res,
+                angle: v(0).to_radians(),
+            },
+            // progress is a fraction of the distance that takes the picture fully out; `apply` scales it
+            EffectKind::Swipe => Fx::Swipe {
+                dir: ae_dir(v(1)),
+                offset: v(0) / 100.0,
+                blur: v(2) * res,
+                edges: e.choice(3, t) as f32,
+            },
+            EffectKind::Bloom => Fx::Bloom {
+                threshold: v(2) / 100.0,
+                sigma: v(0) * res / 2.0,
+                exposure: v(1),
+                falloff: v(3) / 100.0,
+                tint: e.color(4, t).map(lin),
+            },
+            EffectKind::Toner => Fx::Toner {
+                shadows: e.color(0, t).map(lin),
+                mids: e.color(1, t).map(lin),
+                highs: e.color(2, t).map(lin),
+                blend: v(3) / 100.0,
+            },
+            EffectKind::Halftone => {
+                let (ink, paper) = (e.color(4, t).map(lin), e.color(5, t).map(lin));
+                // Contrast -100..100 % → 0..∞ slope around the middle (1 = as is)
+                let k = (v(6) / 100.0 * 2.0).exp2();
+                Fx::Halftone {
+                    abc: [
+                        [(v(2) * res).max(2.0), v(3).to_radians(), e.choice(0, t) as f32, e.choice(1, t) as f32],
+                        [ink[0], ink[1], ink[2], v(7) / 100.0],
+                        [paper[0], paper[1], paper[2], k],
+                    ],
+                }
+            }
+            EffectKind::Posterize => Fx::Posterize { levels: v(0).round(), solarize: v(1) / 100.0, blend: v(2) / 100.0 },
+            EffectKind::BubbleWarp => Fx::Bubble {
+                amount: v(0) * res,
+                size: v(1) * res,
+                evolution: ((e.value(2, t) + e.value(3, t) * t).to_radians()) as f32,
+                seed: v(4),
+            },
+            EffectKind::ChromaWarp => Fx::ChromaWarp {
+                amount: v(0) * res,
+                size: v(1) * res,
+                octaves: v(3).round(),
+                evolution: ((e.value(4, t) + e.value(5, t) * t) / 360.0) as f32,
+                spread: v(2) / 100.0,
+                seed: v(6),
+            },
+            EffectKind::Ripple => Fx::Ripple {
+                center: [v(0) / 100.0, v(1) / 100.0],
+                radius: v(2) * res,
+                wavelength: v(3) * res,
+                amplitude: v(4) * res,
+                phase: (e.value(5, t) * t + e.value(6, t) / 360.0) as f32,
+            },
+            EffectKind::MeshWarp | EffectKind::Liquify => {
+                let g = e.grid.as_ref()?;
+                let amount = (e.value(if e.kind == EffectKind::MeshWarp { 2 } else { 4 }, t) / 100.0) as f32;
+                let offsets = g.at(t).iter().map(|o| [o[0] as f32 * res, o[1] as f32 * res]).collect();
+                Fx::Displace { points: [g.cols as u32 + 1, g.rows as u32 + 1], offsets, amount }
+            }
             _ => return None,
         })
     }
@@ -355,10 +984,12 @@ impl FxGpu {
         if self.pools.iter().any(|p| p.size == size) {
             return;
         }
-        if self.pools.len() >= 2 {
+        // preview, export and nested comps can each want their own size
+        if self.pools.len() >= 4 {
             self.pools.remove(0);
         }
-        let tex: Vec<wgpu::Texture> = (0..4)
+        // 0/1 ping-pong, 2/3 scratch, 4 a track matte, 5 the frame under a blended layer
+        let tex: Vec<wgpu::Texture> = (0..6)
             .map(|_| {
                 rs.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("km_fx_buffer"),
@@ -367,7 +998,7 @@ impl FxGpu {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 })
             })
@@ -392,15 +1023,81 @@ impl FxGpu {
 
     /// One full-screen pass: `src` (+ `aux`) through shader `entry` into buffer `dst`.
     #[allow(clippy::too_many_arguments)]
-    fn pass(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, entry: usize, src: usize, aux: usize, dst: usize, a: [f32; 4], b: [f32; 4]) {
-        self.pass_views(rs, enc, pool, entry, &pool.views[src], &pool.views[aux], dst, a, b);
+    fn pass(
+        &self,
+        rs: &egui_wgpu::RenderState,
+        enc: &mut wgpu::CommandEncoder,
+        pool: &Pool,
+        entry: usize,
+        src: usize,
+        aux: usize,
+        dst: usize,
+        a: [f32; 4],
+        b: [f32; 4],
+    ) {
+        self.pass_views(
+            rs,
+            enc,
+            pool,
+            entry,
+            &pool.views[src],
+            &pool.views[aux],
+            dst,
+            [a, b, [0.0; 4]],
+        );
+    }
+
+    /// A pass that needs a third vec4 of params.
+    #[allow(clippy::too_many_arguments)]
+    fn pass3(
+        &self,
+        rs: &egui_wgpu::RenderState,
+        enc: &mut wgpu::CommandEncoder,
+        pool: &Pool,
+        entry: usize,
+        src: usize,
+        dst: usize,
+        abc: [[f32; 4]; 3],
+    ) {
+        self.pass_views(
+            rs,
+            enc,
+            pool,
+            entry,
+            &pool.views[src],
+            &pool.views[src],
+            dst,
+            abc,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pass_views(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, entry: usize, src: &wgpu::TextureView, aux: &wgpu::TextureView, dst: usize, a: [f32; 4], b: [f32; 4]) {
+    fn pass_views(
+        &self,
+        rs: &egui_wgpu::RenderState,
+        enc: &mut wgpu::CommandEncoder,
+        pool: &Pool,
+        entry: usize,
+        src: &wgpu::TextureView,
+        aux: &wgpu::TextureView,
+        dst: usize,
+        abc: [[f32; 4]; 3],
+    ) {
+        self.pass_into(rs, enc, pool, entry, src, aux, &pool.views[dst], abc);
+    }
+
+    /// A pass that writes into any view of the pool's size (the frame, for blend modes).
+    #[allow(clippy::too_many_arguments)]
+    fn pass_into(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, entry: usize, src: &wgpu::TextureView, aux: &wgpu::TextureView, dst: &wgpu::TextureView, [a, b, c]: [[f32; 4]; 3]) {
         let [w, h] = pool.size.map(|v| v as f32);
-        let params: [[f32; 4]; 4] = [a, b, [0.0; 4], [w, h, 1.0 / w, 1.0 / h]];
-        let ubuf = rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("km_fx_params"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM });
+        let params: [[f32; 4]; 4] = [a, b, c, [w, h, 1.0 / w, 1.0 / h]];
+        let ubuf = rs
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("km_fx_params"),
+                contents: bytemuck::cast_slice(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let bind = rs.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
@@ -414,7 +1111,7 @@ impl FxGpu {
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(ENTRIES[entry]),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &pool.views[dst],
+                view: dst,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -439,15 +1136,309 @@ impl FxGpu {
     /// Cut the picture in buffer `cur` with a mask coverage texture. Returns the buffer now holding it.
     pub fn apply_mask(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, mask: &wgpu::TextureView) -> usize {
         let other = 1 - cur;
-        self.pass_views(rs, enc, pool, 8, &pool.views[cur], mask, other, [0.0; 4], [0.0; 4]);
+        self.pass_views(
+            rs,
+            enc,
+            pool,
+            8,
+            &pool.views[cur],
+            mask,
+            other,
+            [[0.0; 4]; 3],
+        );
         other
+    }
+
+    /// Copy buffer `cur` into buffer `dst` (parks a track matte in 4).
+    pub fn store(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, dst: usize) {
+        self.pass_views(rs, enc, pool, 27, &pool.views[cur], &pool.views[cur], dst, [[0.0; 4]; 3]);
+    }
+
+    /// Cut buffer `cur` by the matte in buffer 4 (mode: 0 alpha, 1 alpha inverted, 2 luma, 3 luma inverted).
+    pub fn apply_matte(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, mode: u32) -> usize {
+        let other = 1 - cur;
+        self.pass_views(rs, enc, pool, 28, &pool.views[cur], &pool.views[4], other, [[mode as f32, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]]);
+        other
+    }
+
+    /// Blend buffer `cur` over the frame copy in buffer 5, writing the result to `frame`.
+    pub fn blend_onto(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, frame: &wgpu::TextureView, mode: f32) {
+        self.pass_into(rs, enc, pool, 29, &pool.views[cur], &pool.views[5], frame, [[mode, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]]);
     }
 
     /// Run one effect on the picture in buffer `cur` (0 or 1). Returns the buffer now holding it.
     pub fn apply(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, fx: &Fx) -> usize {
         let other = 1 - cur;
         let [w, h] = pool.size.map(|v| v as f32);
+        match fx {
+            Fx::Minimax { radius, ops } => {
+                let mut cur = cur;
+                for &(hz, vt, min) in ops {
+                    for (on, dir) in [(hz, [1.0, 0.0]), (vt, [0.0, 1.0])] {
+                        if on && *radius > 0.0 {
+                            self.pass(
+                                rs,
+                                enc,
+                                pool,
+                                14,
+                                cur,
+                                cur,
+                                1 - cur,
+                                [dir[0], dir[1], *radius, if min { 1.0 } else { 0.0 }],
+                                [0.0; 4],
+                            );
+                            cur = 1 - cur;
+                        }
+                    }
+                }
+                return cur;
+            }
+            Fx::Displace { points, offsets, amount } => {
+                // the offsets as a small half-float texture; the sampler blends between points
+                let data: Vec<u16> = offsets.iter().flat_map(|o| [half(o[0] / w), half(o[1] / h), 0, 0]).collect();
+                let size = wgpu::Extent3d { width: points[0], height: points[1], depth_or_array_layers: 1 };
+                let tex = rs.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("km_displace"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                rs.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    bytemuck::cast_slice(&data),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(points[0] * 8), rows_per_image: Some(points[1]) },
+                    size,
+                );
+                let view = tex.create_view(&Default::default());
+                self.pass_views(rs, enc, pool, 26, &pool.views[cur], &view, other, [[points[0] as f32, points[1] as f32, *amount, 0.0], [0.0; 4], [0.0; 4]]);
+                return other;
+            }
+            Fx::Bloom {
+                threshold,
+                sigma,
+                exposure,
+                falloff,
+                tint,
+            } => {
+                // the bright part, blurred wider and wider (each level on top of the last), every
+                // level added on: a hot core with a long soft tail
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    3,
+                    cur,
+                    cur,
+                    2,
+                    [*threshold, 0.0, 0.0, 0.0],
+                    [tint[0], tint[1], tint[2], 0.0],
+                );
+                let (mut cur, mut prev) = (cur, 0.0f32);
+                let keep = 1.0 - 0.5 * falloff;
+                for lvl in 0..6 {
+                    let s = sigma / 2f32.powi(5 - lvl);
+                    let inc = (s * s - prev * prev).max(0.0).sqrt();
+                    prev = s;
+                    self.blur(rs, enc, pool, 2, 3, inc.max(0.5), true, true);
+                    let weight = exposure * 0.9 * keep.powi(lvl);
+                    self.pass(
+                        rs,
+                        enc,
+                        pool,
+                        21,
+                        cur,
+                        2,
+                        1 - cur,
+                        [0.0; 4],
+                        [0.0, 0.0, 0.0, weight],
+                    );
+                    cur = 1 - cur;
+                }
+                return cur;
+            }
+            _ => {}
+        }
         match *fx {
+            Fx::Minimax { .. } | Fx::Bloom { .. } | Fx::Displace { .. } => unreachable!("handled above"),
+            Fx::DirBlur { dir, length } => {
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    13,
+                    cur,
+                    cur,
+                    other,
+                    [dir[0], dir[1], length, 0.0],
+                    [0.0; 4],
+                );
+                other
+            }
+            Fx::Sweep { a, b, c } => {
+                self.pass3(rs, enc, pool, 15, cur, other, [a, b, c]);
+                other
+            }
+            Fx::Optics {
+                center,
+                half_fov,
+                reverse,
+                edge_px,
+            } => {
+                let r = match edge_px as u32 {
+                    1 => h / 2.0,
+                    2 => (w * w + h * h).sqrt() / 2.0,
+                    _ => w / 2.0,
+                };
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    16,
+                    cur,
+                    cur,
+                    other,
+                    [center[0], center[1], half_fov, reverse],
+                    [r, 0.0, 0.0, 0.0],
+                );
+                other
+            }
+            Fx::Glitch { a, b } => {
+                self.pass(rs, enc, pool, 17, cur, cur, other, a, b);
+                other
+            }
+            Fx::Warp { a, b, vertical } => {
+                self.pass3(
+                    rs,
+                    enc,
+                    pool,
+                    18,
+                    cur,
+                    other,
+                    [a, b, [vertical, 0.0, 0.0, 0.0]],
+                );
+                other
+            }
+            Fx::Swirl {
+                center,
+                radius,
+                angle,
+            } => {
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    19,
+                    cur,
+                    cur,
+                    other,
+                    [center[0], center[1], radius, angle],
+                    [0.0; 4],
+                );
+                other
+            }
+            Fx::Swipe {
+                dir,
+                offset,
+                blur,
+                edges,
+            } => {
+                // 100% = far enough along `dir` for the whole frame to leave
+                let travel = dir[0].abs() * w + dir[1].abs() * h;
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    20,
+                    cur,
+                    cur,
+                    other,
+                    [dir[0], dir[1], offset * travel, blur],
+                    [edges, 0.0, 0.0, 0.0],
+                );
+                other
+            }
+            Fx::Toner {
+                shadows,
+                mids,
+                highs,
+                blend,
+            } => {
+                let c3 = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
+                self.pass3(
+                    rs,
+                    enc,
+                    pool,
+                    22,
+                    cur,
+                    other,
+                    [c3(shadows, blend), c3(mids, 0.0), c3(highs, 0.0)],
+                );
+                other
+            }
+            Fx::Bubble {
+                amount,
+                size,
+                evolution,
+                seed,
+            } => {
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    23,
+                    cur,
+                    cur,
+                    other,
+                    [amount, size, evolution, seed],
+                    [0.0; 4],
+                );
+                other
+            }
+            Fx::ChromaWarp {
+                amount,
+                size,
+                octaves,
+                evolution,
+                spread,
+                seed,
+            } => {
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    24,
+                    cur,
+                    cur,
+                    other,
+                    [amount, size, octaves, evolution],
+                    [spread, seed, 0.0, 0.0],
+                );
+                other
+            }
+            Fx::Ripple {
+                center,
+                radius,
+                wavelength,
+                amplitude,
+                phase,
+            } => {
+                self.pass(
+                    rs,
+                    enc,
+                    pool,
+                    25,
+                    cur,
+                    cur,
+                    other,
+                    [center[0], center[1], radius, wavelength],
+                    [amplitude, phase, 0.0, 0.0],
+                );
+                other
+            }
             Fx::Blur { sigma, h, v } => {
                 self.blur(rs, enc, pool, cur, other, sigma, h, v);
                 cur
@@ -488,6 +1479,14 @@ impl FxGpu {
             }
             Fx::Pixelate(b) => {
                 self.pass(rs, enc, pool, 11, cur, cur, other, [b[0], b[1], 0.0, 0.0], [0.0; 4]);
+                other
+            }
+            Fx::Halftone { abc } => {
+                self.pass3(rs, enc, pool, 30, cur, other, abc);
+                other
+            }
+            Fx::Posterize { levels, solarize, blend } => {
+                self.pass(rs, enc, pool, 31, cur, cur, other, [levels, solarize, blend, 0.0], [0.0; 4]);
                 other
             }
             Fx::Bulge { center, radius, amount } => {

@@ -393,6 +393,19 @@ fn main() -> eframe::Result {
         let _ = std::fs::remove_file(me.with_extension("old")); // left from updating this setup itself
     }
     let installed = install::installed_version(&dir).is_some();
+    // Settings › General › Auto update off: the shortcuts open the app without checking
+    if has("--launch")
+        && installed
+        && !km_core::settings::Settings::load_from(&km_core::settings::Settings::path())
+            .0
+            .general
+            .auto_update
+    {
+        return match install::launch_app(&dir) {
+            Ok(()) => Ok(()),
+            Err(_) => run(Mode::Manage, dir),
+        };
+    }
     let mode = if has("--uninstall") {
         Mode::Uninstall
     } else if has("--launch") && installed {
@@ -402,6 +415,10 @@ fn main() -> eframe::Result {
     } else {
         Mode::Install
     };
+    run(mode, dir)
+}
+
+fn run(mode: Mode, dir: PathBuf) -> eframe::Result {
     let icon = image::load_from_memory(LOGO).map(|i| i.to_rgba8()).ok();
     let mut viewport = egui::ViewportBuilder::default().with_title("Khaos Motion Setup").with_inner_size([600.0, 470.0]).with_resizable(false);
     if let Some(i) = icon {

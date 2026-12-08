@@ -90,7 +90,7 @@ pub fn follow_point(comp: &Comp, f: &crate::project::Follow, t: f64) -> Option<(
     let mask = src.masks.get(f.mask)?;
     // the path layer's own placement, without its own follow (no chains of riders)
     let sw = world_inner(comp, f.layer, t, true, false)?;
-    let pts: Vec<[f64; 2]> = mask.path.flatten().into_iter().map(|p| { let (x, y) = sw.to_world(p[0], p[1]); [x, y] }).collect();
+    let pts: Vec<[f64; 2]> = mask.path_at(t).flatten().into_iter().map(|p| { let (x, y) = sw.to_world(p[0], p[1]); [x, y] }).collect();
     let len = crate::path::length(&pts);
     let (p, angle) = crate::path::point_at(&pts, len * (f.progress.value_at(t) / 100.0).clamp(0.0, 1.0))?;
     Some((p[0], p[1], angle))

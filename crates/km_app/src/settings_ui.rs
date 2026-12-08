@@ -31,7 +31,8 @@ const PAGES: [(Page, &str); 8] = [
 ];
 
 pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp) {
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let recording = crate::keys::recording(ui.ctx()).is_some();
+    if !recording && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.actions.push(Action::CloseSettings);
     }
     egui::Panel::left("settings_nav")
@@ -66,7 +67,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp) {
                     Page::Timeline => timeline(ui, s),
                     Page::Performance => performance(ui, s, total_ram),
                     Page::Render => render(ui, s),
-                    Page::Shortcuts => note(ui, "Editable shortcuts with After Effects and Alight Motion presets arrive in a later phase. Home › Learn lists the current ones"),
+                    Page::Shortcuts => shortcuts(ui, s),
                     Page::Plugins => note(ui, "Luau plugins arrive in phase 4"),
                     Page::About => about(ui, &app.audio.device),
                 }
@@ -155,6 +156,89 @@ fn render(ui: &mut egui::Ui, s: &mut Settings) {
     }
 }
 
+/// Every command with its keys: click a key to remove it, + to record another, Reset for the defaults.
+fn shortcuts(ui: &mut egui::Ui, s: &mut Settings) {
+    use crate::keys::{self, ALL, Cmd};
+    let rec_id = keys::recording_id();
+    let mut recording: Option<Cmd> = keys::recording(ui.ctx());
+    if let Some(cmd) = recording {
+        let got = ui.input(|i| i.events.iter().find_map(|e| match e {
+            // a modifier on its own (Ctrl, Shift …) is part of a combination, not the key
+            egui::Event::Key { key, pressed: true, modifiers, .. }
+                if !matches!(
+                    key,
+                    egui::Key::ShiftLeft | egui::Key::ShiftRight | egui::Key::ControlLeft | egui::Key::ControlRight | egui::Key::AltLeft | egui::Key::AltRight | egui::Key::SuperLeft | egui::Key::SuperRight
+                ) =>
+            {
+                Some((*key, *modifiers))
+            }
+            // the system turns these into clipboard events instead of keys
+            egui::Event::Cut => Some((egui::Key::X, egui::Modifiers::COMMAND)),
+            egui::Event::Copy => Some((egui::Key::C, egui::Modifiers::COMMAND)),
+            egui::Event::Paste(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
+            _ => None,
+        }));
+        if let Some((k, m)) = got {
+            if !(k == egui::Key::Escape && m.is_none()) {
+                let mut b = keys::bindings(&s.shortcuts, cmd);
+                let combo = keys::format(m, k);
+                if !b.contains(&combo) {
+                    b.push(combo);
+                }
+                s.shortcuts.insert(keys::info(cmd).id.into(), b);
+            }
+            recording = None;
+            // the key that was recorded must not also close Settings (Esc) or reach the app
+            ui.input_mut(|i| i.events.clear());
+        }
+    }
+    note(ui, "Click + and press the keys (Esc cancels). Click a key to remove it. A command can have several keys");
+    ui.add_space(8.0);
+    let mut group = "";
+    for info in ALL {
+        if info.group != group {
+            group = info.group;
+            ui.add_space(10.0);
+            ui.label(RichText::new(group).font(theme::medium(13.0)).color(TEXT2));
+            ui.add_space(2.0);
+        }
+        let binds = keys::bindings(&s.shortcuts, info.cmd);
+        ui.horizontal(|ui| {
+            // fixed column so every command's keys line up
+            let (r, _) = ui.allocate_exact_size(egui::vec2(230.0, 22.0), egui::Sense::hover());
+            ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, info.label, theme::body(13.0), TEXT);
+            let mut remove = None;
+            for (k, b) in binds.iter().enumerate() {
+                let clash = keys::conflicts(&s.shortcuts, info.cmd, b);
+                let color = if clash.is_empty() { widgets::hot_color() } else { theme::AMBER };
+                let tip = if clash.is_empty() { "Click to remove".to_string() } else { format!("Also used by {}. Click to remove", clash.join(", ")) };
+                if ui.add(egui::Button::new(RichText::new(b.replace('+', " ")).font(theme::mono(11.0)).color(color))).on_hover_text(tip).clicked() {
+                    remove = Some(k);
+                }
+            }
+            if let Some(k) = remove {
+                let mut b = binds.clone();
+                b.remove(k);
+                s.shortcuts.insert(info.id.into(), b);
+            }
+            if recording == Some(info.cmd) {
+                ui.label(RichText::new("Press keys…").font(theme::body(12.0)).color(theme::AMBER));
+            } else if ui.button("+").on_hover_text("Add a key").clicked() {
+                recording = Some(info.cmd);
+            }
+            if s.shortcuts.contains_key(info.id) && ui.small_button("Reset").clicked() {
+                s.shortcuts.remove(info.id);
+            }
+        });
+    }
+    ui.add_space(12.0);
+    if !s.shortcuts.is_empty() && ui.button("Reset all shortcuts").clicked() {
+        s.shortcuts.clear();
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|d| d.insert_temp(rec_id, recording.map(|c| (c, frame))));
+}
+
 fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED));
 }
@@ -178,6 +262,40 @@ fn general(ui: &mut egui::Ui, s: &mut Settings) {
             g.open_last_project = true;
         }
     });
+    setting(
+        ui,
+        "Auto update",
+        "Before opening, the launcher checks GitHub for a new version and shows what changed. Off: opens at once, never checks",
+        |ui| {
+            ui.checkbox(&mut g.auto_update, "");
+        },
+    );
+    setting(
+        ui,
+        "AI tools (MCP)",
+        "Lets AI apps on this computer (Claude, Cursor …) build and edit projects in this window. Every change can be undone",
+        |ui| {
+            ui.vertical(|ui| {
+            ui.checkbox(&mut g.ai_tools, "");
+            if g.ai_tools {
+                let exe = std::env::current_exe().map(|p| p.with_file_name("khaos-motion-mcp.exe")).unwrap_or_default();
+                let path = exe.display().to_string();
+                let desktop = serde_json::json!({ "mcpServers": { "khaos-motion": { "command": path } } });
+                ui.horizontal(|ui| {
+                    if ui.button("Copy for Claude Desktop").on_hover_text("Paste into claude_desktop_config.json").clicked() {
+                        ui.ctx().copy_text(serde_json::to_string_pretty(&desktop).unwrap_or_default());
+                    }
+                    if ui.button("Copy for Claude Code").on_hover_text("Run in a terminal").clicked() {
+                        ui.ctx().copy_text(format!("claude mcp add khaos-motion -- \"{path}\""));
+                    }
+                });
+                if !exe.is_file() {
+                    ui.label(RichText::new("khaos-motion-mcp.exe isn't next to the app").font(theme::body(11.0)).color(theme::AMBER));
+                }
+            }
+        });
+        },
+    );
     if ui.button("Clear recent projects").clicked() {
         s.recent.clear();
     }

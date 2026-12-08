@@ -204,7 +204,7 @@ footer a:hover { color: var(--t1) }
             View source
           </a>
         </div>
-        <p class="meta mono"><span class="rel-tag">v0.1.0</span> · Windows 10 / 11 · x64 · GPL-3.0</p>
+        <p class="meta mono"><span class="rel-tag">v0.2.0</span> · Windows 10 / 11 · x64 · GPL-3.0</p>
       </div>
       <div class="tc mono" aria-hidden="true"><b id="tc">0:00:00:00</b>30 fps · Dx12</div>
     </div>
@@ -271,6 +271,8 @@ footer a:hover { color: var(--t1) }
           <li>Time remap with a speed curve, frame blending and optical flow</li>
           <li>Masks and pen, text on a path, ride along a path</li>
           <li>Point tracking and stabilize</li>
+          <li>Precompose, blend modes, track mattes, Text Animator</li>
+          <li>Mask path morph, Mesh Warp and Liquify</li>
         </ul>
       </div>
       <div class="spec-row">
@@ -280,8 +282,9 @@ footer a:hover { color: var(--t1) }
           <li>Gaussian Blur, Zoom Blur, Sharpen, Glow</li>
           <li>Color Grade, Chroma Key</li>
           <li>Lens Distortion, Turbulent Displace, Bulge / Pinch</li>
-          <li>Motion Tile, Pixelate</li>
-          <li>Drag from Effects &amp; Presets onto a layer</li>
+          <li>Motion Tile, Pixelate, Halftone, Posterize, Toner</li>
+          <li>Glitch, Warp, Swirl, Bloom, Chroma Warp, Ripple and more</li>
+          <li>Drag from Effects &amp; Presets onto a layer, reorder by dragging</li>
         </ul>
       </div>
       <div class="spec-row">
@@ -292,7 +295,25 @@ footer a:hover { color: var(--t1) }
           <li>Export MP4, MOV, MKV or a PNG sequence</li>
           <li>H.264, H.265, AV1 and ProRes, NVENC when available</li>
           <li>Render Queue with scheduling</li>
+          <li>Audio effects, voice over with auto-tune</li>
           <li>Autosave, and projects in one <span class="mono">.kmo</span> file</li>
+        </ul>
+      </div>
+      <div class="spec-row">
+        <h3>3D<span class="mono">camera · lights · models</span></h3>
+        <ul>
+          <li>3D layers with a camera, Custom, Top and Front views</li>
+          <li>Move, turn and scale gizmo, Ctrl to snap</li>
+          <li>Shapes, lights with shadows, depth of field</li>
+          <li>Import glTF, GLB and OBJ models with their animation</li>
+          <li>Thick 3D text, Look at for cameras and lights</li>
+        </ul>
+      </div>
+      <div class="spec-row">
+        <h3>AI<span class="mono">MCP</span></h3>
+        <ul>
+          <li>Let an AI assistant edit for you through MCP</li>
+          <li>Add layers, effects and keyframes, render and export</li>
         </ul>
       </div>
     </div>
@@ -305,7 +326,7 @@ footer a:hover { color: var(--t1) }
       <figure><img src="img/fx-bloom.webp" alt="Bloom effect" loading="lazy"><figcaption class="mono">Bloom<span>1.5</span></figcaption></figure>
       <figure><img src="img/fx-chroma.webp" alt="Chroma warp effect" loading="lazy"><figcaption class="mono">Chroma warp<span>40</span></figcaption></figure>
     </div>
-    <p class="hint mono">Frames rendered by Khaos Motion. Glitch, Warp, Swirl, Bloom and Chroma warp land in the next update</p>
+    <p class="hint mono">Frames rendered by Khaos Motion</p>
   </div>
 </section>
 
@@ -318,14 +339,14 @@ footer a:hover { color: var(--t1) }
       <dl class="req">
         <dt class="mono">System</dt><dd>Windows 10 or 11, 64-bit</dd>
         <dt class="mono">GPU</dt><dd>Direct3D 12 capable graphics card</dd>
-        <dt class="mono">Version</dt><dd><span class="mono rel-tag">v0.1.0</span> · <span class="mono" id="rel-date">8 Dec 2026</span></dd>
+        <dt class="mono">Version</dt><dd><span class="mono rel-tag">v0.2.0</span> · <span class="mono" id="rel-date">9 Dec 2026</span></dd>
       </dl>
     </div>
 
     <div>
       <div class="files">
         <div class="file">
-          <h3>Setup <span class="mono" id="size-setup">16.4 MB</span></h3>
+          <h3>Setup <span class="mono" id="size-setup">17.0 MB</span></h3>
           <p>Installs for your user, no admin rights. Checks for updates when it opens</p>
           <a class="btn btn-primary dl-setup" href="https://github.com/Vyrexier/khaos-motion/releases/latest/download/khaos-motion-setup.exe">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
@@ -333,14 +354,14 @@ footer a:hover { color: var(--t1) }
           </a>
         </div>
         <div class="file">
-          <h3>Portable <span class="mono" id="size-zip">95.4 MB</span></h3>
+          <h3>Portable <span class="mono" id="size-zip">96.9 MB</span></h3>
           <p>The app, FFmpeg and licenses in a zip. Unzip anywhere and run</p>
-          <a class="btn btn-ghost" id="dl-zip" href="https://github.com/Vyrexier/khaos-motion/releases/download/v0.1.0/khaos-motion-0.1.0-windows-x64.zip">.zip</a>
+          <a class="btn btn-ghost" id="dl-zip" href="https://github.com/Vyrexier/khaos-motion/releases/download/v0.2.0/khaos-motion-0.2.0-windows-x64.zip">.zip</a>
         </div>
         <div class="note">Windows may say <b>Unknown publisher</b> the first time. Click <kbd>More info</kbd> then <kbd>Run anyway</kbd></div>
       </div>
       <details>
-        <summary><span>What's new in <span class="mono rel-tag">v0.1.0</span></span></summary>
+        <summary><span>What's new in <span class="mono rel-tag">v0.2.0</span></span></summary>
         <div id="notes"><p>See the <a href="https://github.com/Vyrexier/khaos-motion/releases" style="color:var(--blue-ink)">release page</a> for the change log</p></div>
       </details>
     </div>

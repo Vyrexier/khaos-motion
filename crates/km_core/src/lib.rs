@@ -1,15 +1,19 @@
 //! Khaos Motion core: data model, keyframes, project files and settings. No UI here.
 pub mod anim;
 pub mod beat;
+pub mod dsp;
 pub mod export;
 pub mod file;
 pub mod fx;
+pub mod mcp;
 pub mod memory;
+pub mod mesh;
 pub mod path;
 pub mod project;
 pub mod queue;
 pub mod rig;
 pub mod settings;
+pub mod three;
 pub mod track;
 
 pub const APP_NAME: &str = "Khaos Motion";

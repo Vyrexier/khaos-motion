@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
-cargo build --release -p km_app -p km_setup
+cargo build --release -p km_app -p km_setup -p km_mcp
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -15,7 +15,7 @@ $stage = Join-Path $dist 'stage'
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force (Join-Path $stage 'ffmpeg') | Out-Null
 
-Copy-Item 'target\release\khaos-motion.exe', 'target\release\khaos-motion-setup.exe' $stage
+Copy-Item 'target\release\khaos-motion.exe', 'target\release\khaos-motion-mcp.exe', 'target\release\khaos-motion-setup.exe' $stage
 Copy-Item 'assets\khaos-k.ico' (Join-Path $stage 'khaos-motion.ico')
 Copy-Item 'LICENSE', 'ADDITIONAL-TERMS.md', 'TRADEMARKS.md', 'README.md' $stage
 if (-not (Test-Path 'third_party\ffmpeg\bin\ffmpeg.exe')) { throw 'FFmpeg missing: put the LGPL shared build in third_party\ffmpeg\bin' }

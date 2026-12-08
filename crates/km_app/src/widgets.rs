@@ -643,3 +643,35 @@ pub fn speaker_icon(p: &egui::Painter, r: Rect, c: Color32, on: bool) {
     }
 }
 
+
+/// Menus, dropdowns and pickers drop in: they start a little higher and smaller and settle into
+/// place with a soft overshoot, so they feel like they slide down (Settings › App animation).
+/// `opened` remembers when each popup layer appeared.
+pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMap<egui::LayerId, f64>, anim: km_core::settings::UiAnimation, speed: f32) {
+    use km_core::settings::UiAnimation;
+    let now = ctx.input(|i| i.time);
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| m.areas().visible_layer_ids()).into_iter().filter(|l| l.order == egui::Order::Foreground).collect();
+    opened.retain(|l, _| layers.contains(l));
+    if anim == UiAnimation::Off {
+        return;
+    }
+    let dur = if anim == UiAnimation::Reduced { 0.12 } else { 0.24 / speed.max(0.1) as f64 };
+    let mut moving = false;
+    for l in layers {
+        let since = *opened.entry(l).or_insert(now);
+        let k = ((now - since) / dur).clamp(0.0, 1.0) as f32;
+        if k >= 1.0 {
+            continue;
+        }
+        moving = true;
+        let Some(rect) = ctx.memory(|m| m.area_rect(l.id)) else { continue };
+        // back-out ease: a touch past the end, then home
+        let e = 1.0 + 2.2 * (k - 1.0).powi(3) + 1.2 * (k - 1.0).powi(2);
+        let (scale, dy) = if anim == UiAnimation::Reduced { (1.0, -4.0 * (1.0 - k)) } else { (0.94 + 0.06 * e, -12.0 * (1.0 - e)) };
+        let anchor = rect.center_top().to_vec2();
+        ctx.transform_layer_shapes(l, egui::emath::TSTransform { scaling: scale, translation: anchor * (1.0 - scale) + egui::vec2(0.0, dy) });
+    }
+    if moving {
+        ctx.request_repaint();
+    }
+}

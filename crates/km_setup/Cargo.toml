@@ -10,6 +10,8 @@ name = "khaos-motion-setup"
 path = "src/main.rs"
 
 [dependencies]
+# reads settings.toml for Auto update
+km_core = { path = "../km_core" }
 eframe = "0.38"
 egui = "0.38"
 image = { version = "0.25", default-features = false, features = ["png"] }

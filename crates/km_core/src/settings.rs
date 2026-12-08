@@ -13,6 +13,10 @@ pub struct Settings {
     pub performance: Performance,
     pub render: Render,
     pub recent: Vec<PathBuf>,
+    /// the user's own keys: command id → keys like "Ctrl+Shift+D" (missing = the defaults)
+    pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
+    /// the microphone's effects in the Voice Over panel
+    pub voice_fx: Vec<crate::fx::Effect>,
 }
 
 /// Export and Render Queue (Vault: 71 - Export & Render Queue).
@@ -39,6 +43,10 @@ pub struct General {
     pub undo_steps: u32,
     pub open_last_project: bool,
     pub first_run_done: bool,
+    /// let outside AI tools drive the app over MCP (Vault: 74 - MCP (AI control))
+    pub ai_tools: bool,
+    /// the launcher checks GitHub for a new version before opening the app (Vault: 73 - Setup & Updates)
+    pub auto_update: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,13 +91,22 @@ impl Default for Settings {
             performance: Performance::default(),
             render: Render::default(),
             recent: Vec::new(),
+            shortcuts: Default::default(),
+            voice_fx: Vec::new(),
         }
     }
 }
 
 impl Default for General {
     fn default() -> Self {
-        General { autosave_minutes: 2, undo_steps: 500, open_last_project: false, first_run_done: false }
+        General {
+            autosave_minutes: 2,
+            undo_steps: 500,
+            open_last_project: false,
+            first_run_done: false,
+            ai_tools: true,
+            auto_update: true,
+        }
     }
 }
 

@@ -43,6 +43,8 @@ pub enum MediaKind {
     Image,
     Video,
     Audio,
+    /// a 3D model (glTF / GLB / OBJ)
+    Model,
     Other,
 }
 
@@ -53,6 +55,7 @@ impl MediaKind {
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "bmp" => MediaKind::Image,
             "mp4" | "mov" | "mkv" | "webm" | "avi" => MediaKind::Video,
             "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" => MediaKind::Audio,
+            "glb" | "gltf" | "obj" => MediaKind::Model,
             _ => MediaKind::Other,
         }
     }
@@ -78,6 +81,9 @@ pub struct Comp {
     /// comp markers (beats, cuts, notes)
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// 3D mode: the Viewer shows the camera and a free view with the 3D tools (Vault: 78)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub three_d: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,6 +153,151 @@ pub struct Layer {
     /// tracked points (AE Tracker)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<crate::track::Track>,
+    /// font file of a text layer (`None` = the app's font); a missing file falls back to it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<PathBuf>,
+    /// how the layer mixes with what's under it (AE Mode)
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
+    /// show the layer only through another layer (AE Track Matte); the matte layer itself is hidden
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matte: Option<Matte>,
+    /// 3D layer (or a camera's own values); `None` = 2D
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub three: Option<Three>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Screen,
+    Lighten,
+    ColorDodge,
+    Multiply,
+    Darken,
+    ColorBurn,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Difference,
+    Exclusion,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 13] = [
+        BlendMode::Normal,
+        BlendMode::Add,
+        BlendMode::Screen,
+        BlendMode::Lighten,
+        BlendMode::ColorDodge,
+        BlendMode::Multiply,
+        BlendMode::Darken,
+        BlendMode::ColorBurn,
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+    ];
+
+    pub fn is_normal(&self) -> bool {
+        *self == BlendMode::Normal
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Add => "Add",
+            BlendMode::Screen => "Screen",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::ColorDodge => "Color Dodge",
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Darken => "Darken",
+            BlendMode::ColorBurn => "Color Burn",
+            BlendMode::Overlay => "Overlay",
+            BlendMode::SoftLight => "Soft Light",
+            BlendMode::HardLight => "Hard Light",
+            BlendMode::Difference => "Difference",
+            BlendMode::Exclusion => "Exclusion",
+        }
+    }
+
+    /// Index the blend shader uses.
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatteMode {
+    Alpha,
+    AlphaInverted,
+    Luma,
+    LumaInverted,
+}
+
+impl MatteMode {
+    pub const ALL: [MatteMode; 4] = [MatteMode::Alpha, MatteMode::AlphaInverted, MatteMode::Luma, MatteMode::LumaInverted];
+    pub fn label(self) -> &'static str {
+        match self {
+            MatteMode::Alpha => "Alpha Matte",
+            MatteMode::AlphaInverted => "Alpha Inverted Matte",
+            MatteMode::Luma => "Luma Matte",
+            MatteMode::LumaInverted => "Luma Inverted Matte",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Matte {
+    pub layer: Uuid,
+    pub mode: MatteMode,
+}
+
+/// 3D values (AE 3D layer switch): depth and the two extra rotations. Cameras also use `zoom`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Three {
+    /// position Z: + goes away from the viewer
+    pub z: Prop,
+    /// degrees
+    pub rot_x: Prop,
+    pub rot_y: Prop,
+    /// camera only: distance to the image plane in px (bigger = longer lens)
+    #[serde(default)]
+    pub zoom: Prop,
+    /// text, solids and pictures: thickness in px (drawn as stacked slices)
+    #[serde(default)]
+    pub depth: f64,
+    /// cameras and lights: always face this layer (AE's point of interest)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_at: Option<Uuid>,
+    /// camera: distance in focus in px (0 = the zoom distance) and how much the rest blurs (0 = sharp)
+    #[serde(default)]
+    pub focus: Prop,
+    #[serde(default)]
+    pub blur: Prop,
+    /// light: how dark its shadows are in % (0 = no shadows)
+    #[serde(default)]
+    pub shadow: f64,
+}
+
+impl Three {
+    pub fn new() -> Self {
+        Three { z: Prop::new(0.0), rot_x: Prop::new(0.0), rot_y: Prop::new(0.0), zoom: Prop::new(0.0), depth: 0.0, look_at: None, focus: Prop::new(0.0), blur: Prop::new(0.0), shadow: 0.0 }
+    }
+}
+
+impl Default for Three {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// AE's default comp camera: a 50 mm lens (39.6° across the width).
+pub fn default_zoom(width: u32) -> f64 {
+    width as f64 / 2.0 / (39.6f64.to_radians() / 2.0).tan()
 }
 
 /// A layer riding a path: `progress` 0..100 % along mask `mask` of layer `layer`.
@@ -273,6 +424,77 @@ pub enum LayerKind {
     Null,
     /// parent that also carries visibility and opacity to its children, shown nested in the timeline
     Group,
+    /// another comp of the project, drawn as one layer (AE pre-compose / nested comp)
+    Comp { comp: Uuid },
+    /// the view the 3D layers are seen through (position, rotations, zoom in `three`)
+    Camera,
+    /// a solid 3D shape: size in px (width, height, depth), its color and how light falls on it
+    Shape { shape: Primitive, size: [f64; 3], color: [u8; 3], material: Material },
+    /// an imported 3D model: `size` = its largest side in px; `animate` plays the file's animation
+    Model { media: Uuid, material: Material, size: f64, animate: bool },
+    /// lights 3D layers (position and aim from the transform and `three`)
+    Light { light: LightKind, color: [u8; 3], intensity: f64, cone: f64, feather: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Primitive {
+    Cube,
+    Sphere,
+    Plane,
+    Cylinder,
+    Cone,
+}
+
+impl Primitive {
+    pub const ALL: [Primitive; 5] = [Primitive::Cube, Primitive::Sphere, Primitive::Plane, Primitive::Cylinder, Primitive::Cone];
+    pub fn label(self) -> &'static str {
+        match self {
+            Primitive::Cube => "Cube",
+            Primitive::Sphere => "Sphere",
+            Primitive::Plane => "Plane",
+            Primitive::Cylinder => "Cylinder",
+            Primitive::Cone => "Cone",
+        }
+    }
+}
+
+/// Unlit: flat color. Lit: smooth light. Toon: light in hard steps (cartoon look).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Material {
+    Unlit,
+    Lit,
+    Toon,
+}
+
+impl Material {
+    pub const ALL: [Material; 3] = [Material::Lit, Material::Toon, Material::Unlit];
+    pub fn label(self) -> &'static str {
+        match self {
+            Material::Unlit => "Unlit",
+            Material::Lit => "Lit",
+            Material::Toon => "Toon",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightKind {
+    Ambient,
+    Directional,
+    Point,
+    Spot,
+}
+
+impl LightKind {
+    pub const ALL: [LightKind; 4] = [LightKind::Point, LightKind::Spot, LightKind::Directional, LightKind::Ambient];
+    pub fn label(self) -> &'static str {
+        match self {
+            LightKind::Ambient => "Ambient",
+            LightKind::Directional => "Directional",
+            LightKind::Point => "Point",
+            LightKind::Spot => "Spot",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -360,7 +582,17 @@ impl Comp {
             work_start: 0.0,
             work_end: None,
             markers: Vec::new(),
+            three_d: false,
         }
+    }
+
+    /// Turn 3D mode on: the first time it adds a camera that sees exactly what the comp showed.
+    pub fn enable_3d(&mut self) -> Option<Uuid> {
+        self.three_d = true;
+        if self.layers.iter().any(|l| l.kind == LayerKind::Camera) {
+            return None;
+        }
+        Some(self.add_layer(LayerKind::Camera, "Camera 1"))
     }
 
     /// Work area as (start, end) seconds, always inside the comp and at least one frame long.
@@ -435,6 +667,9 @@ impl Comp {
     }
 
     pub fn add_layer(&mut self, kind: LayerKind, name: &str) -> Uuid {
+        // cameras, lights and shapes live in 3D from the start
+        let kind_is_camera = kind == LayerKind::Camera;
+        let kind_is_3d = matches!(kind, LayerKind::Shape { .. } | LayerKind::Light { .. } | LayerKind::Model { .. });
         let layer = Layer {
             id: Uuid::new_v4(),
             name: name.to_owned(),
@@ -459,6 +694,16 @@ impl Comp {
             text_path: None,
             frame_blend: FrameBlend::Off,
             tracks: Vec::new(),
+            font: None,
+            blend: BlendMode::Normal,
+            matte: None,
+            three: if kind_is_camera {
+                Some(Three { z: Prop::new(-default_zoom(self.width)), zoom: Prop::new(default_zoom(self.width)), ..Three::new() })
+            } else if kind_is_3d {
+                Some(Three::new())
+            } else {
+                None
+            },
         };
         let id = layer.id;
         self.layers.insert(0, layer);

@@ -2,8 +2,8 @@
 //! a cpal (WASAPI on Windows) stream mixes the layers live, and the playhead follows the audio
 //! clock while playing so picture and sound stay in sync. Export mixes the same clips offline.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use km_core::project::{Comp, LayerKind, Media};
-use std::collections::HashMap;
+use km_core::project::{Comp, Layer, LayerKind, Media};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -50,8 +50,16 @@ pub struct Clip {
     pub remap: Option<km_core::anim::Prop>,
 }
 
+/// A layer's sound through its audio effects: `fx(layer, file, raw samples)`.
+pub type FxFn<'a> = dyn FnMut(&Layer, &Path, &Arc<Vec<f32>>) -> Arc<Vec<f32>> + 'a;
+
+/// Audio effects rendered at once (export).
+pub fn fx_now(l: &Layer, _path: &Path, raw: &Arc<Vec<f32>>) -> Arc<Vec<f32>> {
+    Arc::new(km_core::dsp::process(raw, &l.effects, l.source_origin.unwrap_or(l.start)))
+}
+
 /// Every audible layer of a comp, with decoded sound ready. Layers still decoding are skipped.
-pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>) -> Vec<Clip> {
+pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>, fx: &mut FxFn) -> Vec<Clip> {
     comp.layers
         .iter()
         .filter(|l| l.audio_on && l.visible)
@@ -63,7 +71,8 @@ pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>) ->
                     return None;
                 }
                 let d = cache.get(&m.path)?;
-                Some(Clip { samples: Arc::clone(&d.samples), start: l.start, end: l.end, origin: l.source_origin.unwrap_or(l.start), levels: l.audio_levels.clone(), remap: l.time_remap.clone() })
+                let samples = if km_core::dsp::has_audio(&l.effects) { fx(l, &m.path, &d.samples) } else { Arc::clone(&d.samples) };
+                Some(Clip { samples, start: l.start, end: l.end, origin: l.source_origin.unwrap_or(l.start), levels: l.audio_levels.clone(), remap: l.time_remap.clone() })
             }
             _ => None,
         })
@@ -115,10 +124,15 @@ pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
 
 /// Offline mixdown of the work area to a 16-bit WAV, for the encoder.
 pub fn write_wav(path: &Path, clips: &[Clip], from: f64, to: f64) -> std::io::Result<()> {
-    use std::io::Write;
     let frames = ((to - from) * RATE as f64).round().max(0.0) as usize;
     let mut buf = vec![0.0f32; frames * 2];
     mix_into(&mut buf, clips, from);
+    write_samples(path, &buf)
+}
+
+/// Interleaved stereo 48 kHz as a 16-bit WAV file.
+pub fn write_samples(path: &Path, buf: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
     let data_len = (buf.len() * 2) as u32;
     let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
     w.write_all(b"RIFF")?;
@@ -134,7 +148,7 @@ pub fn write_wav(path: &Path, clips: &[Clip], from: f64, to: f64) -> std::io::Re
     w.write_all(b"data")?;
     w.write_all(&data_len.to_le_bytes())?;
     for s in buf {
-        w.write_all(&((s * 32767.0) as i16).to_le_bytes())?;
+        w.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())?;
     }
     w.flush()
 }
@@ -149,6 +163,74 @@ struct Live {
     peak: [f32; 2],
 }
 
+/// Layers' sound with their audio effects, rendered on a worker so dragging a value never stalls
+/// the UI; until a render is ready the layer plays its newest earlier one (or the dry sound).
+pub struct FxCache {
+    ready: HashMap<u64, Arc<Vec<f32>>>,
+    /// newest render per layer, to play while a newer one is being made
+    last: HashMap<uuid::Uuid, Arc<Vec<f32>>>,
+    pending: std::collections::HashSet<u64>,
+    used: std::collections::HashSet<u64>,
+    jobs: Sender<(u64, uuid::Uuid, Arc<Vec<f32>>, Vec<km_core::fx::Effect>, f64)>,
+    done: Receiver<(u64, uuid::Uuid, Arc<Vec<f32>>)>,
+}
+
+impl FxCache {
+    fn new() -> Self {
+        let (jobs, rx) = channel::<(u64, uuid::Uuid, Arc<Vec<f32>>, Vec<km_core::fx::Effect>, f64)>();
+        let (tx, done) = channel();
+        let _ = std::thread::Builder::new().name("km-audio-fx".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // only the newest job per layer matters (a value being dragged sends many)
+                let mut latest = HashMap::new();
+                for j in std::iter::once(first).chain(rx.try_iter()) {
+                    latest.insert(j.1, j);
+                }
+                for (key, layer, raw, fx, origin) in latest.into_values() {
+                    let out = Arc::new(km_core::dsp::process(&raw, &fx, origin));
+                    if tx.send((key, layer, out)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        FxCache { ready: HashMap::new(), last: HashMap::new(), pending: Default::default(), used: Default::default(), jobs, done }
+    }
+
+    /// The layer's processed sound, or what to play until it's ready.
+    pub fn get(&mut self, l: &Layer, path: &Path, raw: &Arc<Vec<f32>>) -> Arc<Vec<f32>> {
+        use std::hash::{Hash, Hasher};
+        let fx: Vec<km_core::fx::Effect> = l.effects.iter().filter(|e| e.enabled && e.kind.is_audio()).cloned().collect();
+        let origin = l.source_origin.unwrap_or(l.start);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (path, origin.to_bits(), serde_json::to_string(&fx).unwrap_or_default()).hash(&mut h);
+        let key = h.finish();
+        self.used.insert(key);
+        if let Some(s) = self.ready.get(&key) {
+            return Arc::clone(s);
+        }
+        if self.pending.insert(key) {
+            let _ = self.jobs.send((key, l.id, Arc::clone(raw), fx, origin));
+        }
+        self.last.get(&l.id).cloned().unwrap_or_else(|| Arc::clone(raw))
+    }
+
+    /// Take finished renders; forget the ones no layer asked for this time. True if any arrived.
+    pub fn collect(&mut self) -> bool {
+        let mut any = false;
+        while let Ok((key, layer, out)) = self.done.try_recv() {
+            self.pending.remove(&key);
+            self.last.insert(layer, Arc::clone(&out));
+            self.ready.insert(key, out);
+            any = true;
+        }
+        let used = std::mem::take(&mut self.used);
+        self.ready.retain(|k, _| used.contains(k));
+        self.pending.retain(|k| used.contains(k));
+        any
+    }
+}
+
 /// Live playback. Owns the device stream and the decode cache.
 pub struct Audio {
     live: Arc<Mutex<Live>>,
@@ -159,12 +241,16 @@ pub struct Audio {
     jobs: Sender<PathBuf>,
     done: Receiver<(PathBuf, Result<Decoded, String>)>,
     pub errors: HashMap<PathBuf, String>,
+    pub fx: FxCache,
+    /// the microphone's sound to hear while recording (Voice Over), interleaved stereo 48 kHz
+    pub monitor: Arc<Mutex<VecDeque<f32>>>,
 }
 
 impl Audio {
     pub fn new() -> Self {
         let live = Arc::new(Mutex::new(Live { playing: false, time: 0.0, loop_range: (0.0, f64::MAX), clips: Vec::new(), peak: [0.0; 2] }));
-        let (stream, device) = match open_stream(Arc::clone(&live)) {
+        let monitor = Arc::new(Mutex::new(VecDeque::new()));
+        let (stream, device) = match open_stream(Arc::clone(&live), Arc::clone(&monitor)) {
             Ok((s, name)) => (Some(s), name),
             Err(e) => (None, format!("no audio output ({e})")),
         };
@@ -179,7 +265,7 @@ impl Audio {
                 }
             }
         });
-        Audio { live, _stream: stream, device, cache: HashMap::new(), pending: Default::default(), jobs, done, errors: HashMap::new() }
+        Audio { live, _stream: stream, device, cache: HashMap::new(), pending: Default::default(), jobs, done, errors: HashMap::new(), fx: FxCache::new(), monitor }
     }
 
     /// Ask for a file's sound; it decodes in the background.
@@ -240,7 +326,7 @@ impl Audio {
     }
 }
 
-fn open_stream(live: Arc<Mutex<Live>>) -> Result<(cpal::Stream, String), String> {
+fn open_stream(live: Arc<Mutex<Live>>, monitor: Arc<Mutex<VecDeque<f32>>>) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no output device")?;
     let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "speakers".into());
@@ -257,16 +343,27 @@ fn open_stream(live: Arc<Mutex<Live>>) -> Result<(cpal::Stream, String), String>
                     out.fill(0.0);
                     return;
                 };
-                if !l.playing {
-                    out.fill(0.0);
-                    return;
-                }
                 // mix at 48 kHz for the span this callback covers, then step through it at the device rate
                 let span = frames as f64 / dev_rate;
                 let src_frames = (span * RATE as f64).ceil() as usize + 2;
                 scratch.resize(src_frames * 2, 0.0);
                 let t0 = l.time;
-                mix_into(&mut scratch, &l.clips, t0);
+                if l.playing {
+                    mix_into(&mut scratch, &l.clips, t0);
+                } else {
+                    scratch.fill(0.0);
+                }
+                // the microphone, when someone listens to themselves recording
+                if let Ok(mut m) = monitor.try_lock() {
+                    let take = (src_frames - 2) * 2;
+                    // keep the delay short: drop what piled up beyond ~60 ms
+                    let extra = m.len().saturating_sub(take + (RATE as usize / 16) * 2);
+                    m.drain(..extra - extra % 2);
+                    let n = take.min(m.len());
+                    for (s, v) in scratch.iter_mut().zip(m.drain(..n)) {
+                        *s = (*s + v).clamp(-1.0, 1.0);
+                    }
+                }
                 for f in 0..frames {
                     let i = ((f as f64 / dev_rate) * RATE as f64) as usize * 2;
                     let (a, b) = (scratch.get(i).copied().unwrap_or(0.0), scratch.get(i + 1).copied().unwrap_or(0.0));
@@ -274,6 +371,9 @@ fn open_stream(live: Arc<Mutex<Live>>) -> Result<(cpal::Stream, String), String>
                     for ch in 0..channels {
                         out[f * channels + ch] = if ch % 2 == 0 { a } else { b };
                     }
+                }
+                if !l.playing {
+                    return;
                 }
                 l.time += span;
                 let (ws, we) = l.loop_range;
