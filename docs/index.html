@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Khaos Motion — free motion graphics editor for Windows</title>
+<meta name="description" content="A free, open source motion graphics editor: layers, a timeline, keyframes and a real value graph. Built in Rust, drawn on the GPU.">
+<meta property="og:title" content="Khaos Motion">
+<meta property="og:description" content="Motion graphics without the subscription. Free and open source, for Windows.">
+<meta property="og:image" content="img/editor.webp">
+<link rel="icon" href="img/khaos-k.png">
+<style>
+@font-face { font-family: "Bricolage"; src: url(fonts/BricolageGrotesque-Medium.ttf); font-weight: 500; font-display: swap }
+@font-face { font-family: "Bricolage"; src: url(fonts/BricolageGrotesque-ExtraBold.ttf); font-weight: 800; font-display: swap }
+@font-face { font-family: "Geist Mono"; src: url(fonts/GeistMono-Regular.ttf); font-weight: 400; font-display: swap }
+
+:root {
+  --bg: #0e0f11; --s1: #15161a; --s2: #1c1e22; --s3: #25272c;
+  --line: rgba(236, 237, 240, .08); --line2: rgba(236, 237, 240, .14);
+  --t1: #ecedf0; --t2: #a4a7ae; --t3: #6c7079;
+  --blue: #1c4ffd; --blue-ink: #6f8cff; --blue-hover: #3a66ff;
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --mono: "Geist Mono", ui-monospace, Consolas, monospace;
+  --sans: "Bricolage", system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0 }
+html { background: var(--bg); color: var(--t1); font: 500 16px/1.55 var(--sans); -webkit-font-smoothing: antialiased; scroll-behavior: smooth }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+a { color: inherit; text-decoration: none }
+img { display: block; max-width: 100% }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 0 32px }
+.mono { font-family: var(--mono); font-weight: 400; font-variant-numeric: tabular-nums }
+:focus-visible { outline: 2px solid var(--blue-ink); outline-offset: 2px }
+
+/* nav */
+nav { position: sticky; top: 0; z-index: 10; background: rgba(14, 15, 17, .88); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line) }
+nav .wrap { display: flex; align-items: center; height: 64px; gap: 32px }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -.01em }
+.brand img { width: 28px; height: 28px; border-radius: 4px }
+nav ul { display: flex; gap: 24px; list-style: none; padding: 0; margin-left: auto; font-size: 15px; color: var(--t2) }
+nav ul a { transition: color .15s var(--ease) }
+nav ul a:hover { color: var(--t1) }
+
+/* buttons */
+.btn { display: inline-flex; align-items: center; gap: 10px; height: 44px; padding: 0 20px; border-radius: 4px; font-size: 16px; white-space: nowrap;
+  transition: background-color .15s var(--ease), border-color .15s var(--ease), transform .1s var(--ease) }
+.btn:active { transform: scale(.98) }
+.btn-primary { background: var(--blue); color: #fff }
+.btn-primary:hover { background: var(--blue-hover) }
+.btn-ghost { border: 1px solid var(--line2); color: var(--t1) }
+.btn-ghost:hover { background: var(--s2) }
+.btn-sm { height: 36px; padding: 0 14px; font-size: 15px }
+.btn svg { width: 18px; height: 18px; flex: none }
+
+/* hero */
+.hero { padding: 96px 0 0; overflow: hidden; border-bottom: 1px solid var(--line) }
+.hero-grid { display: grid; grid-template-columns: 1fr auto; gap: 48px; align-items: end }
+h1 { font-weight: 800; font-size: clamp(44px, 7vw, 92px); line-height: .96; letter-spacing: -.035em; max-width: 14ch }
+h1 em { font-style: normal; color: var(--blue-ink) }
+.lede { margin-top: 24px; max-width: 56ch; color: var(--t2); font-size: 19px }
+.cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 36px }
+.meta { margin-top: 16px; color: var(--t3); font-size: 13px }
+.tc { text-align: right; color: var(--t3); font-size: 13px; line-height: 1.9 }
+.tc b { display: block; color: var(--t1); font-weight: 400; font-size: 40px; letter-spacing: -.02em; line-height: 1 }
+
+.shot { position: relative; margin-top: 72px; border: 1px solid var(--line2); border-bottom: 0; border-radius: 4px 4px 0 0; background: var(--s1); box-shadow: 0 -24px 80px rgba(0, 0, 0, .5) }
+.shot img { width: 100%; height: auto; border-radius: 3px 3px 0 0; aspect-ratio: 1440 / 900 }
+.ruler { position: absolute; left: 0; right: 0; top: -28px; height: 20px; display: flex; justify-content: space-between; color: var(--t3); font-size: 11px; pointer-events: none }
+.ruler span { position: relative; padding-left: 6px; border-left: 1px solid var(--line2) }
+
+/* sections */
+section { padding: 120px 0; border-bottom: 1px solid var(--line) }
+.marker { display: flex; align-items: center; gap: 10px; color: var(--t3); font-size: 13px; margin-bottom: 20px }
+.marker i { width: 9px; height: 9px; background: var(--blue); transform: rotate(45deg); flex: none }
+h2 { font-weight: 800; font-size: clamp(34px, 4.4vw, 56px); line-height: 1.02; letter-spacing: -.03em; max-width: 16ch }
+.sub { margin-top: 16px; color: var(--t2); font-size: 18px; max-width: 52ch }
+
+/* value graph */
+.graph-grid { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: center }
+.presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 32px }
+.presets button { font: 400 13px var(--mono); color: var(--t2); background: transparent; border: 1px solid var(--line2); border-radius: 3px; height: 32px; padding: 0 12px; cursor: pointer;
+  transition: color .15s var(--ease), background-color .15s var(--ease), border-color .15s var(--ease) }
+.presets button:hover { color: var(--t1); background: var(--s2) }
+.presets button[aria-pressed="true"] { color: var(--t1); border-color: var(--blue); background: rgba(28, 79, 253, .14) }
+.hint { margin-top: 16px; color: var(--t3); font-size: 13px }
+
+.panel { background: var(--s1); border: 1px solid var(--line2); border-radius: 4px; overflow: hidden }
+.panel-head { display: flex; align-items: center; gap: 16px; height: 36px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--t2) }
+.panel-head .tab { color: var(--t1); font-family: var(--sans) }
+.panel-head .mono { margin-left: auto; color: var(--blue-ink) }
+.stage { position: relative; height: 96px; border-bottom: 1px solid var(--line); background: var(--bg) }
+.stage .track { position: absolute; left: calc(48px + (100% - 96px) * .2222); right: calc(48px + (100% - 96px) * .2222); top: 50%; height: 1px; background: var(--line2) }
+.stage .track::before, .stage .track::after { content: ""; position: absolute; top: -4px; width: 8px; height: 8px; margin-left: -4px; background: var(--t3); transform: rotate(45deg) }
+.stage .track::before { left: 0 } .stage .track::after { left: 100% }
+.stage img { position: absolute; top: 50%; left: 48px; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 4px; will-change: transform }
+svg.graph { display: block; width: 100%; height: auto; touch-action: none; user-select: none }
+.graph .grid line { stroke: var(--line) }
+.graph .lbl { fill: var(--t3); font: 400 11px var(--mono) }
+.graph .curve { fill: none; stroke: var(--blue-ink); stroke-width: 2.5 }
+.graph .arm { stroke: var(--t2); stroke-width: 1 }
+.graph .key { fill: var(--t1) }
+.graph .handle { fill: var(--bg); stroke: var(--t1); stroke-width: 1.5; cursor: grab }
+.graph .handle:hover, .graph .handle.drag { fill: var(--blue) }
+.graph .handle:focus-visible { outline: none; stroke: var(--blue-ink); stroke-width: 3 }
+.graph .head { stroke: var(--blue); stroke-width: 1 }
+.graph .dot { fill: var(--blue-ink) }
+
+/* features */
+.spec { margin-top: 64px; border-top: 1px solid var(--line) }
+.spec-row { display: grid; grid-template-columns: 240px 1fr; gap: 32px; padding: 28px 0; border-bottom: 1px solid var(--line) }
+.spec-row h3 { font-weight: 500; font-size: 20px }
+.spec-row h3 span { display: block; margin-top: 4px; color: var(--t3); font-size: 12px }
+.spec-row ul { list-style: none; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 32px; color: var(--t2) }
+.spec-row li { position: relative; padding-left: 20px }
+.spec-row li::before { content: ""; position: absolute; left: 2px; top: .6em; width: 6px; height: 6px; background: var(--t3); transform: rotate(45deg) }
+
+/* effects strip */
+.fx { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-top: 56px }
+.fx figure { background: var(--s1); border: 1px solid var(--line); border-radius: 4px; overflow: hidden }
+.fx img { width: 100%; aspect-ratio: 280 / 278; object-fit: cover }
+.fx figcaption { display: flex; justify-content: space-between; padding: 10px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--t2) }
+.fx figcaption span { color: var(--t3) }
+
+/* download */
+.dl { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: start }
+.files { border: 1px solid var(--line2); border-radius: 4px; background: var(--s1) }
+.file { display: grid; grid-template-columns: 1fr auto; gap: 8px 24px; align-items: center; padding: 24px }
+.file + .file { border-top: 1px solid var(--line) }
+.file h3 { font-weight: 500; font-size: 20px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap }
+.file h3 .mono { font-size: 12px; color: var(--t3) }
+.file p { grid-column: 1; color: var(--t2); font-size: 15px }
+.file .btn { grid-row: 1 / span 2; grid-column: 2 }
+.note { padding: 16px 24px; border-top: 1px solid var(--line); background: var(--s2); color: var(--t2); font-size: 14px; border-radius: 0 0 4px 4px }
+.note b { font-weight: 500; color: var(--t1) }
+kbd { font: 400 12px var(--mono); padding: 2px 6px; border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 3px; color: var(--t1); background: var(--s3) }
+.req { margin-top: 32px; display: grid; grid-template-columns: auto 1fr; gap: 8px 24px; font-size: 14px }
+.req dt { color: var(--t3) }
+.req dd { color: var(--t2) }
+details { margin-top: 24px; border: 1px solid var(--line); border-radius: 4px }
+summary { cursor: pointer; padding: 14px 24px; color: var(--t2); font-size: 15px; list-style: none; display: flex; justify-content: space-between }
+summary::-webkit-details-marker { display: none }
+summary::after { content: "+"; font-family: var(--mono); color: var(--t3) }
+details[open] summary::after { content: "−" }
+summary:hover { color: var(--t1) }
+#notes { padding: 0 24px 20px; color: var(--t2); font-size: 15px }
+#notes h4 { font-weight: 500; color: var(--t1); font-size: 15px; margin: 16px 0 6px }
+#notes ul { padding-left: 18px }
+#notes p { margin: 8px 0 }
+
+/* support + footer */
+.support { display: flex; align-items: center; justify-content: space-between; gap: 32px; flex-wrap: wrap }
+footer { padding: 40px 0 56px; color: var(--t3); font-size: 14px }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center }
+footer .links { display: flex; gap: 24px; margin-left: auto }
+footer a:hover { color: var(--t1) }
+
+@media (max-width: 960px) {
+  .wrap { padding: 0 20px }
+  nav ul { display: none }
+  nav .btn { margin-left: auto }
+  .hero { padding-top: 56px }
+  .hero-grid, .graph-grid, .dl { grid-template-columns: 1fr; gap: 40px }
+  .tc { display: none }
+  .shot { margin-top: 48px }
+  .ruler { display: none }
+  section { padding: 80px 0 }
+  .spec-row { grid-template-columns: 1fr; gap: 16px }
+  .spec-row ul { grid-template-columns: 1fr }
+  .fx { grid-template-columns: repeat(3, 1fr) }
+  .file { grid-template-columns: 1fr }
+  .file .btn { grid-row: auto; grid-column: 1; justify-self: start }
+}
+@media (max-width: 520px) { .fx { grid-template-columns: repeat(2, 1fr) } .lede { font-size: 17px } }
+</style>
+</head>
+<body>
+
+<nav aria-label="Main">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="img/khaos-k.png" alt="">Khaos Motion</a>
+    <ul>
+      <li><a href="#graph">Value graph</a></li>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#download">Download</a></li>
+      <li><a href="https://github.com/Vyrexier/khaos-motion">Source</a></li>
+    </ul>
+    <a class="btn btn-primary btn-sm" href="#download">Download</a>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div class="hero-grid">
+      <div>
+        <h1>Motion graphics without the <em>subscription</em></h1>
+        <p class="lede">A layer and timeline editor in the spirit of After Effects and Alight Motion: keyframes, a real value graph, effects and video export. Free, open source, built in Rust and drawn on the GPU.</p>
+        <div class="cta">
+          <a class="btn btn-primary dl-setup" href="https://github.com/Vyrexier/khaos-motion/releases/latest/download/khaos-motion-setup.exe">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
+            Download for Windows
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/Vyrexier/khaos-motion">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>
+            View source
+          </a>
+        </div>
+        <p class="meta mono"><span class="rel-tag">v0.1.0</span> · Windows 10 / 11 · x64 · GPL-3.0</p>
+      </div>
+      <div class="tc mono" aria-hidden="true"><b id="tc">0:00:00:00</b>30 fps · Dx12</div>
+    </div>
+
+    <div class="shot">
+      <div class="ruler mono" aria-hidden="true"><span>0s</span><span>0s 10f</span><span>0s 20f</span><span>1s</span><span>1s 10f</span><span>1s 20f</span><span>2s</span><span>2s 10f</span></div>
+      <img src="img/editor.webp" width="1440" height="900" alt="The Khaos Motion editor: project panel, composition viewer with a Liquify brush, properties panel and timeline">
+    </div>
+  </div>
+</header>
+
+<section id="graph">
+  <div class="wrap graph-grid">
+    <div>
+      <div class="marker mono"><i></i>0:00:01:00 &nbsp;Value graph</div>
+      <h2>Easing you can see and grab</h2>
+      <p class="sub">Every keyframe has handles. Pull them and the motion changes, no expression code needed. Try it here: drag the two handles, or pick a preset.</p>
+      <div class="presets" role="group" aria-label="Easing presets">
+        <button type="button" data-p="0,0,1,1">Linear</button>
+        <button type="button" data-p=".33,0,.67,1" aria-pressed="true">Easy ease</button>
+        <button type="button" data-p=".9,0,.1,1">Snap</button>
+        <button type="button" data-p=".3,0,.25,1.35">Overshoot</button>
+        <button type="button" data-p=".6,-.35,.5,1">Anticipate</button>
+      </div>
+      <p class="hint mono" id="bez">cubic-bezier(0.33, 0.00, 0.67, 1.00)</p>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head mono"><span class="tab">Graph</span>Position X<span class="mono" id="val">0.0 px</span></div>
+      <div class="stage"><div class="track"></div><img id="sprite" src="img/khaos-k.png" alt=""></div>
+      <svg class="graph" id="g" viewBox="0 0 640 410" role="img" aria-label="Value graph: value over time between two keyframes">
+        <g class="grid">
+          <line x1="60" y1="110" x2="600" y2="110"/><line x1="60" y1="177" x2="600" y2="177"/><line x1="60" y1="243" x2="600" y2="243"/><line x1="60" y1="310" x2="600" y2="310"/>
+          <line x1="60" y1="16" x2="60" y2="386"/><line x1="195" y1="16" x2="195" y2="386"/><line x1="330" y1="16" x2="330" y2="386"/><line x1="465" y1="16" x2="465" y2="386"/><line x1="600" y1="16" x2="600" y2="386"/>
+        </g>
+        <g class="lbl"><text x="12" y="114">1080</text><text x="18" y="181">720</text><text x="18" y="247">360</text><text x="30" y="314">0</text>
+          <text x="64" y="402">0f</text><text x="199" y="402">15f</text><text x="334" y="402">1s</text><text x="469" y="402">1s 15f</text></g>
+        <line class="head" id="head" x1="60" y1="16" x2="60" y2="386"/>
+        <line class="arm" id="a1"/><line class="arm" id="a2"/>
+        <path class="curve" id="curve"/>
+        <rect class="key" x="54" y="304" width="12" height="12" transform="rotate(45 60 310)"/>
+        <rect class="key" x="594" y="104" width="12" height="12" transform="rotate(45 600 110)"/>
+        <circle class="dot" id="dot" r="5"/>
+        <rect class="handle" id="h1" width="12" height="12" rx="1" tabindex="0" role="slider" aria-label="Out handle"/>
+        <rect class="handle" id="h2" width="12" height="12" rx="1" tabindex="0" role="slider" aria-label="In handle"/>
+      </svg>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="marker mono"><i></i>0:00:02:00 &nbsp;Features</div>
+    <h2>Layers, a timeline and the tools you reach for</h2>
+    <p class="sub">The model you already know from After Effects, rebuilt as a native app that opens fast and stays fast.</p>
+
+    <div class="spec">
+      <div class="spec-row">
+        <h3>Animation<span class="mono">keyframes · graph · rigs</span></h3>
+        <ul>
+          <li>Keyframes with a value graph, easing and handles</li>
+          <li>Null and group layers, Parent &amp; Link, snap and align</li>
+          <li>Markers, beat detection, Convert audio to keyframes</li>
+          <li>Time remap with a speed curve, frame blending and optical flow</li>
+          <li>Masks and pen, text on a path, ride along a path</li>
+          <li>Point tracking and stabilize</li>
+        </ul>
+      </div>
+      <div class="spec-row">
+        <h3>Effects<span class="mono">GPU shaders</span></h3>
+        <ul>
+          <li>Wiggle, Shake, Frame Lock, Motion Blur</li>
+          <li>Gaussian Blur, Zoom Blur, Sharpen, Glow</li>
+          <li>Color Grade, Chroma Key</li>
+          <li>Lens Distortion, Turbulent Displace, Bulge / Pinch</li>
+          <li>Motion Tile, Pixelate</li>
+          <li>Drag from Effects &amp; Presets onto a layer</li>
+        </ul>
+      </div>
+      <div class="spec-row">
+        <h3>Video and sound<span class="mono">wgpu · Direct3D 12 · FFmpeg</span></h3>
+        <ul>
+          <li>GPU preview with a RAM cache</li>
+          <li>Video and sound playback, Audio Levels</li>
+          <li>Export MP4, MOV, MKV or a PNG sequence</li>
+          <li>H.264, H.265, AV1 and ProRes, NVENC when available</li>
+          <li>Render Queue with scheduling</li>
+          <li>Autosave, and projects in one <span class="mono">.kmo</span> file</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="fx">
+      <figure><img src="img/fx-flag.webp" alt="Warp effect, flag style" loading="lazy"><figcaption class="mono">Warp<span>flag</span></figcaption></figure>
+      <figure><img src="img/fx-twist.webp" alt="Warp effect, twist style" loading="lazy"><figcaption class="mono">Warp<span>twist</span></figcaption></figure>
+      <figure><img src="img/fx-glitch.webp" alt="Glitch effect" loading="lazy"><figcaption class="mono">Glitch<span>120</span></figcaption></figure>
+      <figure><img src="img/fx-swirl.webp" alt="Swirl effect" loading="lazy"><figcaption class="mono">Swirl<span>240°</span></figcaption></figure>
+      <figure><img src="img/fx-bloom.webp" alt="Bloom effect" loading="lazy"><figcaption class="mono">Bloom<span>1.5</span></figcaption></figure>
+      <figure><img src="img/fx-chroma.webp" alt="Chroma warp effect" loading="lazy"><figcaption class="mono">Chroma warp<span>40</span></figcaption></figure>
+    </div>
+    <p class="hint mono">Frames rendered by Khaos Motion. Glitch, Warp, Swirl, Bloom and Chroma warp land in the next update</p>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap dl">
+    <div>
+      <div class="marker mono"><i></i>0:00:03:00 &nbsp;Download</div>
+      <h2>Get Khaos Motion</h2>
+      <p class="sub">Free, no account, no watermark. What you make with it is yours, commercial work included.</p>
+      <dl class="req">
+        <dt class="mono">System</dt><dd>Windows 10 or 11, 64-bit</dd>
+        <dt class="mono">GPU</dt><dd>Direct3D 12 capable graphics card</dd>
+        <dt class="mono">Version</dt><dd><span class="mono rel-tag">v0.1.0</span> · <span class="mono" id="rel-date">8 Dec 2026</span></dd>
+      </dl>
+    </div>
+
+    <div>
+      <div class="files">
+        <div class="file">
+          <h3>Setup <span class="mono" id="size-setup">16.4 MB</span></h3>
+          <p>Installs for your user, no admin rights. Checks for updates when it opens</p>
+          <a class="btn btn-primary dl-setup" href="https://github.com/Vyrexier/khaos-motion/releases/latest/download/khaos-motion-setup.exe">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
+            khaos-motion-setup.exe
+          </a>
+        </div>
+        <div class="file">
+          <h3>Portable <span class="mono" id="size-zip">95.4 MB</span></h3>
+          <p>The app, FFmpeg and licenses in a zip. Unzip anywhere and run</p>
+          <a class="btn btn-ghost" id="dl-zip" href="https://github.com/Vyrexier/khaos-motion/releases/download/v0.1.0/khaos-motion-0.1.0-windows-x64.zip">.zip</a>
+        </div>
+        <div class="note">Windows may say <b>Unknown publisher</b> the first time. Click <kbd>More info</kbd> then <kbd>Run anyway</kbd></div>
+      </div>
+      <details>
+        <summary><span>What's new in <span class="mono rel-tag">v0.1.0</span></span></summary>
+        <div id="notes"><p>See the <a href="https://github.com/Vyrexier/khaos-motion/releases" style="color:var(--blue-ink)">release page</a> for the change log</p></div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap support">
+    <div>
+      <div class="marker mono"><i></i>0:00:04:00 &nbsp;Support</div>
+      <h2>Free forever, kept alive by you</h2>
+      <p class="sub">No Pro tier, no locked features. If Khaos Motion saves you a subscription, chip in so it keeps getting better.</p>
+    </div>
+    <a class="btn btn-primary" href="https://ezdn.app/kaicode">Support development</a>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="img/khaos-k.png" alt="">Khaos Motion</a>
+    <span>Made by KHAOS CLIP · GPL-3.0-or-later</span>
+    <div class="links">
+      <a href="https://github.com/Vyrexier/khaos-motion">GitHub</a>
+      <a href="https://github.com/Vyrexier/khaos-motion/issues">Report a bug</a>
+      <a href="https://www.youtube.com/@khaos-clip">YouTube</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+// Latest release: version, sizes, zip link and change log. Static fallbacks stay if the API is unreachable.
+fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases/latest").then(r => r.ok ? r.json() : Promise.reject()).then(rel => {
+  document.querySelectorAll(".rel-tag").forEach(e => e.textContent = rel.tag_name);
+  document.getElementById("rel-date").textContent = new Date(rel.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  const mb = b => (b / 1e6).toFixed(1) + " MB";
+  for (const a of rel.assets) {
+    if (a.name === "khaos-motion-setup.exe") document.getElementById("size-setup").textContent = mb(a.size);
+    if (a.name.endsWith("-windows-x64.zip")) { const z = document.getElementById("dl-zip"); z.href = a.browser_download_url; document.getElementById("size-zip").textContent = mb(a.size); }
+  }
+  renderNotes(rel.body || "");
+}).catch(() => {});
+
+// Tiny Markdown subset (## headings, - items, **bold**), built with textContent so release text can't inject HTML.
+function renderNotes(md) {
+  const box = document.getElementById("notes"); box.textContent = "";
+  let ul = null;
+  const inline = (el, s) => s.split(/\*\*(.+?)\*\*/).forEach((part, i) => el.append(i % 2 ? Object.assign(document.createElement("b"), { textContent: part }) : part));
+  for (const raw of md.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) { ul = null; continue }
+    if (/^#{1,4}\s/.test(line)) { ul = null; const h = document.createElement("h4"); inline(h, line.replace(/^#+\s*/, "")); box.append(h); continue }
+    if (/^[-*]\s/.test(line)) { if (!ul) box.append(ul = document.createElement("ul")); const li = document.createElement("li"); inline(li, line.slice(2)); ul.append(li); continue }
+    ul = null; const p = document.createElement("p"); inline(p, line); box.append(p);
+  }
+}
+
+// Value graph: cubic bezier between two keys, handles draggable, sprite eased along the track.
+(() => {
+  const X0 = 60, X1 = 600, Y0 = 310, Y1 = 110, W = X1 - X0, H = Y0 - Y1;
+  const $ = id => document.getElementById(id);
+  const svg = $("g"), sprite = $("sprite"), stage = sprite.parentElement;
+  let p = [.33, 0, .67, 1];
+  const px = (x, y) => [X0 + x * W, Y0 - y * H];
+  const bez = (a, b, t) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
+  const ease = x => { let lo = 0, hi = 1; for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; bez(p[0], p[2], m) < x ? lo = m : hi = m } return bez(p[1], p[3], (lo + hi) / 2) };
+
+  function draw() {
+    const [ax, ay] = px(p[0], p[1]), [bx, by] = px(p[2], p[3]);
+    $("curve").setAttribute("d", `M${X0} ${Y0} C${ax} ${ay} ${bx} ${by} ${X1} ${Y1}`);
+    for (const [arm, h, x, y, kx, ky] of [["a1", "h1", ax, ay, X0, Y0], ["a2", "h2", bx, by, X1, Y1]]) {
+      Object.entries({ x1: kx, y1: ky, x2: x, y2: y }).forEach(([k, v]) => $(arm).setAttribute(k, v));
+      $(h).setAttribute("x", x - 6); $(h).setAttribute("y", y - 6);
+      $(h).setAttribute("aria-valuetext", `${(h === "h1" ? p[0] : p[2]).toFixed(2)}, ${(h === "h1" ? p[1] : p[3]).toFixed(2)}`);
+    }
+    $("bez").textContent = `cubic-bezier(${p.map(v => v.toFixed(2)).join(", ")})`;
+  }
+
+  function frame(x) {
+    const v = ease(x), [hx] = px(x, 0), [, dy] = px(x, v);
+    $("head").setAttribute("x1", hx); $("head").setAttribute("x2", hx);
+    $("dot").setAttribute("cx", hx); $("dot").setAttribute("cy", dy);
+    sprite.style.transform = `translateX(${(v + .4) / 1.8 * (stage.clientWidth - 96)}px)`; // track spans -0.4..1.4 so overshoot stays visible
+    $("val").textContent = (v * 1080).toFixed(1) + " px";
+  }
+
+  const toGraph = e => { const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse()); return [Math.min(1, Math.max(0, (pt.x - X0) / W)), Math.min(1.4, Math.max(-.4, (Y0 - pt.y) / H))] };
+  const setPreset = () => document.querySelectorAll(".presets button").forEach(b => b.setAttribute("aria-pressed", b.dataset.p.split(",").map(Number).every((v, i) => Math.abs(v - p[i]) < .005)));
+  for (const [id, i] of [["h1", 0], ["h2", 2]]) {
+    const h = $(id);
+    h.addEventListener("pointerdown", e => { h.setPointerCapture(e.pointerId); h.classList.add("drag") });
+    h.addEventListener("pointermove", e => { if (!h.hasPointerCapture(e.pointerId)) return; [p[i], p[i + 1]] = toGraph(e); draw(); setPreset() });
+    h.addEventListener("pointerup", () => h.classList.remove("drag"));
+    h.addEventListener("keydown", e => {
+      const d = { ArrowLeft: [-.02, 0], ArrowRight: [.02, 0], ArrowUp: [0, .02], ArrowDown: [0, -.02] }[e.key];
+      if (!d) return; e.preventDefault();
+      p[i] = Math.min(1, Math.max(0, p[i] + d[0])); p[i + 1] = Math.min(1.4, Math.max(-.4, p[i + 1] + d[1])); draw(); setPreset();
+    });
+  }
+  document.querySelectorAll(".presets button").forEach(b => b.addEventListener("click", () => { p = b.dataset.p.split(",").map(Number); draw(); setPreset(); if (still) frame(1) }));
+
+  // Plays 0 → 1s 15f, holds, repeats. With reduced motion it shows the end pose only.
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches, tc = $("tc");
+  draw(); frame(still ? 1 : 0);
+  if (still) return;
+  const DUR = 1500, HOLD = 700; let t0 = performance.now();
+  (function loop(now) {
+    const t = (now - t0) % (DUR + HOLD), x = Math.min(1, t / DUR);
+    frame(x);
+    const f = Math.floor(now / (1000 / 30)); tc.textContent = `0:00:${String(Math.floor(f / 30) % 60).padStart(2, "0")}:${String(f % 30).padStart(2, "0")}`;
+    requestAnimationFrame(loop);
+  })(t0);
+})();
+</script>
+</body>
+</html>
