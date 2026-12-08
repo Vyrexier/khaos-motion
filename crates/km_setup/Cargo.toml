@@ -1,0 +1,17 @@
+[package]
+name = "km_setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Installer, launcher and updater (Vault: 73 - Setup & Updates)
+[[bin]]
+name = "khaos-motion-setup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }

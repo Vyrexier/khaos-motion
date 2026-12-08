@@ -8,6 +8,20 @@ Status: **early, in active development**. Works today: GPU compositor (wgpu, Dir
 
 Khaos Motion is free. If it helps you, you can support development here: **https://ezdn.app/kaicode**
 
+## Install (Windows)
+
+Download `khaos-motion-setup.exe` from [Releases](https://github.com/Vyrexier/khaos-motion/releases) and run it. It installs for your user only (no administrator rights), with a desktop icon and a Start menu entry if you want them.
+
+The shortcuts open the launcher: it checks for a new version first. If there is one, it shows what changed and asks **Update** or **Keep version**; otherwise Khaos Motion opens right away. Settings › About › Check for updates does the same. Uninstall from Windows' Apps & features; your projects and settings stay.
+
+## Making a release
+
+1. Set the version in `Cargo.toml` (`[workspace.package] version`)
+2. Run `scripts\package.ps1`: it writes `dist\khaos-motion-<version>-windows-x64.zip` (app + FFmpeg + licenses) and `dist\khaos-motion-setup.exe`
+3. On GitHub, draft a new Release with the tag `v<version>`, write the change log in its text (Markdown: `## headings` and `- items`), attach both files and publish
+
+The setup reads the latest Release: the tag is the version, the text is the change log it shows, and the `…-windows-x64.zip` is what it installs.
+
 ## Run
 
 Needs Rust (stable) and, on Windows, Visual Studio Build Tools with the C++ workload.
@@ -30,7 +44,11 @@ Video decode and export run FFmpeg as a child process. Put an FFmpeg build (the 
 
 Khaos Motion is free software: you can use, study, share and change it under the **GNU General Public License v3 or later** (`LICENSE`). If you distribute a changed version, it has to stay open under the same license.
 
-The name and the K logo are not covered by the GPL; see `TRADEMARKS.md`.
+Additional terms under section 7 of the GPL (`ADDITIONAL-TERMS.md`):
+
+- **Credit:** any version you share must keep "Based on Khaos Motion by KHAOS CLIP — https://github.com/Vyrexier/khaos-motion" in its source and on its About screen
+- **Name and logo:** not covered by the license; a changed version uses its own name and icon (`TRADEMARKS.md`)
+- **Your work is yours:** videos and projects made with Khaos Motion can be used for anything, commercial work included, with no credit needed
 
 Bundled parts keep their own licenses: FFmpeg (LGPL, `third_party/ffmpeg/LICENSE.txt`), the fonts (SIL Open Font License, `assets/fonts/`), and the Rust crates (MIT / Apache-2.0).
 
@@ -42,6 +60,8 @@ Plugins: we intend plugins that only talk to the app through the Luau plugin API
 |---|---|
 | `crates/km_core` | Data model, keyframes and easing, `.kmo` files, settings, RAM budget. No UI |
 | `crates/km_app` | The app: theme, Home, Editor (dock panels, viewer, timeline, value graph), Settings |
+| `crates/km_setup` | Khaos Motion Setup: installer, launcher that checks for updates, updater, uninstaller |
+| `scripts/package.ps1` | Builds the release zip and the setup |
 | `assets/` | Logo and fonts (Bricolage Grotesque, Geist Mono, Noto Sans Thai, SIL OFL; licenses beside them) |
 
 ## Where things are saved

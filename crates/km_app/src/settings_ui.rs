@@ -285,8 +285,24 @@ fn performance(ui: &mut egui::Ui, s: &mut Settings, total: u64) {
 fn about(ui: &mut egui::Ui, sound_device: &str) {
     ui.label(RichText::new(format!("Khaos Motion {}", km_core::APP_VERSION)).color(TEXT));
     ui.label(RichText::new("A free motion graphics editor by KHAOS CLIP").color(TEXT2));
+    ui.add_space(6.0);
+    // updates come through Khaos Motion Setup, installed next to the app; it shows the change log
+    // and asks Update or Keep version (your open project is not touched: it waits until you close)
+    let setup = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("khaos-motion-setup.exe"))).filter(|p| p.is_file());
+    match setup {
+        Some(p) => {
+            if ui.button("Check for updates").clicked() {
+                let _ = std::process::Command::new(p).arg("--update").spawn();
+            }
+        }
+        None => {
+            ui.label(RichText::new("Updates: this copy wasn't installed with Khaos Motion Setup. Get it from github.com/Vyrexier/khaos-motion/releases").font(theme::body(12.0)).color(MUTED));
+        }
+    }
     ui.add_space(8.0);
-    ui.label(RichText::new("Free software under the GNU General Public License v3 or later. You can use, share and change it; changed versions you share must stay open under the same license. The name and the K logo are not part of that license").font(theme::body(12.0)).color(TEXT2));
+    ui.label(RichText::new("Free software under the GNU General Public License v3 or later, with additional terms (ADDITIONAL-TERMS.md). You can use, share and change it; changed versions you share must stay open under the same license and keep the credit below. The name and the K logo are not part of that license").font(theme::body(12.0)).color(TEXT2));
+    ui.label(RichText::new("Based on Khaos Motion by KHAOS CLIP — https://github.com/Vyrexier/khaos-motion").font(theme::body(12.0)).color(TEXT));
+    ui.label(RichText::new("Videos and projects you make with it are yours, commercial use included, no credit needed").font(theme::body(12.0)).color(MUTED));
     ui.label(RichText::new("Uses FFmpeg under the LGPL").font(theme::body(12.0)).color(MUTED));
     ui.label(RichText::new(format!("Sound output: {sound_device}")).font(theme::body(12.0)).color(MUTED));
     ui.add_space(12.0);
