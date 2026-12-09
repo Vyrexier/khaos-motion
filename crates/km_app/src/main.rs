@@ -1,20 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
-mod audio;
+// the engine shared with the mobile app; re-exported so `crate::render::…` paths stay as they were
+pub use km_engine::{ai, audio, flow, fonts, fxgpu, media, model, render, theme};
 mod editor;
 mod export_ui;
-mod flow;
-mod fonts;
-mod fxgpu;
 mod home;
 mod keys;
+mod motionpath;
 mod mcp;
-mod media;
-mod model;
 mod queue;
-mod render;
 mod settings_ui;
-mod theme;
+mod shapes_ui;
 mod tracker;
 mod view3d;
 mod voice;

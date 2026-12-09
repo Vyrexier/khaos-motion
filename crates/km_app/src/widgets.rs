@@ -224,8 +224,8 @@ pub fn twirl(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(14.0, ROW), Sense::click());
     let c = rect.center();
     let col = if resp.hovered() { TEXT } else { TEXT2 };
-    // the arrow swings open on a spring instead of snapping
-    let angle = spring(ui.ctx(), resp.id.with("turn"), if open { std::f32::consts::FRAC_PI_2 } else { 0.0 });
+    // the arrow swings open on the expo glide instead of snapping
+    let angle = glide(ui.ctx(), resp.id.with("turn"), if open { std::f32::consts::FRAC_PI_2 } else { 0.0 });
     let (s, co) = angle.sin_cos();
     let rot = |v: Vec2| c + vec2(v.x * co - v.y * s, v.x * s + v.y * co);
     let pts = vec![rot(vec2(-1.5, -3.5)), rot(vec2(-1.5, 3.5)), rot(vec2(2.5, 0.0))];
@@ -236,7 +236,7 @@ pub fn twirl(ui: &mut egui::Ui, open: bool) -> egui::Response {
 /// Square icon button with a painted icon; `on` shows the pressed state.
 pub fn icon_button(ui: &mut egui::Ui, on: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let (slot, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-    let k = spring(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.82 } else { 1.0 });
+    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.82 } else { 1.0 });
     let rect = scaled(slot, k);
     let p = ui.painter();
     if on {
@@ -252,7 +252,7 @@ pub fn icon_button(ui: &mut egui::Ui, on: bool, tip: &str, paint: impl FnOnce(&e
 /// Dialog buttons: equal width, primary filled with the brand blue, secondary as an outline.
 pub fn dialog_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
     let (slot, resp) = ui.allocate_exact_size(vec2(88.0, 26.0), Sense::click());
-    let k = spring(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 });
+    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 });
     let rect = scaled(slot, k);
     let p = ui.painter();
     let r = R_CONTROL as f32;
@@ -547,54 +547,14 @@ mod color_tests {
 
 // ---------------------------------------------------------------- motion
 
-/// Spring speed from Settings › App animation (0 = no springs: Reduced or Off).
-pub fn motion(ctx: &egui::Context) -> f32 {
-    ctx.data(|d| d.get_temp::<f32>(egui::Id::NULL.with("km_motion"))).unwrap_or(1.0)
-}
+// shared with the mobile app
+pub use km_engine::theme::{glide, scaled};
 
-/// Underdamped spring toward `target`: overshoots a little and settles, which reads as playful
-/// without being slow. Interruptible every frame; with motion off it jumps straight to the target.
-pub fn spring(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
-    let m = motion(ctx);
-    if m == 0.0 {
-        return target;
-    }
-    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0) * m;
-    let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
-    let (k, c) = (520.0, 24.0);
-    // two half steps keep it stable at low frame rates
-    for _ in 0..2 {
-        let a = k * (target - x) - c * v;
-        v += a * dt * 0.5;
-        x += v * dt * 0.5;
-    }
-    if (x - target).abs() < 1e-3 && v.abs() < 1e-2 {
-        x = target;
-        v = 0.0;
-    } else {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(id, (x, v)));
-    x
-}
-
-/// Ease that overshoots slightly before settling (for things arriving on screen).
-pub fn ease_out_back(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0) - 1.0;
-    let (c1, c3) = (1.70158, 2.70158);
-    1.0 + c3 * t * t * t + c1 * t * t
-}
-
-/// Rect scaled about its center (press squash, pop-in).
-pub fn scaled(r: Rect, k: f32) -> Rect {
-    Rect::from_center_size(r.center(), r.size() * k)
-}
-
-/// Hover lift (px) and press squash (scale) for a clickable card, both on springs.
+/// Hover lift (px) and press squash (scale) for a clickable card, both gliding on the expo curve.
 pub fn card_motion(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
     let ctx = ui.ctx();
-    let lift = spring(ctx, resp.id.with("lift"), if resp.hovered() { 4.0 } else { 0.0 });
-    let press = spring(ctx, resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.95 } else { 1.0 });
+    let lift = glide(ctx, resp.id.with("lift"), if resp.hovered() { 4.0 } else { 0.0 });
+    let press = glide(ctx, resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.95 } else { 1.0 });
     (lift, press)
 }
 
@@ -644,10 +604,30 @@ pub fn speaker_icon(p: &egui::Painter, r: Rect, c: Color32, on: bool) {
 }
 
 
-/// Menus, dropdowns and pickers drop in: they start a little higher and smaller and settle into
-/// place with a soft overshoot, so they feel like they slide down (Settings › App animation).
-/// `opened` remembers when each popup layer appeared.
-pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMap<egui::LayerId, f64>, anim: km_core::settings::UiAnimation, speed: f32) {
+/// A dialog whose dim backdrop fades in on its own layer (the dialog itself grows in through
+/// `animate_popups`), so the backdrop never scales or moves. `dim` is the backdrop's black alpha.
+pub fn modal(ctx: &egui::Context, id: egui::Id, dim: u8) -> egui::Modal {
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let key = id.with("km_modal_open");
+    // (opened at, last frame shown): a gap of more than one frame means it was closed in between
+    let (since, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, frame));
+    let since = if frame > last + 1 { now } else { since };
+    ctx.data_mut(|d| d.insert_temp(key, (since, frame)));
+    let dur = (ctx.global_style().animation_time as f64).max(1e-3);
+    let k = theme::expo_out(((now - since) / dur) as f32);
+    if k < 1.0 {
+        ctx.request_repaint();
+    }
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id.with("km_backdrop"))).rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha((dim as f32 * k) as u8));
+    egui::Modal::new(id).backdrop_color(Color32::TRANSPARENT)
+}
+
+/// Menus, dropdowns, pickers and dialogs open with an expo ease-out: fast at first, then they
+/// settle without bouncing. A menu grows out of the point it was opened from (the click or its
+/// button); a dialog grows a little from its own middle. Full-screen layers (a dialog's dim
+/// backdrop) never move. `opened` remembers when each layer appeared and where it grows from.
+pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMap<egui::LayerId, (f64, Pos2)>, anim: km_core::settings::UiAnimation, speed: f32) {
     use km_core::settings::UiAnimation;
     let now = ctx.input(|i| i.time);
     let layers: Vec<egui::LayerId> = ctx.memory(|m| m.areas().visible_layer_ids()).into_iter().filter(|l| l.order == egui::Order::Foreground).collect();
@@ -655,21 +635,30 @@ pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMa
     if anim == UiAnimation::Off {
         return;
     }
-    let dur = if anim == UiAnimation::Reduced { 0.12 } else { 0.24 / speed.max(0.1) as f64 };
+    let screen = ctx.content_rect();
+    let pointer = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+    let dur = if anim == UiAnimation::Reduced { 0.12 } else { 0.28 / speed.max(0.1) as f64 };
     let mut moving = false;
     for l in layers {
-        let since = *opened.entry(l).or_insert(now);
+        let Some(rect) = ctx.memory(|m| m.area_rect(l.id)) else { continue };
+        // a dialog's layer covers the screen (its dim backdrop is drawn apart by `modal`): it grows from the middle
+        let dialog = rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9;
+        let (since, anchor) = *opened.entry(l).or_insert_with(|| {
+            // grow from the click when it's at the edge of the popup (menus, dropdowns), else the middle (dialogs)
+            let from = if dialog { rect.center() } else { pointer.filter(|p| rect.expand(48.0).contains(*p) && !rect.shrink(24.0).contains(*p)).map(|p| rect.clamp(p)).unwrap_or(rect.center()) };
+            (now, from)
+        });
         let k = ((now - since) / dur).clamp(0.0, 1.0) as f32;
         if k >= 1.0 {
             continue;
         }
         moving = true;
-        let Some(rect) = ctx.memory(|m| m.area_rect(l.id)) else { continue };
-        // back-out ease: a touch past the end, then home
-        let e = 1.0 + 2.2 * (k - 1.0).powi(3) + 1.2 * (k - 1.0).powi(2);
-        let (scale, dy) = if anim == UiAnimation::Reduced { (1.0, -4.0 * (1.0 - k)) } else { (0.94 + 0.06 * e, -12.0 * (1.0 - e)) };
-        let anchor = rect.center_top().to_vec2();
-        ctx.transform_layer_shapes(l, egui::emath::TSTransform { scaling: scale, translation: anchor * (1.0 - scale) + egui::vec2(0.0, dy) });
+        let e = 1.0 - 2f32.powf(-10.0 * k); // expo out
+        let from_middle = anchor == rect.center();
+        let start = if anim == UiAnimation::Reduced { 0.98 } else if from_middle { 0.95 } else { 0.86 };
+        let scale = start + (1.0 - start) * e;
+        let a = anchor.to_vec2();
+        ctx.transform_layer_shapes(l, egui::emath::TSTransform { scaling: scale, translation: a * (1.0 - scale) });
     }
     if moving {
         ctx.request_repaint();

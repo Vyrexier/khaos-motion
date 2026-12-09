@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 km_core = { path = "../km_core" }
+km_engine = { path = "../km_engine" }
 eframe = "0.38"
 egui = "0.38"
 egui_dock = "0.23"

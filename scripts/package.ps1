@@ -16,6 +16,8 @@ if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force (Join-Path $stage 'ffmpeg') | Out-Null
 
 Copy-Item 'target\release\khaos-motion.exe', 'target\release\khaos-motion-mcp.exe', 'target\release\khaos-motion-setup.exe' $stage
+# ONNX Runtime's DirectML (AI depth on any graphics card) sits next to the app
+Copy-Item 'target\release\DirectML.dll' $stage
 Copy-Item 'assets\khaos-k.ico' (Join-Path $stage 'khaos-motion.ico')
 Copy-Item 'LICENSE', 'ADDITIONAL-TERMS.md', 'TRADEMARKS.md', 'README.md' $stage
 if (-not (Test-Path 'third_party\ffmpeg\bin\ffmpeg.exe')) { throw 'FFmpeg missing: put the LGPL shared build in third_party\ffmpeg\bin' }

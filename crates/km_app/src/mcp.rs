@@ -466,6 +466,13 @@ enum Target {
     Blend,
     Matte,
     ThreeD,
+    Adjustment,
+    MotionPath,
+    Orient,
+    /// a ready-made transition on the start (false) or end (true)
+    Transition(bool),
+    /// a shape layer's number (index into shape::Vector::props)
+    Shape(usize),
     /// 0 z, 1 rot_x, 2 rot_y, 3 zoom, 4 focus, 5 blur
     Three(usize),
     Thickness,
@@ -475,6 +482,19 @@ enum Target {
 
 fn target(l: &Layer, prop: &str) -> Result<Target, String> {
     let p = prop.trim();
+    if let Some(rest) = p.strip_prefix("shape.").or_else(|| p.strip_prefix("particles.")) {
+        // a shape or particle layer row by its name, e.g. "shape.Trim Paths › End" ("›", ">" or "/" between)
+        let norm = |s: &str| s.to_lowercase().replace(['›', '>', '/'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let names: Vec<String> = l.kind.props().into_iter().map(|(n, _, _)| n).collect();
+        if names.is_empty() {
+            return Err("only shape and particle layers have shape.* / particles.* values".into());
+        }
+        return names
+            .iter()
+            .position(|n| norm(n) == norm(rest))
+            .map(Target::Shape)
+            .ok_or_else(|| format!("this shape layer has no {rest:?}; its values: {names:?}"));
+    }
     if let Some(rest) = p.strip_prefix("fx.") {
         let (i, param) = rest
             .split_once('.')
@@ -507,6 +527,11 @@ fn target(l: &Layer, prop: &str) -> Result<Target, String> {
         "blend" | "mode" | "blend_mode" => Target::Blend,
         "matte" | "track_matte" => Target::Matte,
         "three_d" | "3d" => Target::ThreeD,
+        "adjustment" | "adjustment_layer" => Target::Adjustment,
+        "motion_path" | "path" => Target::MotionPath,
+        "orient" | "auto_orient" => Target::Orient,
+        "transition_in" => Target::Transition(false),
+        "transition_out" => Target::Transition(true),
         "z" | "position_z" => Target::Three(0),
         "rot_x" | "x_rotation" | "rotation_x" => Target::Three(1),
         "rot_y" | "y_rotation" | "rotation_y" => Target::Three(2),
@@ -536,6 +561,7 @@ fn proto_doc() -> &'static str {
 /// The animatable props behind a target (a color param has three).
 fn props<'a>(l: &'a mut Layer, t: &Target) -> Option<Vec<&'a mut Prop>> {
     match *t {
+        Target::Shape(i) => Some(vec![l.kind.props_mut().into_iter().nth(i)?]),
         Target::Three(k) => {
             // setting a 3D value turns the layer 3D
             let th = l.three.get_or_insert_with(km_core::project::Three::new);
@@ -605,6 +631,7 @@ fn set_one(
         }
         return Ok(());
     }
+    let (fps, cw, ch) = { let c = doc.project.comp(); (c.fps, c.width as f64, c.height as f64) };
     let l = &mut doc.project.comp_mut().layers[li];
     let def = param_def(l, &t);
     if let Some(ps) = props(l, &t) {
@@ -700,6 +727,22 @@ fn set_one(
                 _ => return Err("matte is null or {\"layer\": id, \"mode\": \"alpha\"}".into()),
             };
         }
+        Target::Adjustment => l.adjustment = v.as_bool().ok_or("adjustment must be true or false")?,
+        Target::Orient => l.transform.orient = v.as_bool().ok_or("orient must be true or false")?,
+        Target::Transition(out) => {
+            let names = km_core::transition::STYLES;
+            let want = v.as_str().unwrap_or("").to_lowercase();
+            let style = names.iter().position(|n| n.to_lowercase() == want).ok_or_else(|| format!("transition is one of {names:?}"))?;
+            km_core::transition::apply(l, style, out, fps, cw, ch);
+        }
+        Target::MotionPath => match v.as_str() {
+            Some("smooth") => {
+                let p = l.position_props();
+                l.transform.spatial = km_core::motion::smooth([&p[0], &p[1], &p[2]]);
+            }
+            Some("straight") => l.transform.spatial.clear(),
+            _ => return Err("motion_path is \"smooth\" (curve through the position keys) or \"straight\"; exact tangents: patch_layer_json transform.spatial [{t, i:[x,y,z], o:[x,y,z]}]".into()),
+        },
         Target::ThreeD => {
             let on = v.as_bool().ok_or("three_d must be true or false")?;
             l.three = on.then(km_core::project::Three::new);
@@ -716,7 +759,7 @@ fn set_one(
             }
             l.three.get_or_insert_with(km_core::project::Three::new).look_at = to;
         }
-        Target::Transform(_) | Target::Fx(..) | Target::Parent | Target::Three(_) => unreachable!("handled above"),
+        Target::Transform(_) | Target::Fx(..) | Target::Parent | Target::Three(_) | Target::Shape(_) => unreachable!("handled above"),
     }
     Ok(())
 }
@@ -754,6 +797,9 @@ fn kind_json(l: &Layer, media: &[km_core::project::Media]) -> Value {
             json!({ "type": if l.audio_only { "audio" } else { "media" }, "path": m.map(|m| m.path.display().to_string()),
                 "size": m.and_then(|m| m.info).map(|i| [i.width, i.height]), "duration": m.and_then(|m| m.info).map(|i| i.duration) })
         }
+        LayerKind::Vector(v) => json!({ "type": "shape_layer", "shapes": v.items.iter().map(|it| json!({ "name": it.name, "kind": it.geom.label(), "fill": it.fill.as_ref().map(|f| hex(f.color)), "stroke": it.stroke.as_ref().map(|s| hex(s.color)) })).collect::<Vec<_>>(),
+            "trim": v.trim.is_some(), "repeater": v.repeater.is_some(), "wiggle": v.wiggle.is_some(), "offset": v.offset.is_some(), "values": v.props().into_iter().map(|(n, _, _)| format!("shape.{n}")).collect::<Vec<_>>() }),
+        LayerKind::Particles(_) => json!({ "type": "particles", "values": l.kind.props().into_iter().map(|(n, _, _)| format!("particles.{n}")).collect::<Vec<_>>(), "edit": "colors, look (Soft/Dot/Square), seed: patch_layer_json kind.Particles" }),
         LayerKind::Null => json!({ "type": "null" }),
         LayerKind::Group => json!({ "type": "group" }),
         LayerKind::Comp { comp } => json!({ "type": "comp", "comp": comp }),
@@ -794,7 +840,8 @@ fn get_state(app: &mut KhaosApp) -> R {
             json!({
                 "id": l.id, "name": l.name, "kind": kind_json(l, &doc.project.media),
                 "start": l.start, "end": l.end, "visible": l.visible, "locked": l.locked, "parent": l.parent,
-                "transform": { "x": tr.x.value_at(t), "y": tr.y.value_at(t), "scale": tr.scale.value_at(t),
+                // where it really is at the playhead (along its motion path)
+                "transform": { "x": l.position_at(t)[0], "y": l.position_at(t)[1], "scale": tr.scale.value_at(t),
                     "scale_y": tr.scale_y.as_ref().map(|p| p.value_at(t)), "rotation": tr.rotation.value_at(t), "opacity": tr.opacity.value_at(t) },
                 "animated": animated,
                 "effects": l.effects.iter().enumerate().map(|(i, e)| json!({ "index": i, "effect": e.kind.name(), "enabled": e.enabled })).collect::<Vec<_>>(),
@@ -986,6 +1033,36 @@ fn add_layer(app: &mut KhaosApp, ctx: &egui::Context, a: &Value) -> R {
                     doc.project.comp_mut().enable_3d();
                     LayerKind::Shape { shape, size, color: if a["color"].is_null() { [0x1C, 0x4F, 0xFD] } else { color }, material }
                 }
+                "particles" => {
+                    let mut p = km_core::particles::Particles::default();
+                    if !a["color"].is_null() {
+                        p.color = color;
+                    }
+                    LayerKind::Particles(p)
+                }
+                "shape_layer" | "vector" => {
+                    use km_core::shape::{Cap, Item, Join, Stroke, Vector};
+                    let s = (cw.min(ch) as f64 * 0.35).round();
+                    let (w, h) = match a["size"].as_array() {
+                        Some(v) if v.len() >= 2 => (v[0].as_f64().unwrap_or(s), v[1].as_f64().unwrap_or(s)),
+                        _ => (s, s),
+                    };
+                    let geom = match a["shape"].as_str().unwrap_or("rectangle").to_lowercase().as_str() {
+                        "rectangle" | "rect" => Item::rect(w, h),
+                        "ellipse" | "circle" => Item::ellipse(w, h),
+                        "star" => Item::star(w / 2.0),
+                        "polygon" => Item::polygon(w / 2.0),
+                        _ => return Err("shape_layer shape is rectangle, ellipse, star or polygon".into()),
+                    };
+                    let mut it = Item::new(geom, if a["color"].is_null() { [0x1C, 0x4F, 0xFD] } else { color });
+                    if !a["stroke"].is_null() {
+                        it.stroke = Some(Stroke { color: rgb(&a["stroke"])?, width: Prop::new(a["stroke_width"].as_f64().unwrap_or(8.0)), opacity: Prop::new(100.0), cap: Cap::Round, join: Join::Round });
+                    }
+                    if a["fill"].as_bool() == Some(false) {
+                        it.fill = None;
+                    }
+                    LayerKind::Vector(Vector { items: vec![it], ..Default::default() })
+                }
                 "light" => {
                     use km_core::project::LightKind;
                     let want = a["light"].as_str().unwrap_or("point").to_lowercase();
@@ -995,7 +1072,7 @@ fn add_layer(app: &mut KhaosApp, ctx: &egui::Context, a: &Value) -> R {
                 }
                 _ => {
                     return Err(format!(
-                        "unknown layer type {ty:?} (text, solid, media, null, group)"
+                        "unknown layer type {ty:?} (text, solid, media, null, group, camera, shape, light, shape_layer)"
                     ));
                 }
             };
@@ -1006,6 +1083,8 @@ fn add_layer(app: &mut KhaosApp, ctx: &egui::Context, a: &Value) -> R {
                 LayerKind::Camera => "Camera".into(),
                 LayerKind::Shape { shape, .. } => shape.label().into(),
                 LayerKind::Light { light, .. } => format!("{} Light", light.label()),
+                LayerKind::Vector(v) => format!("{} Layer", v.items.first().map(|i| i.geom.label()).unwrap_or("Shape")),
+                LayerKind::Particles(_) => "Particles".into(),
                 _ => "Group".into(),
             };
             doc.project.comp_mut().add_layer(kind, &default_name)

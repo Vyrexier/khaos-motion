@@ -276,6 +276,8 @@ struct Draw {
     hidden: bool,
     /// 3D: tested against (and writes) the depth of the other 3D layers
     depth: bool,
+    /// adjustment layer: its quads are only the area; its effects run on the frame under it
+    adjust: bool,
 }
 
 /// A frame ready to encode: vertices (6 per quad, then one full-frame quad), each quad's
@@ -303,6 +305,10 @@ enum TexKey {
     Image(PathBuf),
     /// a 3D model's picture (file, image index)
     Model(PathBuf, usize),
+    /// a shape layer's picture, drawn at full frame size
+    Vector(uuid::Uuid),
+    /// a particle's dot: 0 soft, 1 hard round, 2 square
+    Dot(u8),
 }
 
 struct Target {
@@ -495,7 +501,7 @@ fn padded_row(width: u32) -> u32 {
     (4 * width).div_ceil(256) * 256
 }
 /// file, decode size, slot (0, or 1 for the next frame when frame blending)
-type VideoKey = (PathBuf, [u32; 2], u8);
+pub(crate) type VideoKey = (PathBuf, [u32; 2], u8);
 /// A textured quad (or a triangle: its last corner repeats the third): corners in comp pixels,
 /// uvs, premultiplied color per corner, Shake edge mode, texture, perspective w, Toon light.
 struct Quad {
@@ -585,6 +591,8 @@ pub struct Renderer {
     last: Option<(Comp, f64, [u32; 2], usize)>,
     cache: FrameCache,
     masks: HashMap<uuid::Uuid, MaskTex>,
+    /// what each shape layer's picture was last drawn from (redrawn when it changes)
+    vectors: HashMap<uuid::Uuid, u64>,
     precomps: HashMap<uuid::Uuid, Precomp>,
     /// 3D models by file (`None`: couldn't be read), and why
     models: HashMap<PathBuf, Option<Arc<crate::model::Model>>>,
@@ -762,6 +770,7 @@ impl Renderer {
             last: None,
             cache: FrameCache::default(),
             masks: HashMap::new(),
+            vectors: HashMap::new(),
             precomps: HashMap::new(),
             models: HashMap::new(),
             model_errors: HashMap::new(),
@@ -1339,7 +1348,7 @@ impl Renderer {
                 let (sx, sy) = (w.scale, w.scale * layer.transform.stretch(t));
                 let rm = three::layer_rot(layer, &w, t);
                 let o = w.opacity as f32;
-                let z = layer.three.as_ref().map(|th| th.z.value_at(t)).unwrap_or(0.0);
+                let z = layer.position_at(t)[2];
                 let toon = *material == km_core::project::Material::Toon;
                 for prim in &model.prims {
                     let mm = mats.get(prim.node).copied().unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
@@ -1405,6 +1414,7 @@ impl Renderer {
                     matte: layer.matte.map(|m| (usize::MAX, m.mode as u32, m.layer)),
                     hidden: is_matte,
                     depth: true,
+                    adjust: false,
                 });
                 continue;
             }
@@ -1415,7 +1425,7 @@ impl Renderer {
                 let (sx, sy) = (w.scale, w.scale * layer.transform.stretch(t));
                 let rm = three::layer_rot(layer, &w, t);
                 let o = w.opacity as f32;
-                let z = layer.three.as_ref().map(|th| th.z.value_at(t)).unwrap_or(0.0);
+                let z = layer.position_at(t)[2];
                 for (ps, ns) in &tris {
                     let world = ps.map(|p| {
                         let v = three::apply(&rm, [p[0] * sx, p[1] * sy, p[2] * w.scale]);
@@ -1466,6 +1476,144 @@ impl Renderer {
                     matte: layer.matte.map(|m| (usize::MAX, m.mode as u32, m.layer)),
                     hidden: is_matte,
                     depth: true,
+                    adjust: false,
+                });
+                continue;
+            }
+            // particles: one small quad each, born where the layer was (Vault: 83)
+            if let LayerKind::Particles(ps) = &layer.kind {
+                let look = ps.look as u8;
+                let tk = TexKey::Dot(look);
+                if !self.textures.contains_key(&tk) {
+                    const N: usize = 64;
+                    let px: Vec<u8> = (0..N * N)
+                        .flat_map(|k| {
+                            let (x, y) = ((k % N) as f32 + 0.5 - N as f32 / 2.0, (k / N) as f32 + 0.5 - N as f32 / 2.0);
+                            let r = (x * x + y * y).sqrt() / (N as f32 / 2.0);
+                            let a = match look {
+                                0 => (1.0 - r).clamp(0.0, 1.0).powf(1.6),
+                                1 => (1.0 - (r - 0.94) / 0.06).clamp(0.0, 1.0),
+                                _ => 1.0,
+                            };
+                            let v = (a * 255.0).round() as u8;
+                            [v, v, v, v]
+                        })
+                        .collect();
+                    let tex = self.upload(rs, N as u32, N as u32, &px, vec2(1.0, 1.0));
+                    self.textures.insert(tk.clone(), tex);
+                }
+                let start = layer.start;
+                let list = ps.at(lt, |tau| km_core::rig::world(comp, layer.id, start + tau).map(|e| [e.x, e.y]).unwrap_or([w.x, w.y]));
+                let o = w.opacity as f32;
+                for q in list {
+                    let h = (q.size * w.scale / 2.0) as f32;
+                    let (cx, cy) = (q.pos[0] as f32, q.pos[1] as f32);
+                    let a = q.rgba[3] * o;
+                    let col = [q.rgba[0] * a, q.rgba[1] * a, q.rgba[2] * a, a];
+                    quads.push(Quad::flat([pos2(cx - h, cy - h), pos2(cx + h, cy - h), pos2(cx + h, cy + h), pos2(cx - h, cy + h)], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], col, 0.0, Bind::Tex(tk.clone()), [1.0; 4]));
+                }
+                let effects: Vec<fxgpu::Fx> = layer.effects.iter().filter(|e| e.enabled && e.kind.is_pixel()).filter_map(|e| fxgpu::Fx::from_effect(e, lt, res)).collect();
+                let mask = self.mask_texture(rs, layer, &w, lt, res, target).then_some(layer.id);
+                let blend = layer.blend.index();
+                let has_fx = !effects.is_empty();
+                draw_of.insert(layer.id, draws.len());
+                draws.push(Draw {
+                    first,
+                    count: quads.len() - first,
+                    additive: false,
+                    offscreen: has_fx || mask.is_some() || blend != 0 || layer.matte.is_some() || is_matte,
+                    fx: effects,
+                    mask,
+                    blend,
+                    matte: layer.matte.map(|m| (usize::MAX, m.mode as u32, m.layer)),
+                    hidden: is_matte || (layer.adjustment && !has_fx),
+                    depth: false,
+                    adjust: layer.adjustment && has_fx,
+                });
+                continue;
+            }
+            // a shape layer: its shapes drawn on the CPU at the frame's size, laid over the whole frame
+            if let LayerKind::Vector(vec) = &layer.kind {
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    format!("{:?}{:?}{}", vec, w, res).hash(&mut h);
+                    if vec.animated() || layer.effects.iter().any(|e| e.enabled && matches!(e.kind, fx::EffectKind::TimeEcho | fx::EffectKind::MotionBlur)) {
+                        lt.to_bits().hash(&mut h);
+                    }
+                    target.hash(&mut h);
+                    h.finish()
+                };
+                let tk = TexKey::Vector(layer.id);
+                if self.vectors.get(&layer.id) != Some(&key) || !self.textures.contains_key(&tk) {
+                    let (tw, th) = (target[0] as usize, target[1] as usize);
+                    let r = res as f64;
+                    // Echo stacks copies from other times (oldest under); Motion Blur averages
+                    // shutter samples; otherwise one picture at t
+                    let echo = fx::echo_samples(&layer.effects, t);
+                    let samples: Vec<(f64, f32)> = match &echo {
+                        Some(e) => e.clone(),
+                        None => {
+                            let ts = fx::sample_times(&layer.effects, t, comp.fps);
+                            let k = 1.0 / ts.len() as f32;
+                            ts.into_iter().map(|x| (x, k)).collect()
+                        }
+                    };
+                    let mut buf = vec![[0.0f32; 4]; tw * th];
+                    for &(ts, wgt) in &samples {
+                        let Some(ws) = (if samples.len() == 1 { Some(w) } else { km_core::rig::world(comp, layer.id, ts) }) else { continue };
+                        let one = km_core::shape::raster(vec, layer.local_time(ts), tw, th, ws.scale * r, |p| {
+                            let (x, y) = ws.to_world(p[0], p[1]);
+                            [x * r, y * r]
+                        });
+                        for (d, c) in buf.iter_mut().zip(&one) {
+                            if echo.is_some() {
+                                let a = c[3] * wgt;
+                                for i in 0..3 {
+                                    d[i] = c[i] * wgt + d[i] * (1.0 - a);
+                                }
+                                d[3] = a + d[3] * (1.0 - a);
+                            } else {
+                                for i in 0..4 {
+                                    d[i] += c[i] * wgt;
+                                }
+                            }
+                        }
+                    }
+                    let enc = |v: f32| {
+                        let v = v.clamp(0.0, 1.0);
+                        let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                        (s * 255.0).round() as u8
+                    };
+                    let px: Vec<u8> = buf.iter().flat_map(|c| [enc(c[0]), enc(c[1]), enc(c[2]), (c[3].clamp(0.0, 1.0) * 255.0).round() as u8]).collect();
+                    let tex = self.upload(rs, target[0], target[1], &px, vec2(comp.width as f32, comp.height as f32));
+                    self.textures.insert(tk.clone(), tex);
+                    self.vectors.insert(layer.id, key);
+                }
+                let o = w.opacity as f32;
+                let (cw, ch) = (comp.width as f32, comp.height as f32);
+                quads.push(Quad::flat([pos2(0.0, 0.0), pos2(cw, 0.0), pos2(cw, ch), pos2(0.0, ch)], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [o; 4], 0.0, Bind::Tex(tk), [1.0; 4]));
+                let mut effects: Vec<fxgpu::Fx> = layer.effects.iter().filter(|e| e.enabled && e.kind.is_pixel()).filter_map(|e| fxgpu::Fx::from_effect(e, lt, res)).collect();
+                let (s_, c_) = w.rot.sin_cos();
+                let k = w.scale as f32 * res;
+                let bx = km_core::shape::bounds(vec, lt).map(|(lo, hi)| vec2((hi[0] - lo[0]) as f32, (hi[1] - lo[1]) as f32)).unwrap_or(vec2(1.0, 1.0));
+                fxgpu::place_on_layer(&mut effects, fxgpu::Placement { center: [w.x as f32 * res, w.y as f32 * res], axis: [c_ as f32 * k, s_ as f32 * k], size: [bx.x, bx.y], stretch: 1.0 });
+                let mask = self.mask_texture(rs, layer, &w, lt, res, target).then_some(layer.id);
+                let blend = layer.blend.index();
+                let has_fx = !effects.is_empty();
+                draw_of.insert(layer.id, draws.len());
+                draws.push(Draw {
+                    first,
+                    count: quads.len() - first,
+                    additive: false,
+                    offscreen: has_fx || mask.is_some() || blend != 0 || layer.matte.is_some() || is_matte,
+                    fx: effects,
+                    mask,
+                    blend,
+                    matte: layer.matte.map(|m| (usize::MAX, m.mode as u32, m.layer)),
+                    hidden: is_matte || (layer.adjustment && !has_fx),
+                    depth: false,
+                    adjust: layer.adjustment && has_fx,
                 });
                 continue;
             }
@@ -1473,8 +1621,9 @@ impl Renderer {
             // weights (two neighbouring video frames when frame blending)
             let mut parts: Vec<(Bind, f32)> = Vec::new();
             let mut letters: Option<(Vec<([[f32; 2]; 4], Bind)>, Vec<fx::Letter>)> = None;
+            let mut depth_key: Option<VideoKey> = None;
             let (size, tint) = match &layer.kind {
-                LayerKind::Null | LayerKind::Group | LayerKind::Camera | LayerKind::Light { .. } | LayerKind::Shape { .. } | LayerKind::Model { .. } => continue,
+                LayerKind::Null | LayerKind::Group | LayerKind::Camera | LayerKind::Light { .. } | LayerKind::Shape { .. } | LayerKind::Model { .. } | LayerKind::Vector(_) | LayerKind::Particles(_) => continue,
                 LayerKind::Solid { color, width, height } => {
                     parts.push((Bind::White, 1.0));
                     (vec2(*width as f32, *height as f32), *color)
@@ -1539,8 +1688,13 @@ impl Renderer {
                         let dec = [even(info.width as f32 * k), even(info.height as f32 * k)];
                         // optical flow: play the proxy with `factor`× the frames once it's made
                         let mut src = m.clone();
-                        if let km_core::project::FrameBlend::Flow { factor } = layer.frame_blend
-                            && let Some(proxy) = crate::flow::ready(&m.path, factor)
+                        let proxy = match layer.frame_blend {
+                            km_core::project::FrameBlend::Flow { factor } => crate::flow::ready(&m.path, factor).map(|p| (p, factor)),
+                            #[cfg(not(target_os = "android"))]
+                            km_core::project::FrameBlend::Ai { factor } => crate::ai::rife_ready(&m.path, factor).map(|p| (p, factor)),
+                            _ => None,
+                        };
+                        if let Some((proxy, factor)) = proxy
                             && let Some(i) = &mut src.info
                         {
                             src.path = proxy;
@@ -1562,6 +1716,17 @@ impl Renderer {
                             all_exact &= exact;
                             parts.push((key.map(Bind::Video).unwrap_or(Bind::White), 1.0));
                         }
+                        // Depth Map: the AI depth clip's frame for the same moment of the source
+                        #[cfg(not(target_os = "android"))]
+                        if layer.effects.iter().any(|e| e.enabled && e.kind == km_core::fx::EffectKind::DepthMap)
+                            && let Some(path) = crate::ai::depth_ready(&m.path)
+                        {
+                            let [_, _, dw, dh] = crate::ai::depth_box(info.width, info.height);
+                            let dm = Media { path, info: Some(km_core::project::MediaInfo { width: dw as u32, height: dh as u32, ..info }), ..m.clone() };
+                            let (key, exact) = self.video_frame(rs, &dm, layer.source_time(lt), [dw as u32, dh as u32], 3);
+                            all_exact &= exact;
+                            depth_key = key;
+                        }
                         let full = vec2(info.width as f32, info.height as f32);
                         (full, if parts.iter().any(|p| matches!(p.0, Bind::White)) { [40, 40, 44] } else { [255, 255, 255] })
                     }
@@ -1572,9 +1737,19 @@ impl Renderer {
                 },
             };
             // one set of quads per shutter sample (a single one without motion blur), equal weights
-            let times = fx::sample_times(&layer.effects, t, comp.fps);
+            // Echo (time): copies at other times, oldest first, each with its own strength, stacked
+            // normally (newest on top); otherwise motion-blur samples of equal weight that add up
+            // shortcut: echoes repeat the layer's movement, not older video frames
+            let echo = fx::echo_samples(&layer.effects, t);
+            let times: Vec<(f64, f32)> = match &echo {
+                Some(e) => e.clone(),
+                None => {
+                    let ts = fx::sample_times(&layer.effects, t, comp.fps);
+                    let wgt = 1.0 / ts.len() as f32;
+                    ts.into_iter().map(|x| (x, wgt)).collect()
+                }
+            };
             let blur_drop = layer.effects.iter().any(|e| e.enabled && e.kind == fx::EffectKind::FrameLock && e.value(1, t) > 0.0);
-            let weight = 1.0 / times.len() as f32;
             // a thick 3D layer: copies stacked back to front, the inner ones darker so the sides read
             // shortcut: no extrusion with motion blur or frame mixing (their additive passes would sum the slices)
             let thick = if is3 && times.len() == 1 && parts.len() <= 1 { layer.three.as_ref().map(|th| th.depth as f32).unwrap_or(0.0) } else { 0.0 };
@@ -1584,7 +1759,7 @@ impl Renderer {
             } else {
                 vec![(0.0, 1.0)]
             };
-            for &ts in &times {
+            for &(ts, weight) in &times {
                 let w = if times.len() == 1 {
                     Some(w)
                 } else if blur_drop {
@@ -1663,12 +1838,27 @@ impl Renderer {
                     }
                 }
             }
-            let effects: Vec<fxgpu::Fx> = layer.effects.iter().filter(|e| e.enabled && e.kind.is_pixel()).filter_map(|e| fxgpu::Fx::from_effect(e, lt, res)).collect();
+            let mut effects: Vec<fxgpu::Fx> = layer.effects.iter().filter(|e| e.enabled && e.kind.is_pixel()).filter_map(|e| fxgpu::Fx::from_effect(e, lt, res)).collect();
+            // Mesh Warp / Liquify ride on the layer (its place now, in target pixels) and on the
+            // picture Shake moves inside it
+            let stretch_now = layer.transform.stretch(t);
+            let hits: Vec<f64> = layer.markers.iter().map(|m| layer.local_time(m.t)).collect();
+            let (mut cx, mut cy, mut rot, mut k) = (w.x, w.y, w.rot, w.scale);
+            if let Some(sh) = fx::shake(&layer.effects, lt, &hits) {
+                (cx, cy) = w.to_world(sh.x, sh.y * stretch_now);
+                rot += sh.rotation.to_radians();
+                k *= (sh.zoom / 100.0).max(0.05);
+            }
+            let (sn, cs) = (rot as f32).sin_cos();
+            let k = k as f32 * res;
+            fxgpu::set_depth(&mut effects, depth_key);
+            fxgpu::place_on_layer(&mut effects, fxgpu::Placement { center: [cx as f32 * res, cy as f32 * res], axis: [cs * k, sn * k], size: [size.x, size.y], stretch: stretch_now as f32 });
             // shortcut: masks use the layer's 2D placement, also on 3D layers
             let mask = self.mask_texture(rs, layer, &w, lt, res, target).then_some(layer.id);
             let count = quads.len() - first;
-            let additive = times.len() > 1 || parts.len() > 1;
+            let additive = (echo.is_none() && times.len() > 1) || parts.len() > 1;
             let blend = layer.blend.index();
+            let has_fx = !effects.is_empty();
             draw_of.insert(layer.id, draws.len());
             draws.push(Draw {
                 first,
@@ -1679,8 +1869,10 @@ impl Renderer {
                 mask,
                 blend,
                 matte: layer.matte.map(|m| (usize::MAX, m.mode as u32, m.layer)),
-                hidden: is_matte,
+                // an adjustment layer without effects changes nothing
+                hidden: is_matte || (layer.adjustment && !has_fx),
                 depth: is3,
+                adjust: layer.adjustment && has_fx,
             });
         }
         // point each matted layer at its matte's draw (the matte is usually above, so drawn later)
@@ -1992,7 +2184,8 @@ impl Renderer {
             .forget_lifetime()
         };
         // one layer into the effect buffers: quads, mask, effects. Returns the buffer holding it.
-        let to_buffer = |enc: &mut wgpu::CommandEncoder, d: &Draw| -> usize {
+        // one layer's quads (and mask) into buffer 0, before its effects
+        let paint = |enc: &mut wgpu::CommandEncoder, d: &Draw| -> usize {
             let pool = self.fx.pool(size);
             {
                 let mut pass = enc
@@ -2016,10 +2209,25 @@ impl Renderer {
             if let Some(m) = d.mask.and_then(|id| self.masks.get(&id)) {
                 cur = self.fx.apply_mask(rs, enc, pool, cur, &m.view);
             }
-            for f in &d.fx {
-                cur = self.fx.apply(rs, enc, pool, cur, f);
+            cur
+        };
+        let run_fx = |enc: &mut wgpu::CommandEncoder, fxs: &[fxgpu::Fx], mut cur: usize| -> usize {
+            let pool = self.fx.pool(size);
+            for f in fxs {
+                cur = match f {
+                    fxgpu::Fx::Depth { video, .. } => match video.as_ref().and_then(|k| self.videos.get(k)) {
+                        Some(v) => self.fx.apply_depth(rs, enc, pool, cur, f, &v.texture.create_view(&Default::default())),
+                        None => cur,
+                    },
+                    _ => self.fx.apply(rs, enc, pool, cur, f),
+                };
             }
             cur
+        };
+        // one layer into the effect buffers: quads, mask, effects. Returns the buffer holding it.
+        let to_buffer = |enc: &mut wgpu::CommandEncoder, d: &Draw| -> usize {
+            let cur = paint(enc, d);
+            run_fx(enc, &d.fx, cur)
         };
         // shadows: the 3D layers' depth from the light first
         if built.shadow.is_some() {
@@ -2079,7 +2287,19 @@ impl Renderer {
             }
             let pool = self.fx.pool(size);
             let mut cur;
-            if let Some((mi, mode, _)) = d.matte {
+            if d.adjust {
+                // the layer's own shape is the area (parked in 4); the frame so far goes through
+                // its effects, is cut to that area and laid back on top
+                let area = paint(&mut enc, d);
+                self.fx.store(rs, &mut enc, pool, area, 4);
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: &pool._tex[0], mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                );
+                cur = run_fx(&mut enc, &d.fx, 0);
+                cur = self.fx.apply_matte(rs, &mut enc, pool, cur, 0);
+            } else if let Some((mi, mode, _)) = d.matte {
                 match built.draws.get(mi) {
                     // the matte first, parked in buffer 4, then this layer cut by it
                     Some(md) => {
@@ -2170,6 +2390,9 @@ pub fn layer_box(layer: &Layer, renderer: Option<&Renderer>, media: &[Media]) ->
         LayerKind::Camera | LayerKind::Light { .. } => vec2(0.0, 0.0),
         LayerKind::Shape { size, .. } => vec2(size[0] as f32, size[1] as f32),
         LayerKind::Model { size, .. } => vec2(*size as f32, *size as f32),
+        // centered box that holds the shapes (at the start; shortcut: animated shapes keep that box)
+        LayerKind::Particles(_) => vec2(80.0, 80.0),
+        LayerKind::Vector(v) => km_core::shape::bounds(v, 0.0).map(|(lo, hi)| vec2((lo[0].abs().max(hi[0].abs()) * 2.0) as f32, (lo[1].abs().max(hi[1].abs()) * 2.0) as f32)).unwrap_or(vec2(100.0, 100.0)),
         LayerKind::Solid { width, height, .. } => vec2(*width as f32, *height as f32),
         LayerKind::Text { text, size, .. } => {
             use ab_glyph::{Font, PxScale, ScaleFont};

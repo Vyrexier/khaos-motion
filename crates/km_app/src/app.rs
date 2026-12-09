@@ -137,6 +137,10 @@ pub struct Doc {
     pub time: f64,
     pub playing: bool,
     pub show_graph: bool,
+    /// AE's U: the selected layers show only their animated properties
+    pub reveal_animated: bool,
+    /// the effect last clicked in Properties / Effect Controls / timeline (Delete removes it)
+    pub fx_selected: Option<Uuid>,
     /// timeline view: first visible second and visible length (`None` = whole comp)
     pub view_start: f64,
     pub view_len: Option<f64>,
@@ -202,6 +206,8 @@ impl Doc {
             time: 0.0,
             playing: false,
             show_graph: false,
+            reveal_animated: false,
+            fx_selected: None,
             view_start: 0.0,
             view_len: None,
             view_zoom: None,
@@ -299,6 +305,7 @@ impl Doc {
     pub fn select_only(&mut self, id: Option<Uuid>) {
         self.selected = id;
         self.also.clear();
+        self.fx_selected = None;
     }
 
     pub fn is_selected(&self, id: Uuid) -> bool {
@@ -316,6 +323,7 @@ impl Doc {
 
     /// Click with AE modifiers: plain = only this, Ctrl = add/remove, Shift = range in stack order.
     pub fn click_select(&mut self, id: Uuid, mods: egui::Modifiers) {
+        self.fx_selected = None;
         if mods.command {
             if self.selected == Some(id) {
                 self.selected = self.also.pop();
@@ -385,7 +393,7 @@ pub struct KhaosApp {
     /// microphone for Voice Over
     pub voice: crate::voice::Voice,
     /// when each open popup appeared, for its drop-in animation
-    popup_open: std::collections::HashMap<egui::LayerId, f64>,
+    popup_open: std::collections::HashMap<egui::LayerId, (f64, egui::Pos2)>,
     pub audio: crate::audio::Audio,
     pub queue: crate::queue::RenderQueue,
     export_form: Option<crate::export_ui::ExportForm>,
@@ -918,7 +926,7 @@ impl KhaosApp {
         if let Some(form) = &mut self.new_project {
             let mut close = false;
             let mut create = None;
-            egui::Modal::new(egui::Id::unique("new_project")).frame(modal_frame(ctx)).show(ctx, |ui| {
+            crate::widgets::modal(ctx, egui::Id::unique("new_project"), 100).frame(modal_frame(ctx)).show(ctx, |ui| {
                 home::new_project_form(ui, form, "New project", &mut close, &mut create);
             });
             if close {
@@ -931,7 +939,7 @@ impl KhaosApp {
         if let Some(form) = &mut self.comp_settings {
             let mut close = false;
             let mut apply = None;
-            egui::Modal::new(egui::Id::unique("comp_settings")).frame(modal_frame(ctx)).show(ctx, |ui| {
+            crate::widgets::modal(ctx, egui::Id::unique("comp_settings"), 100).frame(modal_frame(ctx)).show(ctx, |ui| {
                 home::new_project_form(ui, form, "Composition settings", &mut close, &mut apply);
             });
             if close {
@@ -944,9 +952,8 @@ impl KhaosApp {
 
         if let Some(confirm) = &self.confirm {
             let mut chosen: Option<Option<Action>> = None;
-            let modal = egui::Modal::new(egui::Id::unique("confirm"))
-                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(theme::R_CARD).fill(theme::PANEL))
-                .backdrop_color(Color32::from_black_alpha(140));
+            let modal = crate::widgets::modal(ctx, egui::Id::unique("confirm"), 140)
+                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(0).corner_radius(theme::R_CARD).fill(theme::PANEL));
             let resp = modal.show(ctx, |ui| {
                 ui.set_width(420.0);
                 // header, like AE's dialog title strip
@@ -995,7 +1002,7 @@ impl KhaosApp {
 
         if !self.settings.general.first_run_done && self.confirm.is_none() {
             let mut done = false;
-            egui::Modal::new(egui::Id::unique("first_run")).frame(modal_frame(ctx)).show(ctx, |ui| {
+            crate::widgets::modal(ctx, egui::Id::unique("first_run"), 100).frame(modal_frame(ctx)).show(ctx, |ui| {
                 settings_ui::first_run(ui, &mut self.settings, &mut done);
             });
             if done {
@@ -1041,7 +1048,7 @@ impl KhaosApp {
 const INTRO: f64 = 0.9;
 
 pub fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    theme::expo_out(t)
 }
 
 /// Short intro: the K mark settles in, a thin bar fills, then it hands over to Home.
@@ -1052,7 +1059,7 @@ fn intro_screen(ui: &mut egui::Ui, logo: &egui::TextureHandle, t: f32) {
     let appear = ease_out(t / 0.35);
     let leave = 1.0 - ease_out(((t - 0.75) / 0.25).max(0.0));
     let a = appear * leave;
-    let size = 72.0 * (0.55 + 0.45 * crate::widgets::ease_out_back(t / 0.45)); // pops in with a small overshoot
+    let size = 72.0 * (0.55 + 0.45 * theme::expo_out(t / 0.45)); // grows in on the expo curve
     let c = rect.center() - egui::vec2(0.0, 24.0);
     let tint = Color32::from_white_alpha((a * 255.0) as u8);
     p.image(logo.id(), egui::Rect::from_center_size(c, egui::vec2(size, size)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
@@ -1295,7 +1302,7 @@ impl KhaosApp {
             return;
         };
         let mut result = None;
-        egui::Modal::new(egui::Id::unique("export")).frame(modal_frame(ctx)).show(ctx, |ui| {
+        crate::widgets::modal(ctx, egui::Id::unique("export"), 100).frame(modal_frame(ctx)).show(ctx, |ui| {
             result = crate::export_ui::export_form(ui, form, &mut self.settings.render, &comp);
         });
         let Some(result) = result else { return };

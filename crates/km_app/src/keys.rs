@@ -41,6 +41,7 @@ pub enum Cmd {
     Move3d,
     Rotate3d,
     Scale3d,
+    RevealAnimated,
 }
 
 pub struct Info {
@@ -85,6 +86,7 @@ pub const ALL: &[Info] = &[
     c(Cmd::PrevStop, "prev_stop", "Previous keyframe or marker", "Timeline", &["J"], false),
     c(Cmd::Graph, "graph", "Graph editor", "Timeline", &["Shift+F3"], false),
     c(Cmd::EasyEase, "easy_ease", "Easy ease", "Timeline", &["F9"], false),
+    c(Cmd::RevealAnimated, "reveal_animated", "Show animated properties (U)", "Timeline", &["U"], false),
     c(Cmd::Selection, "selection_tool", "Selection tool", "Tools", &["V"], false),
     c(Cmd::Pen, "pen_tool", "Pen tool", "Tools", &["G"], false),
     c(Cmd::Move3d, "move_3d", "3D move (with turn rings)", "Tools", &["W"], false),

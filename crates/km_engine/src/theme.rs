@@ -75,8 +75,8 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 pub fn animation_time(settings: &Settings) -> f32 {
     match settings.appearance.animation {
-        UiAnimation::On => 0.12 / settings.appearance.animation_speed,
-        UiAnimation::Reduced => 0.05,
+        UiAnimation::On => 0.28 / settings.appearance.animation_speed,
+        UiAnimation::Reduced => 0.08,
         UiAnimation::Off => 0.0,
     }
 }
@@ -174,3 +174,42 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(ui, |ui| ui.label(egui::RichText::new(text).font(mono(11.0)).color(TEXT2)));
 }
+
+// ---------------------------------------------------------------- motion (desktop and mobile)
+
+/// Motion speed from Settings › App animation (0 = no glides: Reduced or Off).
+pub fn motion(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::NULL.with("km_motion"))).unwrap_or(1.0)
+}
+
+/// Glides toward `target` on an expo ease-out: quick at first, then settles without bouncing (the
+/// one motion curve of the app). Interruptible every frame; with motion off it jumps to the target.
+pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    let m = motion(ctx);
+    if m == 0.0 {
+        return target;
+    }
+    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0) * m;
+    let mut x = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
+    // the same curve as `expo_out` over ~0.3 s: 1 - 2^(-10 t/0.3) per step
+    x += (target - x) * (1.0 - (-dt * 23.0).exp());
+    if (x - target).abs() < 1e-3 {
+        x = target;
+    } else {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, x));
+    x
+}
+
+/// Expo ease-out for 0..1: fast start, long soft landing, no overshoot.
+pub fn expo_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 { 1.0 } else { 1.0 - 2f32.powf(-10.0 * t) }
+}
+
+/// Rect scaled about its center (press squash, pop-in).
+pub fn scaled(r: egui::Rect, k: f32) -> egui::Rect {
+    egui::Rect::from_center_size(r.center(), r.size() * k)
+}
+

@@ -165,6 +165,10 @@ pub struct Layer {
     /// 3D layer (or a camera's own values); `None` = 2D
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub three: Option<Three>,
+    /// AE adjustment layer: draws nothing itself; its effects change everything under it,
+    /// inside its own shape (Vault: 82 - Shape, Adjustment & Motion Paths)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adjustment: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,14 +321,15 @@ pub struct TextPath {
     pub margin: Prop,
 }
 
-/// AE Frame Blending: Off, Frame Mix (cross-fade neighbours) or Pixel Motion (optical flow,
-/// made once as a proxy with more frames; `factor` = how many times more).
+/// AE Frame Blending: Off, Frame Mix (cross-fade neighbours), Pixel Motion (optical flow) or AI
+/// (RIFE); the last two make a copy with `factor`× the frames once and play it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameBlend {
     #[default]
     Off,
     Mix,
     Flow { factor: u32 },
+    Ai { factor: u32 },
 }
 
 impl FrameBlend {
@@ -389,10 +394,36 @@ impl Layer {
         };
     }
 
+    /// Where the layer's own position is at `t` (x, y and Position Z), along its curved motion
+    /// path when it has one. Relative to its parent like Position.
+    pub fn position_at(&self, t: f64) -> [f64; 3] {
+        let flat = Prop::new(0.0);
+        let z = self.three.as_ref().map(|th| &th.z).unwrap_or(&flat);
+        crate::motion::position([&self.transform.x, &self.transform.y, z], &self.transform.spatial, t)
+    }
+
+    /// The position props as the motion path sees them (z is a flat 0 on a 2D layer).
+    pub fn position_props(&self) -> [Prop; 3] {
+        [self.transform.x.clone(), self.transform.y.clone(), self.three.as_ref().map(|th| th.z.clone()).unwrap_or_default()]
+    }
+
     /// Slide the layer in time, keyframes included (AE: dragging the layer bar).
     pub fn shift_time(&mut self, dt: f64) {
         self.start += dt;
         self.end += dt;
+        for s in &mut self.transform.spatial {
+            s.t += dt;
+        }
+        for p in self.kind.props_mut() {
+            for k in &mut p.keys {
+                k.t += dt;
+            }
+        }
+        for p in self.three.iter_mut().flat_map(|th| [&mut th.z, &mut th.rot_x, &mut th.rot_y, &mut th.zoom, &mut th.focus, &mut th.blur]) {
+            for k in &mut p.keys {
+                k.t += dt;
+            }
+        }
         for (_, _, p) in self.transform.props_mut() {
             for k in &mut p.keys {
                 k.t += dt;
@@ -434,6 +465,30 @@ pub enum LayerKind {
     Model { media: Uuid, material: Material, size: f64, animate: bool },
     /// lights 3D layers (position and aim from the transform and `three`)
     Light { light: LightKind, color: [u8; 3], intensity: f64, cone: f64, feather: f64 },
+    /// AE shape layer: vector shapes with fill, stroke and Trim / Repeater (Vault: 82)
+    Vector(crate::shape::Vector),
+    /// particles flying from the layer's position (Vault: 83)
+    Particles(crate::particles::Particles),
+}
+
+impl LayerKind {
+    /// The kind's own keyframable numbers (shape and particle layers): (row name, unit, prop).
+    pub fn props(&self) -> Vec<(String, &'static str, &Prop)> {
+        match self {
+            LayerKind::Vector(v) => v.props(),
+            LayerKind::Particles(p) => p.props(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The same props as `props`, in the same order, to edit.
+    pub fn props_mut(&mut self) -> Vec<&mut Prop> {
+        match self {
+            LayerKind::Vector(v) => v.props_mut(),
+            LayerKind::Particles(p) => p.props_mut(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +566,12 @@ pub struct Transform {
     /// shortcut: only the layer's own picture stretches; children get the uniform Scale, upgrade with a full 2D matrix in rig
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_y: Option<Prop>,
+    /// curved motion path: tangents of the position keys (empty = straight lines)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spatial: Vec<crate::motion::Spatial>,
+    /// AE Auto-Orient: turn to face the way the layer travels
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orient: bool,
 }
 
 impl Transform {
@@ -533,6 +594,8 @@ impl Transform {
             rotation: Prop::new(0.0),
             opacity: Prop::new(100.0),
             scale_y: None,
+            spatial: Vec::new(),
+            orient: false,
         }
     }
 
@@ -697,6 +760,7 @@ impl Comp {
             font: None,
             blend: BlendMode::Normal,
             matte: None,
+            adjustment: false,
             three: if kind_is_camera {
                 Some(Three { z: Prop::new(-default_zoom(self.width)), zoom: Prop::new(default_zoom(self.width)), ..Three::new() })
             } else if kind_is_3d {

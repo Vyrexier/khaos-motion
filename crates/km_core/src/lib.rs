@@ -8,13 +8,17 @@ pub mod fx;
 pub mod mcp;
 pub mod memory;
 pub mod mesh;
+pub mod motion;
+pub mod particles;
 pub mod path;
 pub mod project;
 pub mod queue;
 pub mod rig;
 pub mod settings;
+pub mod shape;
 pub mod three;
 pub mod track;
+pub mod transition;
 
 pub const APP_NAME: &str = "Khaos Motion";
 pub const APP_DIR: &str = "KhaosMotion";

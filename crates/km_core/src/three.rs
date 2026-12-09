@@ -118,7 +118,7 @@ pub fn world_point(layer: &Layer, w: &World, t: f64, x: f64, y: f64, stretch: f6
     let th = layer.three.clone().unwrap_or_default();
     let m = rot(th.rot_x.value_at(t), th.rot_y.value_at(t), w.rot.to_degrees());
     let v = mul(&m, [x * w.scale, y * w.scale * stretch, 0.0]);
-    [w.x + v[0], w.y + v[1], th.z.value_at(t) + v[2]]
+    [w.x + v[0], w.y + v[1], layer.position_at(t)[2] + v[2]]
 }
 
 /// A 3D layer's own X, Y, Z directions in the world (its rotations applied).
@@ -161,18 +161,26 @@ fn basis(forward: V3, roll_deg: f64) -> [V3; 3] {
 pub fn layer_pos(comp: &Comp, id: uuid::Uuid, t: f64) -> Option<V3> {
     let l = comp.layers.iter().find(|l| l.id == id)?;
     let w = crate::rig::world(comp, id, t)?;
-    Some([w.x, w.y, l.three.as_ref().map(|th| th.z.value_at(t)).unwrap_or(0.0)])
+    Some([w.x, w.y, l.position_at(t)[2]])
 }
 
 /// A camera's or light's turn: toward its look-at layer when it has one, else its X, Y, Z rotation.
 pub fn node_matrix(comp: &Comp, layer: &Layer, t: f64) -> [V3; 3] {
     let th = layer.three.clone().unwrap_or_default();
     let tr = &layer.transform;
-    let pos = [tr.x.value_at(t), tr.y.value_at(t), th.z.value_at(t)];
+    let pos = layer.position_at(t);
     if let Some(target) = th.look_at.filter(|id| *id != layer.id).and_then(|id| layer_pos(comp, id, t)) {
         let f = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
         if dot(f, f) > 1e-6 {
             return basis(f, tr.rotation.value_at(t));
+        }
+    }
+    // Auto-Orient: a camera or light without a target looks the way it flies along its path
+    if tr.orient {
+        let p = layer.position_props();
+        let h = crate::motion::heading([&p[0], &p[1], &p[2]], &tr.spatial, t);
+        if dot(h, h) > 1e-9 {
+            return basis(h, tr.rotation.value_at(t));
         }
     }
     rot(th.rot_x.value_at(t), th.rot_y.value_at(t), tr.rotation.value_at(t))
@@ -180,10 +188,8 @@ pub fn node_matrix(comp: &Comp, layer: &Layer, t: f64) -> [V3; 3] {
 
 /// Where a camera or light is, and the way it faces.
 pub fn node_at(comp: &Comp, layer: &Layer, t: f64) -> (V3, V3) {
-    let th = layer.three.clone().unwrap_or_default();
-    let tr = &layer.transform;
     let m = node_matrix(comp, layer, t);
-    ([tr.x.value_at(t), tr.y.value_at(t), th.z.value_at(t)], mul(&m, [0.0, 0.0, 1.0]))
+    (layer.position_at(t), mul(&m, [0.0, 0.0, 1.0]))
 }
 
 /// A camera's or light's full turn (right, down, forward as columns).

@@ -52,6 +52,15 @@ pub enum EffectKind {
     TextAnimator,
     Halftone,
     Posterize,
+    DepthMap,
+    Fill,
+    GradientRamp,
+    FractalNoise,
+    Levels,
+    RadialBlur,
+    Outline,
+    DropShadow,
+    TimeEcho,
 }
 
 /// How a param is edited. `Color` takes three props (r, g, b 0..255).
@@ -282,6 +291,62 @@ const HALFTONE: &[ParamDef] = &[
     num("Contrast", 0.0, -100.0, 100.0, 0.2, 0, "%"),
     num("Blend with original", 0.0, 0.0, 100.0, 0.2, 0, "%"),
 ];
+const FILL: &[ParamDef] = &[color("Color", 0xFF3B30), num("Opacity", 100.0, 0.0, 100.0, 0.2, 0, "%")];
+const GRADIENT_RAMP: &[ParamDef] = &[
+    choice("Shape", 0.0, &["Linear", "Radial"]),
+    num("Start X", 50.0, -200.0, 300.0, 0.2, 1, "%"),
+    num("Start Y", 0.0, -200.0, 300.0, 0.2, 1, "%"),
+    color("Start color", 0x000000),
+    num("End X", 50.0, -200.0, 300.0, 0.2, 1, "%"),
+    num("End Y", 100.0, -200.0, 300.0, 0.2, 1, "%"),
+    color("End color", 0xFFFFFF),
+    num("Blend with original", 0.0, 0.0, 100.0, 0.2, 0, "%"),
+];
+const FRACTAL_NOISE: &[ParamDef] = &[
+    choice("Type", 0.0, &["Basic", "Turbulent"]),
+    num("Contrast", 100.0, 0.0, 1000.0, 0.5, 0, "%"),
+    num("Brightness", 0.0, -200.0, 200.0, 0.2, 0, "%"),
+    num("Scale", 200.0, 4.0, 10000.0, 1.0, 0, " px"),
+    num("Complexity", 6.0, 1.0, 6.0, 0.02, 0, ""),
+    num("Evolution", 0.0, -36000.0, 36000.0, 1.0, 0, "°"),
+    num("Speed", 60.0, -3600.0, 3600.0, 1.0, 0, "°/s"),
+    num("Offset X", 0.0, -100000.0, 100000.0, 1.0, 0, " px"),
+    num("Offset Y", 0.0, -100000.0, 100000.0, 1.0, 0, " px"),
+    choice("Invert", 0.0, &["Off", "On"]),
+    num("Opacity", 100.0, 0.0, 100.0, 0.2, 0, "%"),
+];
+const LEVELS: &[ParamDef] = &[
+    num("Input black", 0.0, 0.0, 255.0, 0.2, 0, ""),
+    num("Input white", 255.0, 0.0, 255.0, 0.2, 0, ""),
+    num("Gamma", 1.0, 0.1, 10.0, 0.01, 2, ""),
+    num("Output black", 0.0, 0.0, 255.0, 0.2, 0, ""),
+    num("Output white", 255.0, 0.0, 255.0, 0.2, 0, ""),
+];
+const RADIAL_BLUR: &[ParamDef] = &[
+    num("Amount", 10.0, 0.0, 360.0, 0.2, 1, ""),
+    num("Center X", 50.0, -100.0, 200.0, 0.2, 1, "%"),
+    num("Center Y", 50.0, -100.0, 200.0, 0.2, 1, "%"),
+    choice("Type", 0.0, &["Spin", "Zoom"]),
+];
+const OUTLINE: &[ParamDef] = &[
+    color("Color", 0xFFFFFF),
+    num("Width", 8.0, 0.0, 200.0, 0.2, 1, " px"),
+    num("Opacity", 100.0, 0.0, 100.0, 0.2, 0, "%"),
+];
+const DROP_SHADOW: &[ParamDef] = &[
+    color("Shadow color", 0x000000),
+    num("Opacity", 50.0, 0.0, 100.0, 0.2, 0, "%"),
+    num("Direction", 135.0, -3600.0, 3600.0, 0.5, 0, "°"),
+    num("Distance", 20.0, 0.0, 5000.0, 0.5, 0, " px"),
+    num("Softness", 20.0, 0.0, 500.0, 0.2, 0, " px"),
+    choice("Shadow only", 0.0, OFF_ON),
+];
+const TIME_ECHO: &[ParamDef] = &[
+    num("Echo time", -0.05, -2.0, 2.0, 0.002, 3, " s"),
+    num("Number of echoes", 6.0, 1.0, 30.0, 0.05, 0, ""),
+    num("Starting intensity", 100.0, 0.0, 100.0, 0.2, 0, "%"),
+    num("Decay", 70.0, 0.0, 100.0, 0.2, 0, "%"),
+];
 const POSTERIZE: &[ParamDef] = &[
     num("Levels", 6.0, 2.0, 64.0, 0.05, 0, ""),
     num("Solarize", 0.0, 0.0, 100.0, 0.2, 0, "%"),
@@ -390,6 +455,17 @@ const TEXT_ANIMATOR: &[ParamDef] = &[
     num("Wave speed", 1.0, -30.0, 30.0, 0.01, 2, " /s"),
     num("Wave length", 6.0, 1.0, 100.0, 0.05, 1, " letters"),
 ];
+pub const DEPTH_OUTPUTS: &[&str] = &["Depth", "Fog", "Keep near", "Keep far"];
+const DEPTH_MAP: &[ParamDef] = &[
+    choice("Output", 0.0, DEPTH_OUTPUTS),
+    // the clip's depth 0..100 % (farthest .. nearest) stretched between these two
+    num("Near point", 100.0, 0.0, 100.0, 0.2, 0, "%"),
+    num("Far point", 0.0, 0.0, 100.0, 0.2, 0, "%"),
+    num("Cut at", 50.0, 0.0, 100.0, 0.2, 0, "%"),
+    num("Softness", 8.0, 0.0, 50.0, 0.1, 0, "%"),
+    num("Fog amount", 80.0, 0.0, 100.0, 0.2, 0, "%"),
+    color("Fog color", 0xC8D2E6),
+];
 const MESH_WARP: &[ParamDef] = &[num("Rows", 3.0, 1.0, 12.0, 0.02, 0, ""), num("Columns", 3.0, 1.0, 12.0, 0.02, 0, ""), num("Amount", 100.0, 0.0, 200.0, 0.2, 0, "%")];
 pub const LIQUIFY_TOOLS: &[&str] = &["Push", "Twirl clockwise", "Twirl counterclockwise", "Pucker", "Bloat", "Reconstruct"];
 const LIQUIFY: &[ParamDef] = &[
@@ -408,19 +484,23 @@ const AUTO_TUNE: &[ParamDef] = &[
 
 impl EffectKind {
     /// Menu order, grouped by category (categories stay together).
-    pub const ALL: [EffectKind; 44] = [
+    pub const ALL: [EffectKind; 53] = [
         EffectKind::Wiggle,
         EffectKind::Shake,
         EffectKind::FrameLock,
         EffectKind::MotionBlur,
+        EffectKind::TimeEcho,
         EffectKind::Blur,
         EffectKind::DirectionalBlur,
         EffectKind::ZoomBlur,
+        EffectKind::RadialBlur,
         EffectKind::Sharpen,
         EffectKind::Minimax,
+        EffectKind::DepthMap,
         EffectKind::Color,
         EffectKind::Toner,
         EffectKind::Posterize,
+        EffectKind::Levels,
         EffectKind::ChromaKey,
         EffectKind::Lens,
         EffectKind::Optics,
@@ -440,6 +520,11 @@ impl EffectKind {
         EffectKind::MotionTile,
         EffectKind::Pixelate,
         EffectKind::Halftone,
+        EffectKind::Fill,
+        EffectKind::GradientRamp,
+        EffectKind::FractalNoise,
+        EffectKind::Outline,
+        EffectKind::DropShadow,
         EffectKind::Swipe,
         EffectKind::TextAnimator,
         EffectKind::Equalizer,
@@ -499,6 +584,15 @@ impl EffectKind {
             EffectKind::PitchShift => "Pitch Shift",
             EffectKind::AutoTune => "Auto-Tune",
             EffectKind::MeshWarp => "Mesh Warp",
+            EffectKind::DepthMap => "Depth Map",
+            EffectKind::Fill => "Fill",
+            EffectKind::GradientRamp => "Gradient Ramp",
+            EffectKind::FractalNoise => "Fractal Noise",
+            EffectKind::Levels => "Levels",
+            EffectKind::RadialBlur => "Radial Blur",
+            EffectKind::Outline => "Stroke",
+            EffectKind::DropShadow => "Drop Shadow",
+            EffectKind::TimeEcho => "Echo (time)",
             EffectKind::Liquify => "Liquify",
             EffectKind::TextAnimator => "Text Animator",
         }
@@ -509,13 +603,15 @@ impl EffectKind {
             EffectKind::Wiggle
             | EffectKind::Shake
             | EffectKind::FrameLock
-            | EffectKind::MotionBlur => "Motion",
+            | EffectKind::MotionBlur
+            | EffectKind::TimeEcho => "Motion",
             EffectKind::Blur
             | EffectKind::DirectionalBlur
             | EffectKind::ZoomBlur
+            | EffectKind::RadialBlur
             | EffectKind::Sharpen => "Blur & Sharpen",
-            EffectKind::Minimax => "Channel",
-            EffectKind::Color | EffectKind::Toner | EffectKind::Posterize => "Color",
+            EffectKind::Minimax | EffectKind::DepthMap => "Channel",
+            EffectKind::Color | EffectKind::Toner | EffectKind::Posterize | EffectKind::Levels => "Color",
             EffectKind::ChromaKey => "Keying",
             EffectKind::Lens
             | EffectKind::Optics
@@ -535,6 +631,11 @@ impl EffectKind {
             | EffectKind::MotionTile
             | EffectKind::Pixelate
             | EffectKind::Halftone => "Stylize",
+            EffectKind::Fill
+            | EffectKind::GradientRamp
+            | EffectKind::FractalNoise
+            | EffectKind::Outline
+            | EffectKind::DropShadow => "Generate",
             EffectKind::Swipe => "Transition",
             EffectKind::TextAnimator => "Text",
             _ => "Audio",
@@ -608,6 +709,15 @@ impl EffectKind {
             EffectKind::Flanger => "Sound: sweeping jet-plane whoosh",
             EffectKind::PitchShift => "Sound: higher or lower voice without changing speed",
             EffectKind::TextAnimator => "Animates a text layer letter by letter (AE text animator): the letters in the range get the position, scale, rotation and opacity here. Key Start / End / Offset, or pick a preset on its header (typewriter, fade up, pop, wave …)",
+            EffectKind::Fill => "Paints the layer one color, keeping its shape",
+            EffectKind::GradientRamp => "A color gradient between two points (linear or radial), inside the layer's shape",
+            EffectKind::FractalNoise => "Cloudy noise for smoke, fog, textures and transitions. Basic or Turbulent; Speed moves it without keyframes",
+            EffectKind::Levels => "Input and output black / white points and gamma (AE Levels)",
+            EffectKind::RadialBlur => "Blurs around a point: Spin turns, Zoom rushes toward the center",
+            EffectKind::Outline => "An outline around the layer's shape (cut-out characters, text), drawn behind it",
+            EffectKind::DropShadow => "A soft shadow from the layer's shape, at a direction and distance. Shadow only hides the layer",
+            EffectKind::TimeEcho => "Earlier (or later) frames of the layer trail behind it, fading by Decay",
+            EffectKind::DepthMap => "AI depth of a video layer (near = white): show it, add fog by distance, or keep only what's near or far (text behind a person). Analyze the clip once; the depth stays steady from frame to frame",
             EffectKind::MeshWarp => "A grid over the frame: drag its points in the viewer to bend the picture. Click the stopwatch on its header to animate the grid",
             EffectKind::Liquify => "Paint the picture like wet paint in the viewer: push, twirl, pucker, bloat, reconstruct (Liquify brush). Animate with the stopwatch on its header",
             EffectKind::AutoTune => "Sound: pulls a singing voice onto the notes of a key and scale (auto tune; 0 ms is the robotic hard tune)",
@@ -658,6 +768,15 @@ impl EffectKind {
             EffectKind::PitchShift => PITCH_SHIFT,
             EffectKind::AutoTune => AUTO_TUNE,
             EffectKind::MeshWarp => MESH_WARP,
+            EffectKind::DepthMap => DEPTH_MAP,
+            EffectKind::Fill => FILL,
+            EffectKind::GradientRamp => GRADIENT_RAMP,
+            EffectKind::FractalNoise => FRACTAL_NOISE,
+            EffectKind::Levels => LEVELS,
+            EffectKind::RadialBlur => RADIAL_BLUR,
+            EffectKind::Outline => OUTLINE,
+            EffectKind::DropShadow => DROP_SHADOW,
+            EffectKind::TimeEcho => TIME_ECHO,
             EffectKind::Liquify => LIQUIFY,
             EffectKind::TextAnimator => TEXT_ANIMATOR,
         }
@@ -665,7 +784,7 @@ impl EffectKind {
 
     /// Runs on the GPU on the layer's pixels (the rest change placement or time).
     pub fn is_pixel(self) -> bool {
-        !matches!(self, EffectKind::Wiggle | EffectKind::Shake | EffectKind::FrameLock | EffectKind::MotionBlur | EffectKind::TextAnimator) && !self.is_audio()
+        !matches!(self, EffectKind::Wiggle | EffectKind::Shake | EffectKind::FrameLock | EffectKind::MotionBlur | EffectKind::TimeEcho | EffectKind::TextAnimator) && !self.is_audio()
     }
 
     /// Changes the layer's sound (Vault: 76 - Audio FX & Voice Over), not its picture.
@@ -684,6 +803,36 @@ impl EffectKind {
                 | EffectKind::PitchShift
                 | EffectKind::AutoTune
         )
+    }
+}
+
+/// Ready-made settings of an effect (Effects & Presets › Presets): name, effect, (param, value).
+pub const PRESETS: &[(&str, EffectKind, &[(usize, f64)])] = &[
+    ("Wiggle rotation", EffectKind::Wiggle, &[(2, 0.0), (3, 0.0), (5, 15.0)]),
+    ("Wiggle scale", EffectKind::Wiggle, &[(2, 0.0), (3, 0.0), (4, 12.0)]),
+    ("Wiggle position and rotation", EffectKind::Wiggle, &[(2, 30.0), (3, 30.0), (5, 10.0)]),
+    ("Wiggle everything", EffectKind::Wiggle, &[(2, 25.0), (3, 25.0), (4, 8.0), (5, 10.0), (6, 20.0)]),
+];
+
+/// What the effect library hands to a layer: an effect, or one of its presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FxItem {
+    pub kind: EffectKind,
+    /// index into `PRESETS`
+    pub preset: Option<usize>,
+}
+
+impl FxItem {
+    pub fn effect(self) -> Effect {
+        let mut e = Effect::new(self.kind);
+        if let Some((_, kind, vals)) = self.preset.and_then(|i| PRESETS.get(i))
+            && *kind == self.kind
+        {
+            for &(i, v) in *vals {
+                e.params[slots(self.kind, i).start] = Prop::new(v);
+            }
+        }
+        e
     }
 }
 
@@ -723,7 +872,8 @@ pub struct Effect {
 /// Liquify paints on a grid this fine over the frame.
 pub const LIQUIFY_CELLS: usize = 47;
 
-/// Points over the frame, `cols + 1` × `rows + 1`, each moved by an offset; keyframes hold the
+/// Points over the layer, `cols + 1` × `rows + 1`, each moved by an offset in the layer's own
+/// pixels, so the mesh rides along when the layer moves, turns or scales; keyframes hold the
 /// whole set (like AE's Distortion Mesh).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
@@ -792,10 +942,39 @@ impl Grid {
         }
     }
 
-    /// Rest position of point `i` in comp pixels.
+    /// Rest position of point `i` in the layer's own pixels (0, 0 at its center) for a layer
+    /// `w` × `h` big.
     pub fn rest(&self, i: usize, w: f64, h: f64) -> [f64; 2] {
         let (c, r) = (i % (self.cols + 1), i / (self.cols + 1));
-        [c as f64 / self.cols as f64 * w, r as f64 / self.rows as f64 * h]
+        [(c as f64 / self.cols as f64 - 0.5) * w, (r as f64 / self.rows as f64 - 0.5) * h]
+    }
+
+    /// The offset at fractional grid position (`gx` 0..cols, `gy` 0..rows), along Catmull-Rom
+    /// curves through the points: a bent grid bends smoothly instead of in straight pieces.
+    pub fn curve_at(&self, offs: &[[f64; 2]], gx: f64, gy: f64) -> [f64; 2] {
+        let (nc, nr) = (self.cols + 1, self.rows + 1);
+        let at = |c: isize, r: isize| offs[(r.clamp(0, nr as isize - 1) as usize) * nc + c.clamp(0, nc as isize - 1) as usize];
+        let cr = |p0: f64, p1: f64, p2: f64, p3: f64, t: f64| 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t);
+        let rx = (gx.floor() as isize).clamp(0, self.cols as isize - 1);
+        let ry = (gy.floor() as isize).clamp(0, self.rows as isize - 1);
+        let (tx, ty) = (gx - rx as f64, gy - ry as f64);
+        let mut v = [0.0; 2];
+        for (k, vk) in v.iter_mut().enumerate() {
+            let row = |r: isize| cr(at(rx - 1, r)[k], at(rx, r)[k], at(rx + 1, r)[k], at(rx + 2, r)[k], tx);
+            *vk = cr(row(ry - 1), row(ry), row(ry + 1), row(ry + 2), ty);
+        }
+        v
+    }
+
+    /// The offsets resampled to `n + 1` × `n + 1` points along those curves (for the GPU).
+    pub fn smooth(&self, offs: &[[f64; 2]], n: usize) -> Vec<[f64; 2]> {
+        let mut out = Vec::with_capacity((n + 1) * (n + 1));
+        for j in 0..=n {
+            for i in 0..=n {
+                out.push(self.curve_at(offs, i as f64 / n as f64 * self.cols as f64, j as f64 / n as f64 * self.rows as f64));
+            }
+        }
+        out
     }
 }
 
@@ -1137,6 +1316,16 @@ pub fn lock_time(effects: &[Effect], t: f64) -> f64 {
 /// Times to draw the layer at for one output frame at comp time `t` (comp frame rate `fps`), with
 /// equal weight. One time without blur; Motion Blur spreads them over the shutter; Frame Lock's
 /// Blur drop spreads them over the held frame.
+/// Echo (time): the layer at earlier (or later) times, oldest first, with each copy's opacity;
+/// the newest is the frame itself. `None` without an enabled Echo.
+pub fn echo_samples(effects: &[Effect], t: f64) -> Option<Vec<(f64, f32)>> {
+    let e = effects.iter().find(|e| e.enabled && e.kind == EffectKind::TimeEcho)?;
+    let (dt, n) = (e.value(0, t), e.value(1, t).round().clamp(1.0, 30.0) as usize);
+    let (first, decay) = ((e.value(2, t) / 100.0).clamp(0.0, 1.0), (e.value(3, t) / 100.0).clamp(0.0, 1.0));
+    // copy k (0 = the frame) sits k echo-times away with intensity first × decay^k
+    Some((0..=n).rev().map(|k| (t + dt * k as f64, if k == 0 { 1.0 } else { (first * decay.powi(k as i32 - 1)) as f32 })).collect())
+}
+
 pub fn sample_times(effects: &[Effect], t: f64, fps: f64) -> Vec<f64> {
     let mb = effects.iter().find(|e| e.enabled && e.kind == EffectKind::MotionBlur);
     let lock = effects.iter().find(|e| e.enabled && e.kind == EffectKind::FrameLock && e.value(1, t) > 0.0);
@@ -1200,6 +1389,33 @@ mod tests {
         let (l, _) = text_letters(&[w], 0.1, "abcdef").unwrap();
         assert!(l.iter().any(|x| x.dy > 5.0) && l.iter().any(|x| x.dy < 0.0) && l.iter().all(|x| x.opacity == 1.0));
         assert!(text_letters(&[], 0.0, "x").is_none());
+    }
+
+    #[test]
+    fn mesh_rests_on_the_layer_and_smooths_through_its_points() {
+        let mut g = Grid::new(2, 2);
+        assert_eq!(g.rest(0, 200.0, 100.0), [-100.0, -50.0]);
+        assert_eq!(g.rest(8, 200.0, 100.0), [100.0, 50.0]);
+        g.offsets[4] = [10.0, 0.0]; // the middle point pushed right
+        let s = g.smooth(&g.offsets, 8);
+        assert_eq!(s.len(), 81);
+        // the curve passes through the moved point, and is between 0 and it nearby
+        assert!((s[4 * 9 + 4][0] - 10.0).abs() < 1e-9);
+        let near = s[4 * 9 + 3][0];
+        assert!(near > 0.0 && near < 10.0, "{near}");
+        assert!(s[0][0].abs() < 1e-9);
+    }
+
+    #[test]
+    fn presets_set_their_values() {
+        for (k, (name, kind, vals)) in PRESETS.iter().enumerate() {
+            let e = FxItem { kind: *kind, preset: Some(k) }.effect();
+            for &(i, v) in *vals {
+                assert_eq!(e.value(i, 0.0), v, "{name}");
+            }
+        }
+        let rot = FxItem { kind: EffectKind::Wiggle, preset: Some(0) }.effect();
+        assert_eq!(rot.value(5, 0.0), 15.0); // Rotation
     }
 
     #[test]

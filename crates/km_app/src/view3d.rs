@@ -90,8 +90,7 @@ pub fn hit(comp: &Comp, v: &View, pos: Pos2, t: f64, renderer: Option<&crate::re
     let mut best: Option<(f64, Uuid)> = None;
     for l in comp.layers.iter().filter(|l| t >= l.start && t < l.end) {
         if cameras && three::is_node(l) {
-            let th = l.three.clone().unwrap_or_default();
-            let c = [l.transform.x.value_at(t), l.transform.y.value_at(t), th.z.value_at(t)];
+            let c = l.position_at(t);
             if let Some(sp) = v.to_screen(c)
                 && sp.distance(pos) < 14.0
             {
@@ -164,7 +163,8 @@ struct Start {
 }
 
 /// Gizmo on the selected 3D layer or camera. Returns true while it has the mouse.
-pub fn gizmo(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, v: &View, resp: &egui::Response, salt: &str) -> bool {
+/// `blocked`: something else (the motion path) has the mouse, so drawn but not grabbed.
+pub fn gizmo(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, v: &View, resp: &egui::Response, salt: &str, blocked: bool) -> bool {
     let Some(id) = doc.selected else { return false };
     let Some(l) = comp.layers.iter().find(|l| l.id == id) else { return false };
     // cameras and lights: a point with an aim
@@ -176,7 +176,7 @@ pub fn gizmo(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, v: &View, resp: &egu
     let th = l.three.clone().unwrap_or_default();
     let tr = &l.transform;
     let (origin, local): (V3, [V3; 3]) = if is_cam {
-        ([tr.x.value_at(t), tr.y.value_at(t), th.z.value_at(t)], three::node_axes(comp, l, t))
+        (l.position_at(t), three::node_axes(comp, l, t))
     } else {
         let Some(w) = km_core::rig::world(comp, id, t) else { return false };
         (three::world_point(l, &w, t, 0.0, 0.0, 1.0), three::layer_axes(l, &w, t))
@@ -289,6 +289,7 @@ pub fn gizmo(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, v: &View, resp: &egu
 
     // drag
     if resp.drag_started_by(egui::PointerButton::Primary)
+        && !blocked
         && !ui.input(|i| i.modifiers.alt)
         && let (Some(h), Some(at)) = (hover, pointer)
     {
@@ -296,7 +297,7 @@ pub fn gizmo(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, v: &View, resp: &egu
         start = Some(Start {
             handle: h,
             at,
-            pos: [tr.x.value_at(t), tr.y.value_at(t), th.z.value_at(t)],
+            pos: l.position_at(t),
             rot: [th.rot_x.value_at(t), th.rot_y.value_at(t), tr.rotation.value_at(t)],
             scale: [tr.scale.value_at(t), sy],
         });
@@ -442,7 +443,7 @@ pub fn custom_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate
             && let Some(id) = doc.selected
             && let Some(w) = km_core::rig::world(&comp, id, doc.time)
         {
-            let z = comp.layers.iter().find(|l| l.id == id).and_then(|l| l.three.as_ref()).map(|t| t.z.value_at(doc.time)).unwrap_or(0.0);
+            let z = comp.layers.iter().find(|l| l.id == id).map(|l| l.position_at(doc.time)[2]).unwrap_or(0.0);
             doc.orbits[slot].target = [w.x, w.y, z];
         }
     }
@@ -491,7 +492,7 @@ pub fn custom_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate
         let th = l.three.clone().unwrap_or_default();
         let zoom = th.zoom.value_at(t).max(1.0);
         let m = three::node_matrix(&comp, l, t);
-        let pos = [l.transform.x.value_at(t), l.transform.y.value_at(t), th.z.value_at(t)];
+        let pos = l.position_at(t);
         let at = |c: V3| add(pos, [m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2], m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2], m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2]]);
         let is_active = (active.pos()[0] - pos[0]).abs() < 1e-6 && (active.pos()[2] - pos[2]).abs() < 1e-6;
         let sel = doc.is_selected(l.id);
@@ -535,8 +536,9 @@ pub fn custom_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate
         outline(&p, &comp, &v, id, t, gpu.as_ref().map(|(r, _)| &**r), &doc.project.media);
     }
 
-    // gizmo first, then clicking picks a 3D layer or a camera
-    let busy = gizmo(ui, doc, &comp, &v, &resp, &format!("custom{slot}"));
+    // motion path and gizmo first, then clicking picks a 3D layer or a camera
+    let path_busy = crate::motionpath::edit(ui, doc, &comp, &v, &resp, &format!("path{slot}"), true);
+    let busy = gizmo(ui, doc, &comp, &v, &resp, &format!("custom{slot}"), path_busy) || path_busy;
     if resp.clicked()
         && !busy
         && !ui.input(|i| i.modifiers.alt)

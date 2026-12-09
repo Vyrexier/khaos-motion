@@ -1,0 +1,27 @@
+[package]
+name = "km_engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Shared by the desktop app and the mobile app (Vault: 75 - Mobile (Android)):
+# GPU compositor and effects, video and sound, fonts, 3D models. No editor UI.
+[dependencies]
+km_core = { path = "../km_core" }
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] } # no accesskit: it only builds with game-activity on Android
+egui = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+ab_glyph = "0.2"
+ttf-parser = "0.25"
+gltf = "1"
+tobj = "4"
+bytemuck = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.18"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+uuid = "1"
+
+# AI depth / frame filling on the desktop only (Vault: 81 - AI Depth & Frame Interpolation):
+# ONNX Runtime with DirectML, so any graphics card on Windows runs it
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31", "directml"] }

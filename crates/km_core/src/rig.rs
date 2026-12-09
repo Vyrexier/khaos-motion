@@ -58,11 +58,21 @@ fn local(comp: &Comp, i: usize, t: f64, lock: bool) -> World {
     // Frame Lock holds the layer's clock; Wiggle adds to its own transform (children follow)
     let t = if lock { l.local_time(t) } else { t };
     let w = crate::fx::wiggle(&l.effects, t);
+    let pos = l.position_at(t);
+    // Auto-Orient: face the way the layer travels on its path (Rotation adds to that)
+    let mut turn = 0.0;
+    if tr.orient {
+        let flat = crate::anim::Prop::new(0.0);
+        let h = crate::motion::heading([&tr.x, &tr.y, l.three.as_ref().map(|th| &th.z).unwrap_or(&flat)], &tr.spatial, t);
+        if h[0].hypot(h[1]) > 1e-6 {
+            turn = h[1].atan2(h[0]);
+        }
+    }
     // opacity and visibility pass down only from Group parents, like AM groups (AE parents don't)
     World {
-        x: tr.x.value_at(t) + w.x,
-        y: tr.y.value_at(t) + w.y,
-        rot: (tr.rotation.value_at(t) + w.rotation).to_radians(),
+        x: pos[0] + w.x,
+        y: pos[1] + w.y,
+        rot: (tr.rotation.value_at(t) + w.rotation).to_radians() + turn,
         scale: (tr.scale.value_at(t) + w.scale) / 100.0,
         opacity: ((tr.opacity.value_at(t) + w.opacity) / 100.0).clamp(0.0, 1.0),
         visible: l.visible,

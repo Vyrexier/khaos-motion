@@ -59,6 +59,9 @@ Plugins: we intend plugins that only talk to the app through the Luau plugin API
 | Path | What |
 |---|---|
 | `crates/km_core` | Data model, keyframes and easing, `.kmo` files, settings, RAM budget. No UI |
+| `crates/km_engine` | Shared engine (desktop + mobile): GPU compositor and effects, video, sound, fonts, 3D models |
+| `crates/km_mobile` | Android app (touch UI on the same engine); `cargo run -p km_mobile` shows it in a phone-sized window |
+| `scripts/android.ps1` | Builds the Android APK (`-Phone` for arm64, `-Run` installs and starts it) |
 | `crates/km_app` | The app: theme, Home, Editor (dock panels, viewer, timeline, value graph), Settings |
 | `crates/km_setup` | Khaos Motion Setup: installer, launcher that checks for updates, updater, uninstaller |
 | `scripts/package.ps1` | Builds the release zip and the setup |

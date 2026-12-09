@@ -34,6 +34,7 @@ pub fn tool_cmd(name: &str) -> Option<Command> {
 fn tool(name: &str) -> Option<Command> {
     let dir = ffmpeg_dir()?;
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+    #[cfg_attr(not(windows), allow(unused_mut))] // only Windows hides the console window
     let mut cmd = Command::new(if dir.as_os_str().is_empty() { PathBuf::from(exe) } else { dir.join(exe) });
     #[cfg(windows)]
     {

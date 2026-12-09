@@ -187,7 +187,7 @@ fn stagger(ui: &egui::Ui, app: &KhaosApp, i: usize) -> (f32, f32) {
     if t < 1.0 {
         ui.ctx().request_repaint();
     }
-    (crate::app::ease_out(t * 1.6), (1.0 - crate::widgets::ease_out_back(t)) * 22.0)
+    (crate::app::ease_out(t * 1.6), (1.0 - theme::expo_out(t)) * 22.0)
 }
 
 fn filtered_recent(app: &KhaosApp) -> Vec<PathBuf> {

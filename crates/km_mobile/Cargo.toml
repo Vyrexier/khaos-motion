@@ -1,0 +1,45 @@
+[package]
+name = "km_mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Khaos Motion for Android (Vault: 75 - Mobile (Android)). Same engine as the desktop app,
+# a touch UI of its own. Build: cargo apk build -p km_mobile --target x86_64-linux-android
+[lib]
+name = "khaos_motion"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+km_core = { path = "../km_core" }
+km_engine = { path = "../km_engine" }
+egui = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+uuid = "1"
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
+winit = "0.30"
+android_logger = "0.15"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = "0.38"
+
+[package.metadata.android]
+package = "com.khaosclip.khaosmotion"
+apk_name = "khaos-motion"
+build_targets = ["x86_64-linux-android", "aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "Khaos Motion"
+# dark window from the first moment (no white flash before the GPU draws)
+theme = "@android:style/Theme.Black.NoTitleBar"
+
+[package.metadata.android.application.activity]
+orientation = "unspecified"

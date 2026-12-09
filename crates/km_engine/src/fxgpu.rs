@@ -469,6 +469,111 @@ fn ht_contrast(v: f32, k: f32) -> f32 { return clamp((v - 0.5) * k + 0.5, 0.0, 1
     return mix(out, c, p.a.z);
 }
 
+// ---- group 2 (Vault: 83 - Everyday Effects, Particles & Transitions)
+fn to_lin(v: vec3<f32>) -> vec3<f32> { return pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)); }
+fn to_gam(v: vec3<f32>) -> vec3<f32> { return pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2)); }
+
+// a = (color rgb, opacity)
+@fragment fn fill(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    return mix(c, vec4<f32>(p.a.rgb * c.a, c.a), p.a.w);
+}
+
+// a = (start px, end px), b = (start rgb, shape 0 linear / 1 radial), c = (end rgb, blend with original)
+@fragment fn gradient(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    let px = i.uv * p.px.xy;
+    let d = p.a.zw - p.a.xy;
+    var k = 0.0;
+    if (p.b.w > 0.5) {
+        k = length(px - p.a.xy) / max(length(d), 1e-3);
+    } else {
+        k = dot(px - p.a.xy, d) / max(dot(d, d), 1e-3);
+    }
+    k = clamp(k, 0.0, 1.0);
+    // mix in display space so the middle looks halfway
+    let col = to_lin(mix(to_gam(p.b.rgb), to_gam(p.c.rgb), k));
+    return mix(vec4<f32>(col * c.a, c.a), c, p.c.w);
+}
+
+// a = (scale px, contrast, brightness, octaves), b = (offset px xy, evolution, type), c = (invert, opacity, 0, 0)
+@fragment fn fractal(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    let q = (i.uv * p.px.xy + p.b.xy) / max(p.a.x, 1.0);
+    var n = fbm(vec3<f32>(q, p.b.z), i32(p.a.w));
+    if (p.b.w > 0.5) { n = abs(n) * 2.0 - 1.0; } // turbulent: ridges
+    var v = clamp((n * 0.5) * p.a.y + 0.5 + p.a.z, 0.0, 1.0);
+    if (p.c.x > 0.5) { v = 1.0 - v; }
+    let g = pow(v, 2.2);
+    return mix(c, vec4<f32>(vec3<f32>(g) * c.a, c.a), p.c.y);
+}
+
+// a = (input black, input white, gamma, 0), b = (output black, output white, 0, 0), all 0..1
+@fragment fn levels(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    if (c.a <= 0.0) { return c; }
+    var g = to_gam(c.rgb / c.a);
+    g = clamp((g - p.a.x) / max(p.a.y - p.a.x, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
+    g = pow(g, vec3<f32>(1.0 / max(p.a.z, 0.01)));
+    g = p.b.x + g * (p.b.y - p.b.x);
+    return vec4<f32>(to_lin(g) * c.a, c.a);
+}
+
+// a = (center px, amount, type 0 spin (degrees) / 1 zoom (%))
+@fragment fn radial(i: V) -> @location(0) vec4<f32> {
+    let px = i.uv * p.px.xy;
+    let d = px - p.a.xy;
+    var sum = vec4<f32>(0.0);
+    let n = 96;
+    // a per-pixel jitter hides the steps between samples on long blurs
+    let j = fract(sin(dot(px, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    for (var k = 0; k < n; k++) {
+        let f = (f32(k) + j) / f32(n) - 0.5 + 0.5 / f32(n);
+        var q = px;
+        if (p.a.w < 0.5) {
+            let a = radians(p.a.z) * f;
+            let cs = vec2<f32>(cos(a), sin(a));
+            q = p.a.xy + vec2<f32>(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x);
+        } else {
+            q = p.a.xy + d * (1.0 - p.a.z / 100.0 * (f + 0.5));
+        }
+        sum += at(q * p.px.zw) * inside(q * p.px.zw);
+    }
+    return sum / f32(n);
+}
+
+// a = (width px, opacity, 0, 0), b = (color rgb, 0): the layer's shape grown by width, behind it
+@fragment fn outline(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    let r = p.a.x;
+    var m = c.a;
+    if (r > 0.01) {
+        for (var ring = 1; ring <= 4; ring++) {
+            let rr = r * f32(ring) / 4.0;
+            for (var k = 0; k < 32; k++) {
+                let a = 6.2831853 * f32(k) / 32.0;
+                m = max(m, at(i.uv + vec2<f32>(cos(a), sin(a)) * rr * p.px.zw).a);
+            }
+        }
+    }
+    let s = vec4<f32>(p.b.rgb * m, m) * p.a.y;
+    return c + s * (1.0 - c.a);
+}
+
+// a = (offset px, opacity, 0), b = (color rgb, 0): the shadow, before its blur
+@fragment fn shadow_make(i: V) -> @location(0) vec4<f32> {
+    let a = edge(i.uv - p.a.xy * p.px.zw, 0.0).a * p.a.z;
+    return vec4<f32>(p.b.rgb * a, a);
+}
+
+// src = the layer, aux = its blurred shadow; a.x = shadow only
+@fragment fn shadow_combine(i: V) -> @location(0) vec4<f32> {
+    let c = at(i.uv);
+    let sh = textureSampleLevel(aux, smp, i.uv, 0.0);
+    if (p.a.x > 0.5) { return sh * (1.0 - c.a); }
+    return c + sh * (1.0 - c.a);
+}
+
 fn h2(q: vec2<f32>, s: f32) -> vec2<f32> { return fract(sin(vec2<f32>(dot(q, vec2<f32>(127.1, 311.7)), dot(q, vec2<f32>(269.5, 183.3))) + s) * 43758.5453); }
 // a = (amount px, size px, evolution rad, seed)
 @fragment fn bubble(i: V) -> @location(0) vec4<f32> {
@@ -557,16 +662,71 @@ fn mix_mode(m: i32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
     return vec4<f32>(rgb, s.a + d.a * (1.0 - s.a));
 }
 
-// aux = offsets of a grid of points (uv, in rg), a = (grid points x, grid points y, amount, 0).
-// A point moved by d shows what was at its rest place: find the source by stepping back a few times.
+// Depth Map: aux = the layer's AI depth clip frame (near = white), placed like Mesh Warp:
+// b = (layer center px, x axis cos·scale, sin·scale), c = (box w, box h, height stretch, 0);
+// a.xy = (near point, far point) the depth is stretched between.
+fn depth_g(uv: vec2<f32>) -> vec3<f32> {
+    let d = uv * p.px.xy - p.b.xy;
+    let s2 = max(dot(p.b.zw, p.b.zw), 1e-12);
+    var loc = vec2<f32>((d.x * p.b.z + d.y * p.b.w) / s2, (-d.x * p.b.w + d.y * p.b.z) / s2);
+    loc.y = loc.y / max(p.c.z, 1e-4);
+    let g = loc / max(p.c.xy, vec2<f32>(1.0)) + 0.5;
+    return vec3<f32>(g, inside(g));
+}
+fn depth_x(g: vec2<f32>) -> f32 {
+    // the clip is stored as plain 8-bit gray; the sRGB texture hands it back linear
+    let d = gam(textureSampleLevel(aux, smp, g, 0.0).rgb).r;
+    let span = p.a.x - p.a.y;
+    return clamp((d - p.a.y) / select(span, 1e-4, abs(span) < 1e-4), 0.0, 1.0);
+}
+@fragment fn depth_show(i: V) -> @location(0) vec4<f32> {
+    let s = at(i.uv);
+    let g = depth_g(i.uv);
+    if (g.z < 0.5) { return s; }
+    return vec4<f32>(ungam(vec3<f32>(depth_x(g.xy))) * s.a, s.a);
+}
+// a.z = amount, a.w = fog color packed as r·65536 + g·256 + b
+@fragment fn depth_fog(i: V) -> @location(0) vec4<f32> {
+    let s = at(i.uv);
+    let g = depth_g(i.uv);
+    if (g.z < 0.5) { return s; }
+    let k = u32(p.a.w);
+    let col = ungam(vec3<f32>(f32((k >> 16u) & 255u), f32((k >> 8u) & 255u), f32(k & 255u)) / 255.0);
+    let f = (1.0 - depth_x(g.xy)) * p.a.z;
+    return vec4<f32>(mix(s.rgb, col * s.a, f), s.a);
+}
+// a.z = cut, a.w = softness (negative: keep what is far)
+@fragment fn depth_keep(i: V) -> @location(0) vec4<f32> {
+    let s = at(i.uv);
+    let g = depth_g(i.uv);
+    if (g.z < 0.5) { return s; }
+    let soft = max(abs(p.a.w), 1e-3);
+    var m = smoothstep(p.a.z - soft, p.a.z + soft, depth_x(g.xy));
+    if (p.a.w < 0.0) { m = 1.0 - m; }
+    return s * m;
+}
+
+// Mesh Warp / Liquify on the layer itself: aux = offsets of a grid of points over the layer's box
+// (in box units, rg); a = (grid points x, grid points y, amount, height stretch),
+// b = (layer center px, layer x axis px: cos·scale, sin·scale), c = (box w, box h) in layer px.
+// A point moved by d shows what was at its rest place: find the source by stepping back.
 @fragment fn displace(i: V) -> @location(0) vec4<f32> {
     let n = max(p.a.xy, vec2<f32>(2.0));
-    var s = i.uv;
-    for (var k = 0; k < 5; k++) {
+    let d = i.uv * p.px.xy - p.b.xy;
+    let s2 = max(dot(p.b.zw, p.b.zw), 1e-12);
+    var loc = vec2<f32>((d.x * p.b.z + d.y * p.b.w) / s2, (-d.x * p.b.w + d.y * p.b.z) / s2);
+    loc.y = loc.y / max(p.a.w, 1e-4);
+    let g = loc / max(p.c.xy, vec2<f32>(1.0)) + 0.5;
+    if (any(g < vec2<f32>(0.0)) || any(g > vec2<f32>(1.0))) { return at(i.uv); }
+    var s = g;
+    for (var k = 0; k < 10; k++) {
         let f = (clamp(s, vec2<f32>(0.0), vec2<f32>(1.0)) * (n - 1.0) + 0.5) / n;
-        s = i.uv - textureSampleLevel(aux, smp, f, 0.0).xy * p.a.z;
+        s = g - textureSampleLevel(aux, smp, f, 0.0).xy * p.a.z;
     }
-    return at(s) * inside(s);
+    var sl = (s - 0.5) * p.c.xy;
+    sl.y = sl.y * p.a.w;
+    let suv = (p.b.xy + vec2<f32>(sl.x * p.b.z - sl.y * p.b.w, sl.x * p.b.w + sl.y * p.b.z)) * p.px.zw;
+    return at(suv) * inside(suv) * inside(s);
 }
 
 // a = (center u, center v, radius px, wavelength px), b = (amplitude px, phase turns, 0, 0)
@@ -580,7 +740,7 @@ fn mix_mode(m: i32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
 }
 "#;
 
-const ENTRIES: [&str; 32] = [
+const ENTRIES: [&str; 43] = [
     "blur",
     "zoom",
     "sharpen",
@@ -613,6 +773,17 @@ const ENTRIES: [&str; 32] = [
     "blend",    // 29
     "halftone", // 30
     "posterize", // 31
+    "depth_show", // 32
+    "depth_fog",  // 33
+    "depth_keep", // 34
+    "fill",       // 35
+    "gradient",   // 36
+    "fractal",    // 37
+    "levels",     // 38
+    "radial",     // 39
+    "outline",    // 40
+    "shadow_make", // 41
+    "shadow_combine", // 42
 ];
 
 /// One pixel effect with its values at the frame's time, in target pixels.
@@ -688,6 +859,15 @@ pub enum Fx {
     },
     Halftone { abc: [[f32; 4]; 3] },
     Posterize { levels: f32, solarize: f32, blend: f32 },
+    Fill { color: [f32; 3], opacity: f32 },
+    /// points in % of the frame, colors linear, shape 0 linear / 1 radial
+    Gradient { from: [f32; 2], to: [f32; 2], c0: [f32; 3], c1: [f32; 3], shape: f32, blend: f32 },
+    Fractal { scale: f32, contrast: f32, brightness: f32, octaves: f32, offset: [f32; 2], evolution: f32, turbulent: f32, invert: f32, opacity: f32 },
+    Levels { input: [f32; 2], gamma: f32, output: [f32; 2] },
+    /// center in % of the frame
+    Radial { center: [f32; 2], amount: f32, zoom: f32 },
+    Outline { color: [f32; 3], width: f32, opacity: f32 },
+    Shadow { color: [f32; 3], opacity: f32, offset: [f32; 2], sigma: f32, only: f32 },
     Bubble {
         amount: f32,
         size: f32,
@@ -709,8 +889,40 @@ pub enum Fx {
         amplitude: f32,
         phase: f32,
     },
-    /// grid points (cols + 1, rows + 1) and their offsets in target pixels
-    Displace { points: [u32; 2], offsets: Vec<[f32; 2]>, amount: f32 },
+    /// AI depth (Depth Map): `entry` 32 show, 33 fog, 34 keep; `a` as in the shader; `video` is
+    /// the depth clip's frame, `place` where the layer sits (set by the renderer)
+    Depth { entry: usize, a: [f32; 4], place: Option<Placement>, video: Option<crate::render::VideoKey> },
+    /// grid points (cols + 1, rows + 1) and their offsets in the layer's own pixels; `place` puts
+    /// the grid on the layer (`place_on_layer`), else it covers the frame (offsets in comp px)
+    Displace { points: [u32; 2], offsets: Vec<[f32; 2]>, amount: f32, res: f32, place: Option<Placement> },
+}
+
+/// Where a layer sits in the target: center (px), its x axis (cos·scale, sin·scale in target px per
+/// layer px), its box (layer px) and its height stretch (Scale Y ÷ Scale).
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    pub center: [f32; 2],
+    pub axis: [f32; 2],
+    pub size: [f32; 2],
+    pub stretch: f32,
+}
+
+/// Put the layer's Mesh Warp / Liquify grids and Depth Map on the layer, so they ride along with it.
+pub fn place_on_layer(fx: &mut [Fx], place: Placement) {
+    for f in fx {
+        if let Fx::Displace { place: p, .. } | Fx::Depth { place: p, .. } = f {
+            *p = Some(place);
+        }
+    }
+}
+
+/// Hand Depth Map its depth clip frame (none yet: the effect passes the picture through).
+pub fn set_depth(fx: &mut [Fx], video: Option<crate::render::VideoKey>) {
+    for f in fx {
+        if let Fx::Depth { video: v, .. } = f {
+            v.clone_from(&video);
+        }
+    }
 }
 
 /// f32 → IEEE half (for the small offset texture of Mesh Warp / Liquify).
@@ -886,6 +1098,35 @@ impl Fx {
                 }
             }
             EffectKind::Posterize => Fx::Posterize { levels: v(0).round(), solarize: v(1) / 100.0, blend: v(2) / 100.0 },
+            EffectKind::Fill => Fx::Fill { color: e.color(0, t).map(lin), opacity: v(1) / 100.0 },
+            EffectKind::GradientRamp => Fx::Gradient {
+                from: [v(1) / 100.0, v(2) / 100.0],
+                to: [v(4) / 100.0, v(5) / 100.0],
+                c0: e.color(3, t).map(lin),
+                c1: e.color(6, t).map(lin),
+                shape: e.choice(0, t) as f32,
+                blend: v(7) / 100.0,
+            },
+            EffectKind::FractalNoise => Fx::Fractal {
+                scale: v(3) * res,
+                contrast: v(1) / 100.0,
+                brightness: v(2) / 100.0,
+                octaves: v(4).round(),
+                offset: [v(7) * res, v(8) * res],
+                // Evolution + Speed in turns of the noise's depth
+                evolution: ((e.value(5, t) + e.value(6, t) * t) / 360.0) as f32,
+                turbulent: e.choice(0, t) as f32,
+                invert: e.choice(9, t) as f32,
+                opacity: v(10) / 100.0,
+            },
+            EffectKind::Levels => Fx::Levels { input: [v(0) / 255.0, v(1) / 255.0], gamma: v(2), output: [v(3) / 255.0, v(4) / 255.0] },
+            EffectKind::RadialBlur => Fx::Radial { center: [v(1) / 100.0, v(2) / 100.0], amount: v(0), zoom: e.choice(3, t) as f32 },
+            EffectKind::Outline => Fx::Outline { color: e.color(0, t).map(lin), width: v(1) * res, opacity: v(2) / 100.0 },
+            EffectKind::DropShadow => {
+                // AE direction: 0° points up, clockwise; the shadow goes that way
+                let d = ae_dir(v(2));
+                Fx::Shadow { color: e.color(0, t).map(lin), opacity: v(1) / 100.0, offset: [d[0] * v(3) * res, d[1] * v(3) * res], sigma: v(4) * res / 2.0, only: e.choice(5, t) as f32 }
+            }
             EffectKind::BubbleWarp => Fx::Bubble {
                 amount: v(0) * res,
                 size: v(1) * res,
@@ -907,11 +1148,31 @@ impl Fx {
                 amplitude: v(4) * res,
                 phase: (e.value(5, t) * t + e.value(6, t) / 360.0) as f32,
             },
+            EffectKind::DepthMap => {
+                let (near, far) = (v(1) / 100.0, v(2) / 100.0);
+                let (cut, soft) = (v(3) / 100.0, v(4) / 100.0);
+                let c = e.color(6, t);
+                let packed = ((c[0] * 255.0).round() as u32) << 16 | ((c[1] * 255.0).round() as u32) << 8 | (c[2] * 255.0).round() as u32;
+                let (entry, a) = match e.choice(0, t) {
+                    0 => (32, [near, far, 0.0, 0.0]),
+                    1 => (33, [near, far, v(5) / 100.0, packed as f32]),
+                    2 => (34, [near, far, cut, soft]),
+                    _ => (34, [near, far, cut, -soft.max(1e-3)]),
+                };
+                Fx::Depth { entry, a, place: None, video: None }
+            }
             EffectKind::MeshWarp | EffectKind::Liquify => {
                 let g = e.grid.as_ref()?;
                 let amount = (e.value(if e.kind == EffectKind::MeshWarp { 2 } else { 4 }, t) / 100.0) as f32;
-                let offsets = g.at(t).iter().map(|o| [o[0] as f32 * res, o[1] as f32 * res]).collect();
-                Fx::Displace { points: [g.cols as u32 + 1, g.rows as u32 + 1], offsets, amount }
+                let at = g.at(t);
+                // Mesh Warp bends along curves between its few points; Liquify's dense field is used as is
+                let (points, offs) = if e.kind == EffectKind::MeshWarp {
+                    const N: usize = 32;
+                    ([N as u32 + 1; 2], g.smooth(&at, N))
+                } else {
+                    ([g.cols as u32 + 1, g.rows as u32 + 1], at)
+                };
+                Fx::Displace { points, offsets: offs.iter().map(|o| [o[0] as f32, o[1] as f32]).collect(), amount, res, place: None }
             }
             _ => return None,
         })
@@ -1166,6 +1427,14 @@ impl FxGpu {
         self.pass_into(rs, enc, pool, 29, &pool.views[cur], &pool.views[5], frame, [[mode, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4]]);
     }
 
+    /// Depth Map with its depth frame `depth` (the renderer looks the frame up).
+    pub fn apply_depth(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, fx: &Fx, depth: &wgpu::TextureView) -> usize {
+        let Fx::Depth { entry, a, place: Some(pl), .. } = fx else { return cur };
+        let other = 1 - cur;
+        self.pass_views(rs, enc, pool, *entry, &pool.views[cur], depth, other, [*a, [pl.center[0], pl.center[1], pl.axis[0], pl.axis[1]], [pl.size[0], pl.size[1], pl.stretch, 0.0]]);
+        other
+    }
+
     /// Run one effect on the picture in buffer `cur` (0 or 1). Returns the buffer now holding it.
     pub fn apply(&self, rs: &egui_wgpu::RenderState, enc: &mut wgpu::CommandEncoder, pool: &Pool, cur: usize, fx: &Fx) -> usize {
         let other = 1 - cur;
@@ -1193,9 +1462,11 @@ impl FxGpu {
                 }
                 return cur;
             }
-            Fx::Displace { points, offsets, amount } => {
-                // the offsets as a small half-float texture; the sampler blends between points
-                let data: Vec<u16> = offsets.iter().flat_map(|o| [half(o[0] / w), half(o[1] / h), 0, 0]).collect();
+            Fx::Displace { points, offsets, amount, res, place } => {
+                // not placed on a layer: the grid covers the frame, offsets in comp pixels
+                let pl = place.unwrap_or(Placement { center: [w / 2.0, h / 2.0], axis: [*res, 0.0], size: [w / res.max(1e-6), h / res.max(1e-6)], stretch: 1.0 });
+                // the offsets as a small half-float texture in box units; the sampler blends between points
+                let data: Vec<u16> = offsets.iter().flat_map(|o| [half(o[0] / pl.size[0].max(1.0)), half(o[1] / pl.size[1].max(1.0)), 0, 0]).collect();
                 let size = wgpu::Extent3d { width: points[0], height: points[1], depth_or_array_layers: 1 };
                 let tex = rs.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("km_displace"),
@@ -1214,7 +1485,7 @@ impl FxGpu {
                     size,
                 );
                 let view = tex.create_view(&Default::default());
-                self.pass_views(rs, enc, pool, 26, &pool.views[cur], &view, other, [[points[0] as f32, points[1] as f32, *amount, 0.0], [0.0; 4], [0.0; 4]]);
+                self.pass_views(rs, enc, pool, 26, &pool.views[cur], &view, other, [[points[0] as f32, points[1] as f32, *amount, pl.stretch], [pl.center[0], pl.center[1], pl.axis[0], pl.axis[1]], [pl.size[0], pl.size[1], 0.0, 0.0]]);
                 return other;
             }
             Fx::Bloom {
@@ -1264,6 +1535,7 @@ impl FxGpu {
         }
         match *fx {
             Fx::Minimax { .. } | Fx::Bloom { .. } | Fx::Displace { .. } => unreachable!("handled above"),
+            Fx::Depth { .. } => return cur, // needs its depth frame: `apply_depth`
             Fx::DirBlur { dir, length } => {
                 self.pass(
                     rs,
@@ -1487,6 +1759,38 @@ impl FxGpu {
             }
             Fx::Posterize { levels, solarize, blend } => {
                 self.pass(rs, enc, pool, 31, cur, cur, other, [levels, solarize, blend, 0.0], [0.0; 4]);
+                other
+            }
+            Fx::Fill { color, opacity } => {
+                self.pass(rs, enc, pool, 35, cur, cur, other, [color[0], color[1], color[2], opacity], [0.0; 4]);
+                other
+            }
+            Fx::Gradient { from, to, c0, c1, shape, blend } => {
+                let abc = [[from[0] * w, from[1] * h, to[0] * w, to[1] * h], [c0[0], c0[1], c0[2], shape], [c1[0], c1[1], c1[2], blend]];
+                self.pass3(rs, enc, pool, 36, cur, other, abc);
+                other
+            }
+            Fx::Fractal { scale, contrast, brightness, octaves, offset, evolution, turbulent, invert, opacity } => {
+                let abc = [[scale, contrast, brightness, octaves], [offset[0], offset[1], evolution, turbulent], [invert, opacity, 0.0, 0.0]];
+                self.pass3(rs, enc, pool, 37, cur, other, abc);
+                other
+            }
+            Fx::Levels { input, gamma, output } => {
+                self.pass(rs, enc, pool, 38, cur, cur, other, [input[0], input[1], gamma, 0.0], [output[0], output[1], 0.0, 0.0]);
+                other
+            }
+            Fx::Radial { center, amount, zoom } => {
+                self.pass(rs, enc, pool, 39, cur, cur, other, [center[0] * w, center[1] * h, amount, zoom], [0.0; 4]);
+                other
+            }
+            Fx::Outline { color, width, opacity } => {
+                self.pass(rs, enc, pool, 40, cur, cur, other, [width, opacity, 0.0, 0.0], [color[0], color[1], color[2], 0.0]);
+                other
+            }
+            Fx::Shadow { color, opacity, offset, sigma, only } => {
+                self.pass(rs, enc, pool, 41, cur, cur, 2, [offset[0], offset[1], opacity, 0.0], [color[0], color[1], color[2], 0.0]);
+                self.blur(rs, enc, pool, 2, 3, sigma.max(0.0), true, true);
+                self.pass(rs, enc, pool, 42, cur, 2, other, [only, 0.0, 0.0, 0.0], [0.0; 4]);
                 other
             }
             Fx::Bulge { center, radius, amount } => {
