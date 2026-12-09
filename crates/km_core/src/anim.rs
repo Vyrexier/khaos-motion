@@ -19,11 +19,14 @@ pub struct Key {
     pub i: Handle,
     #[serde(default)]
     pub hold: bool,
+    /// being dragged in the timeline right now (a dropped key replaces any key where it lands)
+    #[serde(skip)]
+    pub moving: bool,
 }
 
 impl Key {
     pub fn new(t: f64, v: f64) -> Self {
-        let mut k = Key { t, v, o: Handle { x: 0.0, y: 0.0 }, i: Handle { x: 0.0, y: 0.0 }, hold: false };
+        let mut k = Key { t, v, o: Handle { x: 0.0, y: 0.0 }, i: Handle { x: 0.0, y: 0.0 }, hold: false, moving: false };
         Ease::Linear.apply(&mut k);
         k
     }

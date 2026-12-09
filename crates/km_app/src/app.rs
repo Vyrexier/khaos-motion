@@ -137,8 +137,10 @@ pub struct Doc {
     pub time: f64,
     pub playing: bool,
     pub show_graph: bool,
-    /// AE's U: the selected layers show only their animated properties
-    pub reveal_animated: bool,
+    /// AE's U: these layers are open showing only their animated properties
+    pub revealed: Vec<Uuid>,
+    /// keyframes picked in the timeline: (layer, row, time); they drag and delete together
+    pub key_sel: Vec<(Uuid, usize, f64)>,
     /// the effect last clicked in Properties / Effect Controls / timeline (Delete removes it)
     pub fx_selected: Option<Uuid>,
     /// timeline view: first visible second and visible length (`None` = whole comp)
@@ -206,7 +208,8 @@ impl Doc {
             time: 0.0,
             playing: false,
             show_graph: false,
-            reveal_animated: false,
+            revealed: Vec::new(),
+            key_sel: Vec::new(),
             fx_selected: None,
             view_start: 0.0,
             view_len: None,

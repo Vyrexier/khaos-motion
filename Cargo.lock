@@ -2011,7 +2011,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "km_app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "km_core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "serde",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "km_engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "km_mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "km_core",
  "serde_json",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "km_mobile"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "android_logger",
  "eframe",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "km_setup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "eframe",
  "egui",

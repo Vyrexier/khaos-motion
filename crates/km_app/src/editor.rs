@@ -256,7 +256,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
     let fx_count: usize = doc.project.comp().layers.iter().map(|l| l.effects.len()).sum();
     let fx_count_id = egui::Id::unique("fx_count");
     if ui.data(|d| d.get_temp::<usize>(fx_count_id)).is_some_and(|n| fx_count > n) {
-        doc.reveal_animated = false;
+        // open those layers fully instead
+        for id in std::mem::take(&mut doc.revealed) {
+            ui.data_mut(|d| d.insert_temp(ui.make_persistent_id(("twirl", id)), true));
+        }
     }
     ui.data_mut(|d| d.insert_temp(fx_count_id, fx_count));
     ui.data_mut(|d| d.insert_temp(fx_now_id(), fx_now));
@@ -332,12 +335,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
                     l.effects.len() != n
                 })
             });
-            if !removed {
+            // then keyframes picked in the timeline, then layers
+            if !removed && !delete_picked_keys(doc) {
                 delete_selection(doc);
             }
         }
         if hit(Cmd::RevealAnimated) {
-            doc.reveal_animated = !doc.reveal_animated;
+            toggle_reveal(doc);
         }
         if hit(Cmd::Move3d) {
             doc.gizmo = crate::view3d::GizmoMode::Move;
@@ -4010,6 +4014,135 @@ enum RowKind {
     Group(usize),
 }
 
+/// A timeline keyframe drag: the time grabbed, how far the keys have moved so far, and the motion
+/// path points riding along (layer, their indices).
+type KeyDrag = (f64, f64, Vec<(Uuid, Vec<usize>)>);
+
+fn key_drag_id() -> egui::Id {
+    egui::Id::unique("key_drag")
+}
+
+/// The (layer, row) pairs that have picked keys, each once, with whether the layer has sound.
+fn picked_rows(doc: &Doc, sel: &[(Uuid, usize, f64)]) -> Vec<(Uuid, usize, bool)> {
+    let mut out: Vec<(Uuid, usize, bool)> = Vec::new();
+    for (l, g, _) in sel {
+        if !out.iter().any(|(ol, og, _)| ol == l && og == g)
+            && let Some(layer) = doc.project.comp().layers.iter().find(|x| x.id == *l)
+        {
+            out.push((*l, *g, has_sound(layer, &doc.project.media)));
+        }
+    }
+    out
+}
+
+/// Position rows also move the motion path's points at those times.
+fn moves_path(l: &Layer, sound: bool, g: usize) -> bool {
+    g == 0 || matches!(extra_at(l, sound, g), Some(Extra::Three(0)))
+}
+
+/// Flag the picked keys as moving; returns the motion path points that go with them.
+fn start_key_drag(doc: &mut Doc) -> Vec<(Uuid, Vec<usize>)> {
+    let sel = doc.key_sel.clone();
+    let rows = picked_rows(doc, &sel);
+    let mut spatial: Vec<(Uuid, Vec<usize>)> = Vec::new();
+    for (lid, g, sound) in rows {
+        let times: Vec<f64> = sel.iter().filter(|(l, gg, _)| *l == lid && *gg == g).map(|s| s.2).collect();
+        let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == lid) else { continue };
+        if moves_path(l, sound, g) {
+            let idx: Vec<usize> = l.transform.spatial.iter().enumerate().filter(|(_, sp)| times.iter().any(|t| (sp.t - t).abs() < KEY_EPS)).map(|(i, _)| i).collect();
+            spatial.push((lid, idx));
+        }
+        for p in group_props(l, sound, g) {
+            for k in p.keys.iter_mut().filter(|k| times.iter().any(|t| (k.t - t).abs() < KEY_EPS)) {
+                k.moving = true;
+            }
+        }
+    }
+    spatial
+}
+
+/// Slide every moving key (and its path points) by `step` seconds, keeping the lists in time order.
+fn move_picked_keys(doc: &mut Doc, step: f64, spatial: &[(Uuid, Vec<usize>)]) {
+    for (lid, g, sound) in picked_rows(doc, &doc.key_sel) {
+        let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == lid) else { continue };
+        for p in group_props(l, sound, g) {
+            p.keys.iter_mut().filter(|k| k.moving).for_each(|k| k.t += step);
+            p.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+    }
+    for (lid, idx) in spatial {
+        if let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == *lid) {
+            for &i in idx {
+                if let Some(sp) = l.transform.spatial.get_mut(i) {
+                    sp.t += step;
+                }
+            }
+        }
+    }
+    for s in doc.key_sel.iter_mut() {
+        s.2 += step;
+    }
+}
+
+/// Drop: a moved key replaces a key that was already where it landed (AE), then nothing is moving.
+fn end_key_drag(doc: &mut Doc, spatial: &[(Uuid, Vec<usize>)]) {
+    for (lid, g, sound) in picked_rows(doc, &doc.key_sel) {
+        let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == lid) else { continue };
+        for p in group_props(l, sound, g) {
+            let landed: Vec<f64> = p.keys.iter().filter(|k| k.moving).map(|k| k.t).collect();
+            p.keys.retain(|k| k.moving || !landed.iter().any(|t| (k.t - t).abs() < KEY_EPS));
+            p.keys.iter_mut().for_each(|k| k.moving = false);
+        }
+    }
+    for (lid, idx) in spatial {
+        if let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == *lid) {
+            let landed: Vec<f64> = idx.iter().filter_map(|&i| l.transform.spatial.get(i).map(|sp| sp.t)).collect();
+            let mut i = 0;
+            l.transform.spatial.retain(|sp| {
+                let keep = idx.contains(&i) || !landed.iter().any(|t| (sp.t - t).abs() < KEY_EPS);
+                i += 1;
+                keep
+            });
+            l.transform.spatial.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+    }
+}
+
+/// Delete the keyframes picked in the timeline. Returns false when none were picked.
+fn delete_picked_keys(doc: &mut Doc) -> bool {
+    if doc.key_sel.is_empty() {
+        return false;
+    }
+    let sel = std::mem::take(&mut doc.key_sel);
+    for (lid, g, sound) in picked_rows(doc, &sel) {
+        let times: Vec<f64> = sel.iter().filter(|(l, gg, _)| *l == lid && *gg == g).map(|s| s.2).collect();
+        let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|x| x.id == lid) else { continue };
+        if moves_path(l, sound, g) {
+            l.transform.spatial.retain(|sp| !times.iter().any(|t| (sp.t - t).abs() < KEY_EPS));
+        }
+        for p in group_props(l, sound, g) {
+            p.keys.retain(|k| !times.iter().any(|t| (k.t - t).abs() < KEY_EPS));
+        }
+    }
+    true
+}
+
+/// AE's U: open the selected layers (every layer when none is) on their animated properties;
+/// pressing it again closes them. Stays open when the selection changes.
+fn toggle_reveal(doc: &mut Doc) {
+    let sel = doc.selection();
+    let targets: Vec<Uuid> = if sel.is_empty() { doc.project.comp().layers.iter().map(|l| l.id).collect() } else { sel };
+    if targets.iter().all(|id| doc.revealed.contains(id)) {
+        doc.revealed.retain(|id| !targets.contains(id));
+    } else {
+        for id in targets {
+            if !doc.revealed.contains(&id) {
+                doc.revealed.push(id);
+            }
+        }
+    }
+}
+
 fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached: &[i64], on_disk: &[i64]) {
     let comp = doc.project.comp().clone();
     let full = ui.available_rect_before_wrap();
@@ -4029,7 +4162,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
     let hscroll = hscroll.clamp(0.0, (content_w - cols_w).max(0.0));
     ui.data_mut(|d| d.insert_temp(hscroll_id, hscroll));
     let split = ui.interact(Rect::from_x_y_ranges(cols.max.x - 3.0..=cols.max.x + 3.0, cols.y_range()), ui.make_persistent_id("tl_cols_split"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeColumn);
-    if split.dragged() {
+    if split.dragged_by(egui::PointerButton::Primary) {
         ui.data_mut(|d| d.insert_temp(cols_w_id, cols_w + split.drag_delta().x));
     }
     let lanes = Rect::from_min_max(pos2(cols.max.x + 1.0, head.max.y), full.max);
@@ -4063,12 +4196,14 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         if g.clicked() {
             doc.show_graph = !doc.show_graph;
         }
-        // AE's U: the selected layers show only what is animated
-        let u = icon_button(ui, doc.reveal_animated, "Show only the animated properties of the selected layers (U)", |p, r, c| {
+        // AE's U: open the selected layers on what is animated; again closes them
+        let sel = doc.selection();
+        let u_on = if sel.is_empty() { !doc.revealed.is_empty() } else { sel.iter().all(|id| doc.revealed.contains(id)) };
+        let u = icon_button(ui, u_on, "Open the selected layers (or all) on their animated properties; again closes them (U)", |p, r, c| {
             p.text(r.center(), Align2::CENTER_CENTER, "U", theme::medium(13.0), c);
         });
         if u.clicked() {
-            doc.reveal_animated = !doc.reveal_animated;
+            toggle_reveal(doc);
         }
         let tip = if doc.selection().is_empty() { "Add or remove a comp marker at the playhead (M)" } else { "Add or remove a marker on the selected layers at the playhead (M)" };
         let mk = icon_button(ui, false, tip, |p, r, c| {
@@ -4119,7 +4254,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         rows.push((layer.id, RowKind::Layer));
         let tid = ui.make_persistent_id(("twirl", layer.id));
         let sound = has_sound(layer, &doc.project.media);
-        if doc.reveal_animated && doc.is_selected(layer.id) {
+        if doc.revealed.contains(&layer.id) {
             // U: only the properties that have keyframes (and their effect's header)
             for g in 0..row_count(layer, sound) {
                 let animated = group_props_ref(layer, sound, g).iter().any(|p| p.animated());
@@ -4198,8 +4333,11 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     row_ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 }
                 let tid = ui.make_persistent_id(("twirl", *id));
-                let open = ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
+                let revealed = doc.revealed.contains(id);
+                let open = revealed || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
                 if twirl(&mut row_ui, open).clicked() {
+                    // closing a U-opened layer closes it for good
+                    doc.revealed.retain(|r| r != id);
                     ui.data_mut(|d| d.insert_temp(tid, !open));
                 }
                 let (chip, _) = row_ui.allocate_exact_size(vec2(10.0, ROW), Sense::hover());
@@ -4246,13 +4384,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 } else if nresp.secondary_clicked() && !doc.is_selected(*id) {
                     doc.select_only(Some(*id));
                 }
-                if nresp.drag_started() {
+                if nresp.drag_started_by(egui::PointerButton::Primary) {
                     if !doc.is_selected(*id) {
                         doc.select_only(Some(*id));
                     }
                     ui.data_mut(|d| d.insert_temp(reorder_id, true));
                 }
-                if nresp.drag_stopped() {
+                if nresp.drag_stopped_by(egui::PointerButton::Primary) {
                     reorder_drop = Some(*id);
                 }
                 if nresp.dnd_hover_payload::<km_core::fx::FxItem>().is_some() {
@@ -4277,13 +4415,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     p.add(Shape::line(pts, Stroke::new(1.1, c)));
                 });
                 let whip = row_ui.interact(whip.rect, whip.id.with("whip_drag"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Alias);
-                if whip.drag_started() {
+                if whip.drag_started_by(egui::PointerButton::Primary) {
                     if !doc.is_selected(*id) {
                         doc.select_only(Some(*id));
                     }
                     ui.data_mut(|d| d.insert_temp(whip_id, Some(whip.rect.center())));
                 }
-                if whip.drag_stopped() {
+                if whip.drag_stopped_by(egui::PointerButton::Primary) {
                     whip_drop = Some(*id);
                 }
                 let pn = parent_name.map(|n| if n.chars().count() > 9 { format!("{}…", n.chars().take(8).collect::<String>()) } else { n }).unwrap_or_else(|| "None".into());
@@ -4320,11 +4458,11 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         let thumb_y = track.min.y + (track.height() - thumb_h) * scroll / max_scroll;
         let thumb = Rect::from_x_y_ranges(track.x_range(), thumb_y..=thumb_y + thumb_h);
         let resp = ui.interact(thumb.expand2(vec2(3.0, 0.0)), ui.make_persistent_id("tl_vbar"), Sense::drag());
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let ns = scroll + resp.drag_delta().y * max_scroll / (track.height() - thumb_h).max(1.0);
             ui.data_mut(|d| d.insert_temp(scroll_id, ns.clamp(0.0, max_scroll)));
         }
-        ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged() { TEXT2 } else { Color32::from_white_alpha(40) });
+        ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) { TEXT2 } else { Color32::from_white_alpha(40) });
     }
     if content_w > cols_w + 0.5 {
         let track = Rect::from_x_y_ranges(cols.min.x + 2.0..=cols.max.x - 8.0, cols.max.y - 6.0..=cols.max.y - 2.0);
@@ -4333,11 +4471,11 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         let thumb_x = track.min.x + (track.width() - thumb_w) * hscroll / max_h;
         let thumb = Rect::from_x_y_ranges(thumb_x..=thumb_x + thumb_w, track.y_range());
         let resp = ui.interact(thumb.expand2(vec2(0.0, 3.0)), ui.make_persistent_id("tl_hbar"), Sense::drag());
-        if resp.dragged() {
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let nh = hscroll + resp.drag_delta().x * max_h / (track.width() - thumb_w).max(1.0);
             ui.data_mut(|d| d.insert_temp(hscroll_id, nh.clamp(0.0, max_h)));
         }
-        ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged() { TEXT2 } else { Color32::from_white_alpha(40) });
+        ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged_by(egui::PointerButton::Primary) { TEXT2 } else { Color32::from_white_alpha(40) });
     }
 
     // finish a drag-to-reorder: insertion line while dragging, move on release
@@ -4441,7 +4579,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
     let (ws, we) = comp.work();
     let wresp = ui.interact(work_bar, ui.make_persistent_id("work_area"), Sense::drag());
     let mode_id = ui.make_persistent_id("work_mode");
-    if wresp.drag_started()
+    if wresp.drag_started_by(egui::PointerButton::Primary)
         && let Some(pos) = wresp.interact_pointer_pos()
     {
         let mode = if (pos.x - x_of(ws)).abs() < 8.0 { 1 } else if (pos.x - x_of(we)).abs() < 8.0 { 2 } else { 3 };
@@ -4451,7 +4589,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         let near = (pos.x - x_of(ws)).abs() < 8.0 || (pos.x - x_of(we)).abs() < 8.0;
         ui.ctx().set_cursor_icon(if near { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grab });
     }
-    if wresp.dragged() {
+    if wresp.dragged_by(egui::PointerButton::Primary) {
         let dt = (wresp.drag_delta().x / px_per_s) as f64;
         let mode = ui.data(|d| d.get_temp::<i32>(mode_id)).unwrap_or(3);
         let pos_t = wresp.interact_pointer_pos().map(|p| t_of(p.x)).unwrap_or(ws);
@@ -4543,6 +4681,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         // marquee: drag on empty lane space to select every layer whose bar it touches (Shift adds)
         let marquee = ui.interact(body, ui.make_persistent_id("lane_marquee"), Sense::drag());
         let mut bars: Vec<(Uuid, Rect)> = Vec::new();
+        let mut key_spots: Vec<(Uuid, usize, f64, Pos2)> = Vec::new();
         for (i, (id, kind)) in rows.iter().enumerate() {
             let r = Rect::from_min_size(pos2(body.min.x, row_top(i)), vec2(body.width(), ROW));
             if r.max.y <= body.min.y || r.min.y > body.max.y {
@@ -4563,10 +4702,10 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     let grip = |x: f32| Rect::from_center_size(pos2(x, bar.center().y), vec2(8.0, bar.height())).intersect(shown);
                     let trims = [(true, ui.interact(grip(bar.min.x), ui.make_persistent_id(("trim_in", *id)), Sense::drag())), (false, ui.interact(grip(bar.max.x), ui.make_persistent_id(("trim_out", *id)), Sense::drag()))];
                     for (is_in, tr) in &trims {
-                        if tr.hovered() || tr.dragged() {
+                        if tr.hovered() || tr.dragged_by(egui::PointerButton::Primary) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
-                        if tr.dragged()
+                        if tr.dragged_by(egui::PointerButton::Primary)
                             && let Some(pos) = tr.interact_pointer_pos()
                         {
                             let fr = 1.0 / comp.fps;
@@ -4596,22 +4735,22 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                             }
                         }
                     }
-                    let trimming = trims.iter().any(|(_, tr)| tr.dragged() || tr.hovered());
+                    let trimming = trims.iter().any(|(_, tr)| tr.dragged_by(egui::PointerButton::Primary) || tr.hovered());
                     let mods = ui.input(|i| i.modifiers);
                     if row_resp.clicked() || bar_resp.clicked() {
                         doc.click_select(*id, mods);
-                    } else if bar_resp.drag_started() && !doc.is_selected(*id) {
+                    } else if bar_resp.drag_started_by(egui::PointerButton::Primary) && !doc.is_selected(*id) {
                         // Ctrl while dragging means snap, not add-to-selection
                         doc.click_select(*id, if mods.command { egui::Modifiers::NONE } else { mods });
                     } else if (row_resp.secondary_clicked() || bar_resp.secondary_clicked()) && !doc.is_selected(*id) {
                         doc.select_only(Some(*id));
                     }
                     let origin_id = ui.make_persistent_id(("lane_drag", *id));
-                    if bar_resp.drag_started() {
+                    if bar_resp.drag_started_by(egui::PointerButton::Primary) {
                         ui.data_mut(|d| d.insert_temp(origin_id, (layer.start, 0.0f32)));
                     }
-                    if bar_resp.hovered() || bar_resp.dragged() {
-                        ui.ctx().set_cursor_icon(if bar_resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                    if bar_resp.hovered() || bar_resp.dragged_by(egui::PointerButton::Primary) {
+                        ui.ctx().set_cursor_icon(if bar_resp.dragged_by(egui::PointerButton::Primary) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                     }
                     if bar_resp.dragged_by(egui::PointerButton::Primary)
                         && !trimming
@@ -4689,54 +4828,72 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                         Some(Extra::MaskHeader(m)) => layer.masks.get(m).map(|mk| mk.path_keys.iter().map(|k| k.t).collect()).unwrap_or_default(),
                         _ => group_key_times(group_props_ref(layer, sound, *g)),
                     };
-                    let fr = 1.0 / comp.fps;
+                    let key_dragging = ui.data(|d| d.get_temp::<Option<KeyDrag>>(key_drag_id())).flatten().is_some();
                     for (k, &kt) in times.iter().enumerate() {
                         // drag a keyframe along the row (all values of the row's keys at that time move together),
                         // never past its neighbours; click jumps the playhead to it
                         let at = pos2(x_of(kt), r.center().y);
                         let kr = ui.interact(Rect::from_center_size(at, vec2(11.0, 11.0)).intersect(shown), ui.make_persistent_id(("lane_key", *id, *g, k)), Sense::click_and_drag());
-                        if kr.hovered() || kr.dragged() {
+                        if kr.hovered() || key_dragging {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
-                        if kr.clicked() {
+                        key_spots.push((*id, *g, kt, at));
+                        let picked = doc.key_sel.iter().any(|(l, gg, tt)| l == id && gg == g && (tt - kt).abs() < KEY_EPS);
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        // click picks the key (Shift adds or removes) and jumps to it; dragging a
+                        // picked key moves every picked key, past neighbours too
+                        if kr.clicked_by(egui::PointerButton::Primary) {
+                            if shift {
+                                if picked {
+                                    doc.key_sel.retain(|(l, gg, tt)| !(l == id && gg == g && (tt - kt).abs() < KEY_EPS));
+                                } else {
+                                    doc.key_sel.push((*id, *g, kt));
+                                }
+                            } else {
+                                doc.key_sel = vec![(*id, *g, kt)];
+                            }
                             jump = Some(kt);
                         }
-                        if kr.dragged()
-                            && let Some(pos) = kr.interact_pointer_pos()
-                        {
-                            let lo = if k > 0 { times[k - 1] + fr } else { f64::MIN };
-                            let hi = times.get(k + 1).map(|n| n - fr).unwrap_or(f64::MAX);
-                            let mut to = comp.snap(t_of(pos.x));
-                            if ui.input(|i| i.modifiers.command)
-                                && let Some(d) = snap_delta(&[to], &snap_targets(&comp, Some(doc.time), &[]).into_iter().filter(|c| (c - kt).abs() > 1e-6).collect::<Vec<_>>(), (10.0 / px_per_s as f64).max(1.5 / comp.fps))
-                            {
-                                to += d;
-                                ui.data_mut(|dd| dd.insert_temp(ui.make_persistent_id("snap_line"), Some(to)));
-                            }
-                            let to = to.clamp(lo, hi.max(lo));
-                            if (to - kt).abs() > 1e-9
-                                && let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == *id)
-                            {
-                                // a position key keeps its motion-path curve when it moves in time
-                                if *g == 0 || matches!(extra_at(l, sound, *g), Some(Extra::Three(0))) {
-                                    for sp in l.transform.spatial.iter_mut().filter(|sp| (sp.t - kt).abs() < KEY_EPS) {
-                                        sp.t = to;
-                                    }
+                        if kr.drag_started_by(egui::PointerButton::Primary) {
+                            if !picked {
+                                if !shift {
+                                    doc.key_sel.clear();
                                 }
-                                for p in group_props(l, sound, *g) {
-                                    for key in p.keys.iter_mut().filter(|key| (key.t - kt).abs() < KEY_EPS) {
-                                        key.t = to;
-                                    }
-                                }
+                                doc.key_sel.push((*id, *g, kt));
                             }
+                            let spatial = start_key_drag(doc);
+                            ui.data_mut(|d| d.insert_temp(key_drag_id(), Some((kt, 0.0f64, spatial))));
                         }
+                        let picked = picked || doc.key_sel.iter().any(|(l, gg, tt)| l == id && gg == g && (tt - kt).abs() < KEY_EPS);
                         let on = (kt - doc.time).abs() < 0.5 / comp.fps;
-                        let fill = if on || kr.dragged() { widgets::hot_color() } else if kr.hovered() { Color32::WHITE } else { Color32::from_rgb(0xB4, 0xB4, 0xB8) };
+                        let fill = if picked { widgets::hot_color() } else if on { Color32::from_rgb(0xE6, 0xE6, 0xEA) } else if kr.hovered() { Color32::WHITE } else { Color32::from_rgb(0xB4, 0xB4, 0xB8) };
                         diamond(lp, at, 4.5, fill, Stroke::new(1.0, DEEP));
                     }
                 }
             }
             lp.hline(r.x_range(), r.max.y, Stroke::new(1.0, Color32::from_white_alpha(5)));
+        }
+        // picked keyframes follow the mouse while it is held; on release they replace any key where they land
+        if let Some(Some((anchor, last, spatial))) = ui.data(|d| d.get_temp::<Option<KeyDrag>>(key_drag_id())) {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let mut to = comp.snap(t_of(pos.x));
+                    if ui.input(|i| i.modifiers.command)
+                        && let Some(d) = snap_delta(&[to], &snap_targets(&comp, Some(doc.time), &[]).into_iter().filter(|c| (c - anchor).abs() > 1e-6).collect::<Vec<_>>(), (10.0 / px_per_s as f64).max(1.5 / comp.fps))
+                    {
+                        to += d;
+                        ui.data_mut(|dd| dd.insert_temp(ui.make_persistent_id("snap_line"), Some(to)));
+                    }
+                    let step = (to - anchor) - last;
+                    if step.abs() > 1e-9 {
+                        move_picked_keys(doc, step, &spatial);
+                        ui.data_mut(|d| d.insert_temp(key_drag_id(), Some((anchor, last + step, spatial.clone()))));
+                    }
+                }
+            } else {
+                end_key_drag(doc, &spatial);
+                ui.data_mut(|d| d.insert_temp::<Option<KeyDrag>>(key_drag_id(), None));
+            }
         }
         // the line a Ctrl drag snapped to, while the drag lasts
         let sid = ui.make_persistent_id("snap_line");
@@ -4747,12 +4904,23 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 ui.data_mut(|d| d.insert_temp::<Option<f64>>(sid, None));
             }
         }
-        if marquee.dragged()
+        if marquee.clicked() {
+            doc.key_sel.clear();
+        }
+        if marquee.dragged_by(egui::PointerButton::Primary)
             && let (Some(a), Some(b)) = (ui.input(|i| i.pointer.press_origin()), marquee.interact_pointer_pos())
         {
             let area = Rect::from_two_pos(a, b);
             bp.rect(area, 0.0, BRAND_LINE.gamma_multiply(0.12), Stroke::new(1.0, BRAND_LINE), StrokeKind::Inside);
             let hit: Vec<Uuid> = bars.iter().filter(|(_, br)| br.intersects(area)).map(|(id, _)| *id).collect();
+            // keyframes inside the box are picked too (Shift adds)
+            let mut keys: Vec<(Uuid, usize, f64)> = if ui.input(|i| i.modifiers.shift) { doc.key_sel.clone() } else { Vec::new() };
+            for (lid, g, kt, _) in key_spots.iter().filter(|(_, _, _, p)| area.contains(*p)) {
+                if !keys.iter().any(|(l, gg, tt)| l == lid && gg == g && (tt - kt).abs() < KEY_EPS) {
+                    keys.push((*lid, *g, *kt));
+                }
+            }
+            doc.key_sel = keys;
             let mut sel = if ui.input(|i| i.modifiers.shift) { doc.selection() } else { Vec::new() };
             sel.extend(hit.into_iter().filter(|h| !sel.contains(h)).collect::<Vec<_>>());
             doc.select_only(sel.first().copied());
@@ -4915,7 +5083,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
 
     let resp = ui.interact(body.with_min_y(body.min.y + 10.0), ui.make_persistent_id("graph"), Sense::click_and_drag()); // top strip: marker clicks
     let drag_id = ui.make_persistent_id("graph_drag");
-    if (resp.drag_started() || resp.clicked())
+    if (resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked())
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let hit = targets.iter().filter(|(_, tp)| tp.distance(pos) < 9.0).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos))).map(|t| t.0);
@@ -4931,7 +5099,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
             _ => {}
         }
     }
-    if resp.dragged()
+    if resp.dragged_by(egui::PointerButton::Primary)
         && let Some(Some(target)) = ui.data(|dd| dd.get_temp::<Option<GraphDrag>>(drag_id))
         && let Some(pos) = resp.interact_pointer_pos()
     {
@@ -4960,6 +5128,39 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
             }
         }
     }
+
+    // right-click a key: its ease, or delete it
+    if resp.secondary_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let hit = targets.iter().filter(|(tg, tp)| matches!(tg, GraphDrag::Key(..)) && tp.distance(pos) < 9.0).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos))).map(|t| t.0);
+        let pick = match hit {
+            Some(GraphDrag::Key(d, i)) => Some((d, i)),
+            _ => None,
+        };
+        ui.data_mut(|dd| dd.insert_temp(sel_id, pick));
+    }
+    let picked: Option<(usize, usize)> = ui.data(|dd| dd.get_temp::<Option<(usize, usize)>>(sel_id)).flatten().filter(|(d, i)| props.get(*d).is_some_and(|p| *i < p.keys.len()));
+    resp.context_menu(|ui| {
+        if picked.is_none() {
+            ui.label(RichText::new("Every key of this property").font(theme::body(11.0)).color(MUTED));
+        }
+        for (name, ease) in [("Linear", Ease::Linear), ("Easy ease", Ease::Easy), ("Ease in", Ease::EaseIn), ("Ease out", Ease::EaseOut), ("Hold", Ease::Hold)] {
+            let b = if ease == Ease::Easy { egui::Button::new(name).shortcut_text(crate::keys::label(crate::keys::Cmd::EasyEase)) } else { egui::Button::new(name) };
+            if ui.add(b).clicked() {
+                apply_ease(&mut props, picked, ease);
+                ui.close();
+            }
+        }
+        if let Some((d, i)) = picked {
+            ui.separator();
+            if ui.add(egui::Button::new("Delete key").shortcut_text(crate::keys::label(crate::keys::Cmd::Delete))).clicked() {
+                props[d].keys.remove(i);
+                ui.data_mut(|dd| dd.insert_temp::<Option<(usize, usize)>>(sel_id, None));
+                ui.close();
+            }
+        }
+    });
 
     // bottom toolbar, centered like AE's graph editor tools
     painter.rect_filled(tools, 0.0, PANEL);
