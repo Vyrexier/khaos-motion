@@ -142,6 +142,10 @@ summary::-webkit-details-marker { display: none }
 summary::after { content: "+"; font-family: var(--mono); color: var(--t3) }
 details[open] summary::after { content: "−" }
 summary:hover { color: var(--t1) }
+.faq details + details { margin-top: 8px }
+.faq .a { padding: 0 24px 20px; color: var(--t2); font-size: 15px; max-width: 64ch }
+.faq .a p + p { margin-top: 8px }
+.credits { margin-top: 0 }
 #notes { padding: 0 24px 20px; color: var(--t2); font-size: 15px }
 #notes h4 { font-weight: 500; color: var(--t1); font-size: 15px; margin: 16px 0 6px }
 #notes ul { padding-left: 18px }
@@ -182,6 +186,7 @@ footer a:hover { color: var(--t1) }
       <li><a href="#graph">Value graph</a></li>
       <li><a href="#features">Features</a></li>
       <li><a href="#download">Download</a></li>
+      <li><a href="#faq">FAQ</a></li>
       <li><a href="https://github.com/Vyrexier/khaos-motion">Source</a></li>
     </ul>
     <a class="btn btn-primary btn-sm" href="#download">Download</a>
@@ -314,8 +319,12 @@ footer a:hover { color: var(--t1) }
         </ul>
       </div>
       <div class="spec-row">
-        <h3>AI<span class="mono">MCP</span></h3>
+        <h3>AI<span class="mono">on your PC · MCP</span></h3>
         <ul>
+          <li>Depth Map: AI depth of a video for fog by distance, or text behind a person</li>
+          <li>AI frames: RIFE draws the in-between frames for smooth slow motion</li>
+          <li>Runs on your computer, on any graphics card. Your video is never uploaded</li>
+          <li>The models download once, the first time you use them. No extra cost</li>
           <li>Let an AI assistant edit for you through MCP</li>
           <li>Add layers, effects and keyframes, render and export</li>
         </ul>
@@ -372,14 +381,72 @@ footer a:hover { color: var(--t1) }
   </div>
 </section>
 
+<section id="faq">
+  <div class="wrap dl">
+    <div>
+      <div class="marker mono"><i></i>0:00:04:00 &nbsp;FAQ</div>
+      <h2>Questions</h2>
+      <p class="sub">Something else? <a href="https://github.com/Vyrexier/khaos-motion/issues" style="color:var(--blue-ink)">Ask on GitHub</a></p>
+    </div>
+    <div class="faq">
+      <details>
+        <summary><span>Windows says "Unknown publisher". Is it safe?</span></summary>
+        <div class="a"><p>Yes. The app isn't signed with a paid code-signing certificate, so Windows doesn't know who made it. The source code is public on GitHub. Click <kbd>More info</kbd> then <kbd>Run anyway</kbd>.</p></div>
+      </details>
+      <details>
+        <summary><span>Can I use what I make for paid work or monetized videos?</span></summary>
+        <div class="a"><p>Yes. Videos, images and sounds you make are yours, commercial work included, and you don't need to credit Khaos Motion. The AI models it uses are licensed for commercial use too (MIT and Apache-2.0).</p></div>
+      </details>
+      <details>
+        <summary><span>What graphics card do I need?</span></summary>
+        <div class="a"><p>Any card that runs Direct3D 12: NVIDIA, AMD or Intel, including the graphics built into most processors from the last several years.</p><p>The AI features run on the same card. Without one they fall back to the processor, which is a lot slower.</p></div>
+      </details>
+      <details>
+        <summary><span>How do the AI features work?</span></summary>
+        <div class="a"><p>The first time you use Depth Map or AI frames, Khaos Motion asks to download the model (about 60 MB for depth, 23 MB for frames). After that it works offline.</p><p>Everything runs on your computer and your video is never uploaded. It works through the whole clip once, in the background, and keeps the result, so a long clip can take a few minutes.</p></div>
+      </details>
+      <details>
+        <summary><span>How do I update?</span></summary>
+        <div class="a"><p>Open Khaos Motion from its shortcut. The setup checks for a new version and offers <b>Update</b> or keeping the one you have. The portable zip doesn't update itself: download the new zip.</p><p>Updates don't touch your projects. They stay where you saved them, as <span class="mono">.kmo</span> files.</p></div>
+      </details>
+      <details>
+        <summary><span>Is there a Mac, Linux or phone version?</span></summary>
+        <div class="a"><p>Windows only for now. An Android version is in the works.</p></div>
+      </details>
+      <details>
+        <summary><span>Is it really free?</span></summary>
+        <div class="a"><p>Yes: no account, no watermark, no Pro tier. It's open source under GPL-3.0. If it saves you a subscription, you can support development below.</p></div>
+      </details>
+    </div>
+  </div>
+</section>
+
 <section>
   <div class="wrap support">
     <div>
-      <div class="marker mono"><i></i>0:00:04:00 &nbsp;Support</div>
+      <div class="marker mono"><i></i>0:00:05:00 &nbsp;Support</div>
       <h2>Free forever, kept alive by you</h2>
       <p class="sub">No Pro tier, no locked features. If Khaos Motion saves you a subscription, chip in so it keeps getting better.</p>
     </div>
     <a class="btn btn-primary" href="https://ezdn.app/kaicode">Support development</a>
+  </div>
+</section>
+
+<section id="credits">
+  <div class="wrap dl">
+    <div>
+      <div class="marker mono"><i></i>0:00:06:00 &nbsp;Credits</div>
+      <h2>Built on open work</h2>
+      <p class="sub">Khaos Motion stands on these projects. Thank you to their authors.</p>
+    </div>
+    <dl class="req credits">
+      <dt class="mono">FFmpeg</dt><dd>Video and sound in and out. LGPL build, shipped with the app with its license</dd>
+      <dt class="mono">RIFE 4.25</dt><dd>AI frames. <a href="https://github.com/hzwer/Practical-RIFE" style="color:var(--blue-ink)">Practical-RIFE</a> by hzwer, MIT. Exported to ONNX for Khaos Motion</dd>
+      <dt class="mono">Video Depth Anything</dt><dd>Depth Map. Small model by ByteDance, Apache-2.0. ONNX conversion by TheoreticallyTim</dd>
+      <dt class="mono">ONNX Runtime</dt><dd>Runs the AI models. Microsoft, MIT, through the <span class="mono">ort</span> crate. DirectML by Microsoft for the graphics card</dd>
+      <dt class="mono">egui · wgpu</dt><dd>Interface and GPU drawing, MIT / Apache-2.0</dd>
+      <dt class="mono">Fonts</dt><dd>Bricolage Grotesque, Geist Mono and Noto Sans Thai, SIL Open Font License</dd>
+    </dl>
   </div>
 </section>
 
