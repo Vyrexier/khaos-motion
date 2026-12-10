@@ -85,6 +85,21 @@ pub struct ParamDef {
     pub ui: ParamUi,
 }
 
+impl ParamDef {
+    /// Whether `max` is a wall. For open-ended amounts (blur, size, distance, strength …) it only
+    /// ends the useful drag range, and typed or dragged values past it keep working (AE sliders).
+    /// Choices, colors, shares of a whole (0..100 %), counts, 0..255 levels and angle of view stay
+    /// inside; signed strengths (-100..100 %: Lens, Bulge, Warp …) don't. Sound effects are kept in
+    /// range by `Effect::value`.
+    pub fn capped(&self) -> bool {
+        !matches!(self.ui, ParamUi::Number)
+            || (self.unit == "%" && self.min >= 0.0 && self.max <= 100.0 && !matches!(self.name, "Zoom" | "Amount"))
+            || (self.decimals == 0 && self.max <= 64.0)
+            || self.max == 255.0
+            || self.name == "Field of view"
+    }
+}
+
 const fn num(name: &'static str, default: f64, min: f64, max: f64, speed: f64, decimals: usize, unit: &'static str) -> ParamDef {
     ParamDef { name, default, min, max, speed, decimals, unit, ui: ParamUi::Number }
 }
@@ -1010,11 +1025,12 @@ impl Effect {
         }
     }
 
-    /// Value of param `i` at `t` (first prop of a color), clamped to its range.
+    /// Value of param `i` at `t` (first prop of a color), kept above its min and, when
+    /// `capped` (or a sound effect), below its max.
     pub fn value(&self, i: usize, t: f64) -> f64 {
         let def = &self.kind.params()[i];
         let v = self.params.get(slots(self.kind, i).start).map(|p| p.value_at(t)).unwrap_or(def.default);
-        v.clamp(def.min, def.max)
+        if def.capped() || self.kind.is_audio() { v.clamp(def.min, def.max) } else { v.max(def.min) }
     }
 
     /// A color param at `t` as 0..1 rgb.
@@ -1349,6 +1365,28 @@ pub fn sample_times(effects: &[Effect], t: f64, fps: f64) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_ended_values_go_past_the_slider() {
+        let param = |k: EffectKind, name: &str| *k.params().iter().find(|d| d.name == name).unwrap();
+        assert!(!param(EffectKind::Blur, "Blurriness").capped());
+        assert!(!param(EffectKind::RadialBlur, "Amount").capped());
+        assert!(!param(EffectKind::Glow, "Radius").capped());
+        assert!(param(EffectKind::Fill, "Opacity").capped());
+        assert!(param(EffectKind::Levels, "Input white").capped());
+        assert!(param(EffectKind::MotionBlur, "Samples").capped());
+        assert!(param(EffectKind::TimeEcho, "Number of echoes").capped());
+        assert!(param(EffectKind::Optics, "Field of view").capped());
+        for (k, name) in [(EffectKind::Lens, "Distortion"), (EffectKind::Bulge, "Amount"), (EffectKind::Warp, "Bend"), (EffectKind::ZoomBlur, "Amount"), (EffectKind::Shake, "Rotation"), (EffectKind::Shake, "Zoom")] {
+            assert!(!param(k, name).capped(), "{name}");
+        }
+        assert!(param(EffectKind::Shake, "Twitch").capped());
+        let mut e = Effect::new(EffectKind::Blur);
+        e.params[0] = crate::anim::Prop::new(2000.0);
+        assert_eq!(e.value(0, 0.0), 2000.0);
+        e.params[0] = crate::anim::Prop::new(-5.0);
+        assert_eq!(e.value(0, 0.0), 0.0);
+    }
 
     #[test]
     fn menu_lists_every_effect_once_with_categories_together() {

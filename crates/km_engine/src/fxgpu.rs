@@ -60,7 +60,7 @@ fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
 // a = (dir x, dir y, sigma px, 0)
 @fragment fn blur(i: V) -> @location(0) vec4<f32> {
     let sigma = max(p.a.z, 0.001);
-    let reach = min(3.0 * sigma, 600.0);
+    let reach = 3.0 * sigma;
     let step = max(reach / 32.0, 1.0);
     let d = p.a.xy * p.px.zw;
     var sum = vec4<f32>(0.0);
@@ -76,20 +76,28 @@ fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
     return sum / wsum;
 }
 
+// How many samples a streak `len` pixels long needs: one per 1.5 px, so long blurs stay smooth.
+// shortcut: at most 256, past ~380 px the gaps show as fine grain (jit) instead of copies
+fn steps(len: f32) -> i32 { return i32(clamp(ceil(abs(len) / 1.5), 8.0, 256.0)); }
+// per-pixel offset in -0.5..0.5 so the samples of neighbouring pixels interleave
+fn jit(uv: vec2<f32>) -> f32 { return fract(sin(dot(uv * p.px.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5; }
+
 // a = (center u, center v, amount 0..1, mode 0 centered / 1 in / 2 out)
 @fragment fn zoom(i: V) -> @location(0) vec4<f32> {
     let c = p.a.xy;
     // centered spreads the samples both sides of 1, so the picture keeps its size
     var s0 = 1.0;
-    var s1 = 1.0 - p.a.z;
-    if (p.a.w < 0.5) { s0 = 1.0 + p.a.z * 0.5; s1 = 1.0 - p.a.z * 0.5; }
+    var s1 = shrink(p.a.z);
+    if (p.a.w < 0.5) { s0 = 1.0 + p.a.z * 0.5; s1 = shrink(p.a.z * 0.5); }
     if (p.a.w > 1.5) { s1 = 1.0 + p.a.z; }
     var sum = vec4<f32>(0.0);
-    for (var k = 0; k < 48; k++) {
-        let s = mix(s0, s1, f32(k) / 47.0);
+    let n = steps((s0 - s1) * length((i.uv - c) * p.px.xy));
+    let j = jit(i.uv);
+    for (var k = 0; k < n; k++) {
+        let s = mix(s0, s1, (f32(k) + 0.5 + j) / f32(n));
         sum += at(c + (i.uv - c) * s) * inside(c + (i.uv - c) * s);
     }
-    return sum / 48.0;
+    return sum / f32(n);
 }
 
 // a = (amount, 0, 0, 0)
@@ -208,24 +216,32 @@ fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
     return at(px * p.px.zw);
 }
 
-// a = (center u, center v, radius px, amount -1..1)
+// 1 - x, but past 0.9 it eases toward 0 instead of crossing it (which flipped the picture), so
+// amounts past 100 % keep getting stronger; same value and slope at 0.9
+fn shrink(x: f32) -> f32 {
+    return select(1.0 - x, 0.1 * exp((0.9 - x) * 10.0), x > 0.9);
+}
+
+// a = (center u, center v, radius px, amount: -1 pinch .. 1 swell, more past 1)
 @fragment fn bulge(i: V) -> @location(0) vec4<f32> {
     let d = (i.uv - p.a.xy) * p.px.xy;
     let r = length(d) / max(p.a.z, 1.0);
     if (r >= 1.0) { return at(i.uv); }
     // inside the radius: read closer to the center (swell) or farther (pinch), smooth at the rim
-    let k = 1.0 - p.a.w * (1.0 - r) * (1.0 - r);
+    let k = shrink(p.a.w * (1.0 - r) * (1.0 - r));
     return edge(p.a.xy + d * k * p.px.zw, 0.0);
 }
 // a = (dir x, dir y, length px, 0)
 @fragment fn dblur(i: V) -> @location(0) vec4<f32> {
     let d = p.a.xy * p.px.zw * p.a.z;
     var sum = vec4<f32>(0.0);
-    for (var k = 0; k < 48; k++) {
-        let q = i.uv + d * (f32(k) / 47.0 - 0.5);
+    let n = steps(p.a.z);
+    let j = jit(i.uv);
+    for (var k = 0; k < n; k++) {
+        let q = i.uv + d * ((f32(k) + 0.5 + j) / f32(n) - 0.5);
         sum += at(q) * inside(q);
     }
-    return sum / 48.0;
+    return sum / f32(n);
 }
 
 // a = (dir x, dir y, radius px, 0 max / 1 min)
@@ -524,9 +540,10 @@ fn to_gam(v: vec3<f32>) -> vec3<f32> { return pow(clamp(v, vec3<f32>(0.0), vec3<
     let px = i.uv * p.px.xy;
     let d = px - p.a.xy;
     var sum = vec4<f32>(0.0);
-    let n = 96;
-    // a per-pixel jitter hides the steps between samples on long blurs
-    let j = fract(sin(dot(px, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    var len = p.a.z / 100.0 * length(d);
+    if (p.a.w < 0.5) { len = radians(p.a.z) * length(d); }
+    let n = steps(len);
+    let j = jit(i.uv);
     for (var k = 0; k < n; k++) {
         let f = (f32(k) + j) / f32(n) - 0.5 + 0.5 / f32(n);
         var q = px;
@@ -959,7 +976,7 @@ impl Fx {
                 let dir = e.choice(1, t);
                 Fx::Blur { sigma: v(0) * res / 2.0, h: dir != 2, v: dir != 1 }
             }
-            EffectKind::ZoomBlur => Fx::Zoom { center: [v(1) / 100.0, v(2) / 100.0], amount: (v(0) / 100.0).clamp(0.0, 0.95), mode: e.choice(3, t) as f32 },
+            EffectKind::ZoomBlur => Fx::Zoom { center: [v(1) / 100.0, v(2) / 100.0], amount: v(0) / 100.0, mode: e.choice(3, t) as f32 },
             EffectKind::Sharpen => Fx::Sharpen(v(0) / 100.0),
             EffectKind::Glow => Fx::Glow { threshold: v(0) / 100.0, sigma: v(1) * res / 2.0, intensity: v(2), tint: e.color(3, t).map(lin) },
             EffectKind::Color => Fx::Grade { a: [v(0), v(1), v(2), v(6)], b: [v(3), v(4), v(5).to_radians(), 0.0] },
@@ -996,7 +1013,7 @@ impl Fx {
             EffectKind::Bulge => Fx::Bulge {
                 center: [v(2) / 100.0, v(3) / 100.0],
                 radius: v(1) * res,
-                amount: (v(0) / 100.0).clamp(-1.0, 0.95),
+                amount: v(0) / 100.0,
             },
             EffectKind::DirectionalBlur => Fx::DirBlur {
                 dir: ae_dir(v(0)),
@@ -1390,9 +1407,13 @@ impl FxGpu {
         if sigma < 0.05 {
             return;
         }
-        // separable: horizontal into tmp, vertical back (a one-direction blur copies back unchanged)
-        self.pass(rs, enc, pool, 0, buf, buf, tmp, [if h { 1.0 } else { 0.0 }, 0.0, sigma, 0.0], [0.0; 4]);
-        self.pass(rs, enc, pool, 0, tmp, tmp, buf, [0.0, if v { 1.0 } else { 0.0 }, if v { sigma } else { 0.001 }, 0.0], [0.0; 4]);
+        // separable: horizontal into tmp, vertical back (a one-direction blur copies back unchanged).
+        // A pass takes 65 taps, so a wide one skips pixels; blurs add up (σ² + σ² …), so big ones
+        // run as a chain where each pass is at most 8× what is already blurred and the taps never skip detail.
+        for s in blur_chain(sigma) {
+            self.pass(rs, enc, pool, 0, buf, buf, tmp, [if h { 1.0 } else { 0.0 }, 0.0, s, 0.0], [0.0; 4]);
+            self.pass(rs, enc, pool, 0, tmp, tmp, buf, [0.0, if v { 1.0 } else { 0.0 }, if v { s } else { 0.001 }, 0.0], [0.0; 4]);
+        }
     }
 
     /// Cut the picture in buffer `cur` with a mask coverage texture. Returns the buffer now holding it.
@@ -1799,5 +1820,31 @@ impl FxGpu {
                 other
             }
         }
+    }
+}
+
+/// The pass sizes that add up to a Gaussian blur of `sigma`: one pass up to 10 px, then each next
+/// pass at most 8× the blur so far (its tap spacing, 3σ/32, stays under what is already smooth).
+fn blur_chain(sigma: f32) -> Vec<f32> {
+    let (mut done, mut out) = (0.0f32, Vec::new());
+    while sigma * sigma - done * done > 0.01 {
+        let s = (sigma * sigma - done * done).sqrt().min(10.0f32.max(done * 8.0));
+        out.push(s);
+        done = (done * done + s * s).sqrt();
+    }
+    out
+}
+
+#[cfg(test)]
+mod chain_tests {
+    #[test]
+    fn blur_chain_adds_up() {
+        for sigma in [0.5f32, 10.0, 30.0, 200.0, 2000.0] {
+            let c = super::blur_chain(sigma);
+            let total = c.iter().map(|s| s * s).sum::<f32>().sqrt();
+            assert!((total - sigma).abs() < 0.05 * sigma.max(1.0), "{sigma}: {c:?}");
+            assert!(c.len() <= 5, "{sigma}: {c:?}");
+        }
+        assert_eq!(super::blur_chain(8.0).len(), 1);
     }
 }

@@ -258,7 +258,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
     if ui.data(|d| d.get_temp::<usize>(fx_count_id)).is_some_and(|n| fx_count > n) {
         // open those layers fully instead
         for id in std::mem::take(&mut doc.revealed) {
-            ui.data_mut(|d| d.insert_temp(ui.make_persistent_id(("twirl", id)), true));
+            ui.data_mut(|d| d.insert_temp(twirl_id(id), true));
         }
     }
     ui.data_mut(|d| d.insert_temp(fx_count_id, fx_count));
@@ -341,7 +341,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
             }
         }
         if hit(Cmd::RevealAnimated) {
-            toggle_reveal(doc);
+            toggle_reveal(ui.ctx(), doc);
         }
         // Enter renames the selected layer (AE), unless typing somewhere or drawing with the Pen
         let renaming = ui.data(|d| d.get_temp::<Option<(Uuid, String)>>(rename_id())).flatten().is_some();
@@ -4188,13 +4188,20 @@ fn delete_picked_keys(doc: &mut Doc) -> bool {
     true
 }
 
-/// AE's U: open the selected layers (every layer when none is) on their animated properties;
-/// pressing it again closes them. Stays open when the selection changes.
-fn toggle_reveal(doc: &mut Doc) {
+/// A layer's twirl (open in the timeline); global so U can open and close it from anywhere.
+fn twirl_id(id: Uuid) -> egui::Id {
+    egui::Id::unique(("twirl", id))
+}
+
+/// U: open the selected layers (every layer when none is); pressing it again closes them fully.
+/// Layers with keyframes open on what is animated (AE's U), the rest show everything.
+fn toggle_reveal(ctx: &egui::Context, doc: &mut Doc) {
     let sel = doc.selection();
     let targets: Vec<Uuid> = if sel.is_empty() { doc.project.comp().layers.iter().map(|l| l.id).collect() } else { sel };
-    if targets.iter().all(|id| doc.revealed.contains(id)) {
+    let open = |id: &Uuid| doc.revealed.contains(id) || ctx.data(|d| d.get_temp::<bool>(twirl_id(*id))).unwrap_or(false);
+    if targets.iter().all(open) {
         doc.revealed.retain(|id| !targets.contains(id));
+        ctx.data_mut(|d| targets.iter().for_each(|id| { d.insert_temp(twirl_id(*id), false); }));
     } else {
         for id in targets {
             if !doc.revealed.contains(&id) {
@@ -4259,12 +4266,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         }
         // AE's U: open the selected layers on what is animated; again closes them
         let sel = doc.selection();
-        let u_on = if sel.is_empty() { !doc.revealed.is_empty() } else { sel.iter().all(|id| doc.revealed.contains(id)) };
-        let u = icon_button(ui, u_on, "Open the selected layers (or all) on what is animated, their effects and masks; again closes them (U)", |p, r, c| {
+        let open = |id: &Uuid| doc.revealed.contains(id) || ui.data(|d| d.get_temp::<bool>(twirl_id(*id))).unwrap_or(false);
+        let u_on = if sel.is_empty() { doc.project.comp().layers.iter().any(|l| open(&l.id)) } else { sel.iter().all(open) };
+        let u = icon_button(ui, u_on, "Open the selected layers (or all): keyframed ones on what is animated, the rest fully. Again closes them (U)", |p, r, c| {
             p.text(r.center(), Align2::CENTER_CENTER, "U", theme::medium(13.0), c);
         });
         if u.clicked() {
-            toggle_reveal(doc);
+            toggle_reveal(ui.ctx(), doc);
         }
         let tip = if doc.selection().is_empty() { "Add or remove a comp marker at the playhead (M)" } else { "Add or remove a marker on the selected layers at the playhead (M)" };
         let mk = icon_button(ui, false, tip, |p, r, c| {
@@ -4313,9 +4321,10 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
             continue;
         }
         rows.push((layer.id, RowKind::Layer));
-        let tid = ui.make_persistent_id(("twirl", layer.id));
+        let tid = twirl_id(layer.id);
         let sound = has_sound(layer, &doc.project.media);
-        if doc.revealed.contains(&layer.id) {
+        let any_animated = || (0..row_count(layer, sound)).any(|g| group_props_ref(layer, sound, g).iter().any(|p| p.animated()));
+        if doc.revealed.contains(&layer.id) && any_animated() {
             // U: what is animated, plus what was added to the layer: effects, masks, sliders, time remap
             for g in 0..row_count(layer, sound) {
                 let animated = group_props_ref(layer, sound, g).iter().any(|p| p.animated());
@@ -4324,7 +4333,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     rows.push((layer.id, RowKind::Group(g)));
                 }
             }
-        } else if ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false) {
+        } else if doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false) {
             for g in 0..row_count(layer, sound) {
                 if !row_hidden(ui, layer, sound, g) {
                     rows.push((layer.id, RowKind::Group(g)));
@@ -4393,7 +4402,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     // empty slot the same size as the speaker button (incl. spacing) so every column lines up
                     row_ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 }
-                let tid = ui.make_persistent_id(("twirl", *id));
+                let tid = twirl_id(*id);
                 let revealed = doc.revealed.contains(id);
                 let open = revealed || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
                 if twirl(&mut row_ui, open).clicked() {

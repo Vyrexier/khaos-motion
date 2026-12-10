@@ -80,6 +80,10 @@ pub fn hot_value(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug
 /// Text typed with the Thai keyboard layout still on: Thai digits, and the keys of the number row
 /// (Kedmanee: ๅ / - ภ ถ ุ ึ ค ต จ for 1 2 3 4 5 6 7 8 9 0, ใ for the dot) read as the digits on them.
 fn thai_keys(s: &str) -> String {
+    // "2" and "3" on the Thai layout type `/` and `-`, which alone look like math: with no digit at all, read them as keys too
+    if !s.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c) || c.is_ascii_digit()) && s.contains(['/', '-']) {
+        return s.replace('/', "2").replace('-', "3");
+    }
     if !s.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c)) {
         return s.to_owned();
     }
@@ -105,6 +109,11 @@ fn thai_keys(s: &str) -> String {
 
 fn eval(s: &str) -> Option<f64> {
     let s = thai_keys(s.trim()).replace(',', ".");
+    // a unit typed after the number ("50%", "20 px", "90°") is what the field shows anyway
+    let s = s.trim_end_matches(|c: char| c.is_alphabetic() || c == '%' || c == '°' || c == ' ');
+    if s.is_empty() {
+        return None;
+    }
     let mut total = 0.0;
     let mut sign = 1.0;
     for term in split_keep(&s, &['+', '-']) {
@@ -332,6 +341,11 @@ mod tests {
         assert_eq!(eval("/ถ"), Some(25.0)); // "25" typed with the Thai layout on
         assert_eq!(eval("๓๐"), Some(30.0));
         assert_eq!(eval("ๅใถ"), Some(1.5));
+        assert_eq!(eval("50%"), Some(50.0));
+        assert_eq!(eval("20 px"), Some(20.0));
+        assert_eq!(eval("/"), Some(2.0)); // "2" on the Thai layout, no Thai letter in it
+        assert_eq!(eval("-/"), Some(32.0));
+        assert_eq!(eval("/ใ-"), Some(2.3));
         assert_eq!(eval("abc"), None);
     }
 
