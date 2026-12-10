@@ -143,6 +143,13 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     });
     let motion = if settings.appearance.animation == UiAnimation::On { settings.appearance.animation_speed } else { 0.0 };
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("km_motion"), motion));
+    let a = &settings.appearance;
+    let cfg = MotionCfg {
+        quick: a.motion_tempo == km_core::settings::MotionTempo::Quick,
+        bounce: a.motion_bounce,
+        off: [!a.motion_buttons, !a.motion_menus, !a.motion_dialogs, !a.motion_toasts, !a.motion_rows, !a.motion_sweep],
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("km_motion_cfg"), cfg));
     ctx.set_zoom_factor(settings.appearance.ui_scale);
 }
 
@@ -208,44 +215,132 @@ pub fn expo_out(t: f32) -> f32 {
     if t >= 1.0 { 1.0 } else { 1.0 - 2f32.powf(-10.0 * t) }
 }
 
-// A spring for things that arrive (toasts, the intro, rows opening): it overshoots a little, then
-// lands. Stiffness 300, damping 20, mass 1 (react-spring style constants).
-const SPRING_W: f32 = 17.32; // sqrt(300)
-const SPRING_Z: f32 = 0.577; // 20 / (2 sqrt(300))
+// ---------------------------------------------------------------- springs (Vault: 84 - Motion)
+// Ported from Liquid Glass UI (MIT): every arrival moves on a damped spring, stepped exactly
+// (not by Euler) so it stays smooth when frames drop, and it stops repainting once settled.
 
-/// Spring from 0 to 1 over `t` seconds: about 10% past 1 near 0.2 s, settled by ~0.45 s.
-pub fn spring_out(t: f32) -> f32 {
+/// `omega`: speed (rad/s); `zeta`: damping (1 = lands without passing, lower = goes past and back).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub omega: f32,
+    pub zeta: f32,
+}
+
+/// A press (button squash, slider knob): Liquid Glass PRESS.
+pub const PRESS: Spring = Spring { omega: 16.0, zeta: 0.6 };
+/// Hover swell: X and Y on different springs, so they wobble out of phase like a drop.
+pub const HOVER_X: Spring = Spring { omega: 17.0, zeta: 0.42 };
+pub const HOVER_Y: Spring = Spring { omega: 12.0, zeta: 0.34 };
+/// A highlight sliding to a new choice (tabs, segments).
+pub const SLIDE: Spring = Spring { omega: 14.0, zeta: 0.75 };
+/// A dialog rising from 92% (stiffness 256, damping 19.2), and a toast from 80%.
+pub const DIALOG: Spring = Spring { omega: 16.0, zeta: 0.6 };
+pub const TOAST: Spring = DIALOG;
+/// Rows opening like the accordion tiles: stiffness 300, damping 20 (~10% past, then settles).
+pub const ROWS: Spring = Spring { omega: 17.32, zeta: 0.577 };
+/// A menu growing out of its button: period 0.94 s, bounce 0.18.
+pub const MENU: Spring = Spring { omega: std::f32::consts::TAU / 0.94, zeta: 0.82 };
+
+/// Which kinds of motion Settings › Appearance has turned on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Buttons,
+    Menus,
+    Dialogs,
+    Toasts,
+    Rows,
+    Sweep,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MotionCfg {
+    quick: bool,
+    bounce: km_core::settings::MotionBounce,
+    off: [bool; 6],
+}
+
+fn cfg(ctx: &egui::Context) -> MotionCfg {
+    ctx.data(|d| d.get_temp::<MotionCfg>(egui::Id::NULL.with("km_motion_cfg"))).unwrap_or_default()
+}
+
+/// That part moves (animation on, and its own switch on).
+pub fn moves(ctx: &egui::Context, part: Part) -> bool {
+    motion(ctx) > 0.0 && !cfg(ctx).off[part as usize]
+}
+
+/// The spring as Settings want it: Speed and Tempo scale its pace, Bounce its damping.
+pub fn tuned(ctx: &egui::Context, s: Spring) -> Spring {
+    use km_core::settings::MotionBounce;
+    let c = cfg(ctx);
+    let omega = s.omega * motion(ctx).max(0.1) * if c.quick { 1.6 } else { 1.0 };
+    let zeta = match c.bounce {
+        MotionBounce::None => 1.0,
+        MotionBounce::Subtle => s.zeta,
+        MotionBounce::Lively => (s.zeta * 0.62).max(0.22),
+    };
+    Spring { omega, zeta }
+}
+
+/// The spring's way from 0 to 1 after `t` seconds (overshoots above 1 when zeta < 1).
+pub fn spring_at(t: f32, s: Spring) -> f32 {
     if t <= 0.0 {
         return 0.0;
     }
-    let wd = SPRING_W * (1.0 - SPRING_Z * SPRING_Z).sqrt();
-    let decay = (-SPRING_Z * SPRING_W * t).exp();
-    1.0 - decay * ((wd * t).cos() + SPRING_Z * SPRING_W / wd * (wd * t).sin())
+    let (w, z) = (s.omega, s.zeta);
+    if z >= 0.9995 {
+        return 1.0 - (-w * t).exp() * (1.0 + w * t);
+    }
+    let wd = w * (1.0 - z * z).sqrt();
+    1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
 }
 
-/// Like `glide`, but on the spring (a little overshoot). With motion off it jumps to the target.
-pub fn spring(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
-    let m = motion(ctx);
-    if m == 0.0 {
+/// 0..1 (and past) for something that appeared `age` seconds ago, on its tuned spring; 1 when that
+/// part does not move.
+pub fn arrive(ctx: &egui::Context, part: Part, s: Spring, age: f32) -> f32 {
+    if !moves(ctx, part) { 1.0 } else { spring_at(age, tuned(ctx, s)) }
+}
+
+/// One exact step of a damped spring toward `target` (physics.ts stepSpring). True while moving.
+fn step(x: &mut f32, v: &mut f32, target: f32, s: Spring, dt: f32) -> bool {
+    let (w, z) = (s.omega, s.zeta);
+    let d = *x - target;
+    if z > 0.9995 {
+        let b = *v + w * d;
+        let e = (-w * dt).exp();
+        *x = target + (d + b * dt) * e;
+        *v = (*v - w * b * dt) * e;
+    } else {
+        let wd = w * (1.0 - z * z).sqrt();
+        let b = (*v + z * w * d) / wd;
+        let e = (-z * w * dt).exp();
+        let (sin, cos) = (wd * dt).sin_cos();
+        let off = (d * cos + b * sin) * e;
+        *x = target + off;
+        *v = e * wd * (b * cos - d * sin) - z * w * off;
+    }
+    let settled = (*x - target).abs() < 5e-4 * target.abs().max(1.0) && v.abs() < 0.005;
+    if settled {
+        (*x, *v) = (target, 0.0);
+    }
+    !settled
+}
+
+/// A value that springs toward `target` and can be turned round at any time. Jumps when the part
+/// does not move.
+pub fn spring_to(ctx: &egui::Context, part: Part, id: egui::Id, target: f32, s: Spring) -> f32 {
+    if !moves(ctx, part) {
+        ctx.data_mut(|d| d.remove_temp::<(f32, f32)>(id));
         return target;
     }
-    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0) * m;
+    let s = tuned(ctx, s);
+    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 20.0);
     let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
-    // two half steps keep it stable at low frame rates
-    for _ in 0..2 {
-        let h = dt / 2.0;
-        v += (SPRING_W * SPRING_W * (target - x) - 2.0 * SPRING_Z * SPRING_W * v) * h;
-        x += v * h;
-    }
-    if (x - target).abs() < 1e-3 && v.abs() < 1e-2 {
-        (x, v) = (target, 0.0);
-    } else {
+    if step(&mut x, &mut v, target, s, dt) {
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(id, (x, v)));
     x
 }
-
 /// Rect scaled about its center (press squash, pop-in).
 pub fn scaled(r: egui::Rect, k: f32) -> egui::Rect {
     egui::Rect::from_center_size(r.center(), r.size() * k)

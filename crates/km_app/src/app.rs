@@ -1019,18 +1019,21 @@ impl KhaosApp {
         self.toasts.retain(|t| t.until > now);
         if !self.toasts.is_empty() {
             let mut undo = false;
-            let m = theme::motion(ctx);
             let n = self.toasts.len();
+            let moves = theme::moves(ctx, theme::Part::Toasts);
             for (k, t) in self.toasts.iter().enumerate() {
-                // springs in from past the right edge, slides back out at the end
+                // springs in from past the right edge, growing from 80% (Liquid Glass toast), and
+                // slides back out at the end
                 let (age, left) = ((now - t.born) as f32, (t.until - now) as f32);
-                let enter = if m == 0.0 { 1.0 } else { theme::spring_out(age * m) };
-                let exit = if m == 0.0 || left > 0.3 { 0.0 } else { 1.0 - theme::expo_out(left / 0.3) };
-                let dx = (1.0 - enter + exit) * 380.0;
+                let enter = theme::arrive(ctx, theme::Part::Toasts, theme::TOAST, age);
+                let exit = if !moves || left > 0.3 { 0.0 } else { 1.0 - theme::expo_out(left / 0.3) };
+                let dx = ((1.0 - enter) * 0.6 + exit) * 440.0;
                 let dy = -16.0 - (n - 1 - k) as f32 * 46.0;
-                egui::Area::new(egui::Id::unique(("toast", t.born.to_bits(), k)))
+                let id = egui::Id::unique(("toast", t.born.to_bits(), k));
+                // Tooltip order: above menus, and out of `animate_popups`' reach (it has its own motion)
+                egui::Area::new(id)
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0 + dx, dy))
-                    .order(egui::Order::Foreground)
+                    .order(egui::Order::Tooltip)
                     .show(ctx, |ui| {
                         egui::Frame::new()
                             .fill(theme::RAISED)
@@ -1047,8 +1050,12 @@ impl KhaosApp {
                                 });
                             });
                     });
-            }
-            if self.toasts.iter().any(|t| now - t.born < 0.6 || t.until - now < 0.35) {
+                if moves && let Some(r) = ctx.memory(|mm| mm.area_rect(id)) {
+                    let s = 0.8 + 0.2 * enter;
+                    let pivot = r.right_center().to_vec2();
+                    ctx.transform_layer_shapes(egui::LayerId::new(egui::Order::Tooltip, id), egui::emath::TSTransform { scaling: s, translation: pivot * (1.0 - s) });
+                }
+            }            if self.toasts.iter().any(|t| now - t.born < 1.0 || t.until - now < 0.35) {
                 ctx.request_repaint();
             }
             if undo {
@@ -1073,7 +1080,7 @@ pub fn ease_out(t: f32) -> f32 {
 fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle, secs: f32) {
     p.rect_filled(rect, 0.0, theme::BG);
     let c = rect.center() - egui::vec2(0.0, 24.0);
-    let pop = theme::spring_out(secs);
+    let pop = theme::spring_at(secs, theme::Spring { omega: 14.0, zeta: 0.45 });
     let size = 72.0 * (0.4 + 0.6 * pop);
     let a = ease_out(secs / 0.25);
     let tint = Color32::from_white_alpha((a * 255.0) as u8);
@@ -1085,7 +1092,7 @@ fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle,
     let mut x = c.x - total / 2.0;
     for (i, g) in glyphs.into_iter().enumerate() {
         let local = secs - 0.12 - i as f32 * 0.025;
-        let k = theme::spring_out(local);
+        let k = theme::spring_at(local, theme::ROWS);
         let y = c.y + 58.0 + (1.0 - k) * 14.0 - g.size().y / 2.0;
         let w = g.size().x;
         p.galley_with_override_text_color(egui::pos2(x, y), g, theme::TEXT.gamma_multiply(ease_out(local / 0.2).clamp(0.0, 1.0)));
@@ -1099,13 +1106,19 @@ fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle,
 
 /// The wipe at the end of the intro: a slanted blue band crosses left to right; behind it the app is
 /// already there, ahead of it the intro still shows. `k` 0..1.
-fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle, k: f32) {
+fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: Option<&egui::TextureHandle>, k: f32) {
     let band = 140.0;
     let slant = rect.height() * 0.25;
     let edge = rect.min.x - band - slant + (rect.width() + 2.0 * band + slant) * ease_out(k);
     let ahead = egui::Rect::from_min_max(egui::pos2(edge + band, rect.min.y), rect.max);
     if ahead.width() > 0.0 {
-        intro_screen(&p.with_clip_rect(ahead), rect, logo, INTRO_SWEEP);
+        // ahead of the band: the intro, or (changing screens) a blank page
+        match logo {
+            Some(logo) => intro_screen(&p.with_clip_rect(ahead), rect, logo, INTRO_SWEEP),
+            None => {
+                p.with_clip_rect(ahead).rect_filled(rect, 0.0, theme::BG);
+            }
+        }
     }
     let (t, b) = (rect.min.y, rect.max.y);
     let quad = |x0: f32, x1: f32| vec![egui::pos2(x0 + slant, t), egui::pos2(x1 + slant, t), egui::pos2(x1, b), egui::pos2(x0, b)];
@@ -1461,7 +1474,8 @@ impl eframe::App for KhaosApp {
         let started = *self.started.get_or_insert(now);
         let anim = self.settings.appearance.animation;
         let speed = self.settings.appearance.animation_speed as f64;
-        let intro = if anim == UiAnimation::On { INTRO / speed } else { 0.0 };
+        let sweep = theme::moves(&ctx, theme::Part::Sweep);
+        let intro = if anim == UiAnimation::On { (if sweep { INTRO } else { INTRO_SWEEP as f64 }) / speed } else { 0.0 };
         if now - started < intro {
             let secs = ((now - started) * speed) as f32;
             ctx.request_repaint();
@@ -1470,12 +1484,28 @@ impl eframe::App for KhaosApp {
                 return;
             }
             // the app draws below as usual; the sweep wipes the intro off on top of it
-            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("intro_sweep")));
-            intro_sweep(&top, ui.max_rect(), &self.logo, (secs - INTRO_SWEEP) / (INTRO as f32 - INTRO_SWEEP));
+            // Tooltip order: on top of everything, and not scaled like a popup
+            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("intro_sweep")));
+            intro_sweep(&top, ui.max_rect(), Some(&self.logo), (secs - INTRO_SWEEP) / (INTRO as f32 - INTRO_SWEEP));
         }
+        // Home <-> Editor: the same sweep, with the new screen behind the band (Liquid Glass Sweep)
+        let sweep_key = egui::Id::unique("screen_sweep");
         if self.shown_screen != Some(self.screen) {
+            if self.shown_screen.is_some() && sweep {
+                ctx.data_mut(|d| d.insert_temp(sweep_key, now));
+            }
             self.shown_screen = Some(self.screen);
             self.screen_since = now;
+        }
+        if let Some(since) = ctx.data(|d| d.get_temp::<f64>(sweep_key)) {
+            let k = ((now - since) * speed / 0.55) as f32;
+            if k < 1.0 && sweep {
+                let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("screen_sweep_paint")));
+                intro_sweep(&top, ui.max_rect(), None, k);
+                ctx.request_repaint();
+            } else {
+                ctx.data_mut(|d| d.remove_temp::<f64>(sweep_key));
+            }
         }
         let fade = match anim {
             UiAnimation::On => 0.28 / speed,

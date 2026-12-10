@@ -245,8 +245,7 @@ pub fn twirl(ui: &mut egui::Ui, open: bool) -> egui::Response {
 /// Square icon button with a painted icon; `on` shows the pressed state.
 pub fn icon_button(ui: &mut egui::Ui, on: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let (slot, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.82 } else { 1.0 });
-    let rect = scaled(slot, k);
+    let rect = squash(ui, slot, &resp, 0.8, 1.1);
     let p = ui.painter();
     if on {
         p.rect_filled(rect, R_CONTROL, Color32::from_rgb(0x1A, 0x21, 0x40));
@@ -261,8 +260,7 @@ pub fn icon_button(ui: &mut egui::Ui, on: bool, tip: &str, paint: impl FnOnce(&e
 /// Dialog buttons: equal width, primary filled with the brand blue, secondary as an outline.
 pub fn dialog_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
     let (slot, resp) = ui.allocate_exact_size(vec2(88.0, 26.0), Sense::click());
-    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 });
-    let rect = scaled(slot, k);
+    let rect = squash(ui, slot, &resp, 0.92, 1.04);
     let p = ui.painter();
     let r = R_CONTROL as f32;
     if primary {
@@ -564,11 +562,23 @@ mod color_tests {
 // shared with the mobile app
 pub use km_engine::theme::{glide, scaled};
 
+/// A button's box as it moves: pressed it squashes to `press` on the PRESS spring; hovered it
+/// swells to `hover`, width and height on different springs so it wobbles like a drop (Liquid Glass).
+pub fn squash(ui: &egui::Ui, slot: Rect, resp: &egui::Response, press: f32, hover: f32) -> Rect {
+    use theme::{HOVER_X, HOVER_Y, PRESS, Part, spring_to};
+    let ctx = ui.ctx();
+    let k = spring_to(ctx, Part::Buttons, resp.id.with("press"), if resp.is_pointer_button_down_on() { press } else { 1.0 }, PRESS);
+    let on = resp.hovered() && !resp.is_pointer_button_down_on();
+    let sx = spring_to(ctx, Part::Buttons, resp.id.with("hx"), if on { hover } else { 1.0 }, HOVER_X);
+    let sy = spring_to(ctx, Part::Buttons, resp.id.with("hy"), if on { hover } else { 1.0 }, HOVER_Y);
+    Rect::from_center_size(slot.center(), slot.size() * vec2(k * sx, k * sy))
+}
+
 /// Hover lift (px) and press squash (scale) for a clickable card, both gliding on the expo curve.
 pub fn card_motion(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
     let ctx = ui.ctx();
     let lift = glide(ctx, resp.id.with("lift"), if resp.hovered() { 4.0 } else { 0.0 });
-    let press = glide(ctx, resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.95 } else { 1.0 });
+    let press = theme::spring_to(ctx, theme::Part::Buttons, resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 }, theme::PRESS);
     (lift, press)
 }
 
@@ -662,14 +672,22 @@ pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMa
             let from = if dialog { rect.center() } else { pointer.filter(|p| rect.expand(48.0).contains(*p) && !rect.shrink(24.0).contains(*p)).map(|p| rect.clamp(p)).unwrap_or(rect.center()) };
             (now, from)
         });
-        let k = ((now - since) / dur).clamp(0.0, 1.0) as f32;
-        if k >= 1.0 {
+        let from_middle = anchor == rect.center();
+        let age = (now - since) as f32;
+        // On: springs from Liquid Glass (a menu pours out of its button, a dialog rises from 92%
+        // past its size and settles); Reduced: a short expo fade-in of the size
+        let (start, e, done) = if anim == UiAnimation::Reduced {
+            let k = (age as f64 / dur).min(1.0) as f32;
+            (0.98, 1.0 - 2f32.powf(-10.0 * k), k >= 1.0)
+        } else {
+            let (part, spring, start) = if dialog || from_middle { (theme::Part::Dialogs, theme::DIALOG, 0.92) } else { (theme::Part::Menus, theme::MENU, 0.55) };
+            let p = theme::arrive(ctx, part, spring, age);
+            (start, p, !theme::moves(ctx, part) || age > 1.2)
+        };
+        if done {
             continue;
         }
         moving = true;
-        let e = 1.0 - 2f32.powf(-10.0 * k); // expo out
-        let from_middle = anchor == rect.center();
-        let start = if anim == UiAnimation::Reduced { 0.98 } else if from_middle { 0.95 } else { 0.86 };
         let scale = start + (1.0 - start) * e;
         let a = anchor.to_vec2();
         ctx.transform_layer_shapes(l, egui::emath::TSTransform { scaling: scale, translation: a * (1.0 - scale) });

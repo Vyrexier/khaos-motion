@@ -318,12 +318,39 @@ fn appearance(ui: &mut egui::Ui, s: &mut Settings) {
         }
     });
     if a.animation == UiAnimation::On {
+        use km_core::settings::{MotionBounce, MotionTempo};
         setting(ui, "Animation speed", "", |ui| {
             let mut v = a.animation_speed as f64;
             if widgets::slider(ui, &mut v, 0.5..=2.0, 0.25, 2, "×") {
                 a.animation_speed = v as f32;
             }
         });
+        setting(ui, "Tempo", "Quick plays the same motions in less time: menus open in about 250 ms", |ui| {
+            for (v, label) in [(MotionTempo::Default, "Default"), (MotionTempo::Quick, "Quick")] {
+                if theme::segment(ui, a.motion_tempo == v, label).clicked() {
+                    a.motion_tempo = v;
+                }
+            }
+        });
+        setting(ui, "Bounce", "How far things spring past their place before they settle", |ui| {
+            for (v, label) in [(MotionBounce::None, "None"), (MotionBounce::Subtle, "Subtle"), (MotionBounce::Lively, "Lively")] {
+                if theme::segment(ui, a.motion_bounce == v, label).clicked() {
+                    a.motion_bounce = v;
+                }
+            }
+        });
+        for (on, name, about) in [
+            (&mut a.motion_buttons, "Buttons", "Squash when pressed, swell like a drop when hovered"),
+            (&mut a.motion_menus, "Menus and popups", "Grow out of the button that opened them"),
+            (&mut a.motion_dialogs, "Dialogs", "Rise from a little under their size and settle"),
+            (&mut a.motion_toasts, "Notifications", "Saved, Imported…: spring in from the side"),
+            (&mut a.motion_rows, "Layer rows", "Unroll when a layer is twirled open, roll up when closed"),
+            (&mut a.motion_sweep, "Page sweep", "A blue band crosses the screen at start-up and between Home and the editor"),
+        ] {
+            setting(ui, name, about, |ui| {
+                ui.checkbox(on, "");
+            });
+        }
     }
 }
 

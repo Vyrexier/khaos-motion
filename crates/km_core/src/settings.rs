@@ -62,6 +62,32 @@ pub struct Appearance {
     pub ui_scale: f32,
     pub animation: UiAnimation,
     pub animation_speed: f32,
+    /// Quick: the same motions in less time (menus in ~250 ms)
+    pub motion_tempo: MotionTempo,
+    pub motion_bounce: MotionBounce,
+    /// which parts move (Vault: 84 - Motion)
+    pub motion_buttons: bool,
+    pub motion_menus: bool,
+    pub motion_dialogs: bool,
+    pub motion_toasts: bool,
+    pub motion_rows: bool,
+    pub motion_sweep: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionTempo {
+    #[default]
+    Default,
+    Quick,
+}
+
+/// How far springs go past where they land before settling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MotionBounce {
+    None,
+    #[default]
+    Subtle,
+    Lively,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,7 +140,19 @@ impl Default for General {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Appearance { ui_scale: 1.0, animation: UiAnimation::On, animation_speed: 1.0 }
+        Appearance {
+            ui_scale: 1.0,
+            animation: UiAnimation::On,
+            animation_speed: 1.0,
+            motion_tempo: MotionTempo::Default,
+            motion_bounce: MotionBounce::Subtle,
+            motion_buttons: true,
+            motion_menus: true,
+            motion_dialogs: true,
+            motion_toasts: true,
+            motion_rows: true,
+            motion_sweep: true,
+        }
     }
 }
 

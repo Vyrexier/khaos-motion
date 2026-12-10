@@ -4376,7 +4376,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         } else {
             // twirling open or shut unrolls the rows one after another (glides, so it can be interrupted)
             let open = doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
-            let k = theme::glide(ui.ctx(), egui::Id::unique(("twirl_anim", layer.id)), if open { 1.0 } else { 0.0 });
+            let k = theme::spring_to(ui.ctx(), theme::Part::Rows, egui::Id::unique(("twirl_anim", layer.id)), if open { 1.0 } else { 0.0 }, theme::ROWS).clamp(0.0, 1.0);
             let shown: Vec<usize> = (0..row_count(layer, sound)).filter(|&g| !row_hidden(ui, layer, sound, g)).collect();
             let n = (k * shown.len() as f32).ceil() as usize;
             rows.extend(shown.into_iter().take(n).map(|g| (layer.id, RowKind::Group(g))));
