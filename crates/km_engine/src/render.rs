@@ -559,6 +559,9 @@ enum Bind {
 }
 
 pub struct Renderer {
+    /// Video decode size against the comp (1 = up to 1280 px). Set from a fixed preview resolution
+    /// (Half, Third, Quarter), never from Auto: a new size restarts FFmpeg (~0.4 s).
+    pub decode_scale: f32,
     pipeline: wgpu::RenderPipeline,
     /// same quads, added up (motion blur samples into a layer buffer)
     additive: wgpu::RenderPipeline,
@@ -778,6 +781,7 @@ impl Renderer {
             comp_sizes: HashMap::new(),
             last_exact: false,
             draft: false,
+            decode_scale: 1.0,
             adapter: format!("{:?} · {}", info.backend, info.name),
             threads,
         };
@@ -1111,10 +1115,11 @@ impl Renderer {
             remember(self);
             return out;
         }
-        // Decode size follows the comp, never the preview resolution: a new size means a new FFmpeg
-        // process (~0.4 s to start), and Auto changing levels mid-playback made playback stutter.
+        // Decode size follows the comp and a fixed preview resolution (`decode_scale`), never Auto: a
+        // new size means a new FFmpeg process (~0.4 s to start), and Auto changing levels mid-playback
+        // made playback stutter.
         // shortcut: a fixed 1280 px cap for video in the preview, raise it with the RAM/VRAM budget (Vault 53)
-        let video_cap = comp.width.max(comp.height).clamp(256, 1280);
+        let video_cap = ((comp.width.max(comp.height) as f32 * self.decode_scale).round() as u32).clamp(256, 1280);
         let built = self.build(rs, comp, comps, media, t, res, video_cap, 0, None);
         remember(self);
         self.last_exact = built.exact;
@@ -1168,7 +1173,7 @@ impl Renderer {
             };
             self.view_targets[slot] = Some(Target { texture, view, id, size });
         }
-        let video_cap = comp.width.max(comp.height).clamp(256, 1280);
+        let video_cap = ((comp.width.max(comp.height) as f32 * self.decode_scale).round() as u32).clamp(256, 1280);
         let built = self.build(rs, comp, comps, media, t, res, video_cap, 0, Some(cam));
         self.prepare(rs, &built, size);
         let tg = self.view_targets[slot].as_ref().expect("view target");
@@ -1688,12 +1693,16 @@ impl Renderer {
                         let dec = [even(info.width as f32 * k), even(info.height as f32 * k)];
                         // optical flow: play the proxy with `factor`× the frames once it's made
                         let mut src = m.clone();
-                        let proxy = match layer.frame_blend {
+                        // the copy with more frames only pays off where the clip plays slower than real
+                        // time; at full speed or faster it is 2–8× the frames to decode for nothing
+                        let dt = 0.5 / comp.fps;
+                        let speed = (layer.source_time(lt + dt) - layer.source_time(lt)).abs() / dt;
+                        let proxy = if speed > 0.95 { None } else { match layer.frame_blend {
                             km_core::project::FrameBlend::Flow { factor } => crate::flow::ready(&m.path, factor).map(|p| (p, factor)),
                             #[cfg(not(target_os = "android"))]
                             km_core::project::FrameBlend::Ai { factor } => crate::ai::rife_ready(&m.path, factor).map(|p| (p, factor)),
                             _ => None,
-                        };
+                        } };
                         if let Some((proxy, factor)) = proxy
                             && let Some(i) = &mut src.info
                         {

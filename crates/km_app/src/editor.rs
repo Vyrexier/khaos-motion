@@ -2497,6 +2497,8 @@ fn camera_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::re
             })
             .collect();
         r.trim_videos(&on_screen);
+        // a fixed lower preview decodes the video smaller too (less to copy every frame)
+        r.decode_scale = if doc.preview_res == crate::render::PreviewRes::Auto { 1.0 } else { doc.preview_res.factor(0) };
         let interactive = !doc.playing && ui.input(|i| i.pointer.any_down());
         let (tex, size) = r.render(rs, &comp, &doc.project.comps, &doc.project.media, doc.time, res, interactive);
         if doc.playing || r.loading() > 0 {

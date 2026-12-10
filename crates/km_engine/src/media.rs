@@ -105,8 +105,16 @@ pub struct VideoStream {
     /// index of the next frame the pipe will deliver
     next: u64,
     /// the frame currently on screen and its time
-    pub current: Option<(f64, Vec<u8>)>,
+    pub current: Option<(f64, std::sync::Arc<Vec<u8>>)>,
+    /// the last frames decoded, oldest first: stepping back (reversed time remap, a loop) takes
+    /// them from here instead of restarting the decoder
+    history: std::collections::VecDeque<(f64, std::sync::Arc<Vec<u8>>)>,
+    frame_len: usize,
 }
+
+/// Frames kept for stepping back: up to this many, and no more than `HISTORY_BYTES` of pixels.
+const HISTORY_FRAMES: usize = 64;
+const HISTORY_BYTES: usize = 192 << 20;
 
 impl VideoStream {
     pub fn open(path: &Path, start: f64, size: [u32; 2], fps: f64) -> Result<Self, String> {
@@ -139,11 +147,19 @@ impl VideoStream {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(VideoStream { child, frames, fps, start, next: 0, current: None })
+        Ok(VideoStream { child, frames, fps, start, next: 0, current: None, history: Default::default(), frame_len })
     }
 
     fn time_of(&self, n: u64) -> f64 {
         self.start + n as f64 / self.fps
+    }
+
+    /// Where to restart the decoder for `t`: a short step back (time running backwards) starts a
+    /// little earlier, so the next steps back come from the kept frames instead of another restart.
+    pub fn restart_at(&self, t: f64) -> f64 {
+        let shown = self.current.as_ref().map_or(self.start, |(ct, _)| *ct);
+        let keep = HISTORY_FRAMES.min((HISTORY_BYTES / self.frame_len.max(1)).max(2));
+        if t < shown && shown - t < 2.0 { (t - (keep as f64 - 2.0) / self.fps).max(0.0) } else { t }
     }
 
     /// Advance to the frame for `t`, waiting for the decoder if it has not delivered it yet, so the
@@ -155,14 +171,34 @@ impl VideoStream {
         // backwards means before the frame on screen, not just before where the stream began:
         // a loop back to the work-area start used to keep showing the last frame
         let shown = self.current.as_ref().map_or(self.start, |(ct, _)| *ct);
-        if t + frame * 0.5 < shown || t > self.time_of(self.next) + 1.0 {
-            return None; // backwards, or too far ahead to decode through
+        // a frame already decoded (stepping back, or forward again after stepping back)
+        let newest = self.history.back().map_or(f64::MIN, |h| h.0);
+        if t + frame * 0.5 < shown || (t < newest + frame * 0.5 && t + frame * 0.5 >= shown + frame) {
+            let hit = self.history.iter().rev().find(|(ht, _)| *ht <= t + frame * 0.5).filter(|(ht, _)| t - ht < frame * 1.5).cloned();
+            return match hit {
+                Some((ht, px)) => {
+                    let changed = (ht - shown).abs() > 1e-9;
+                    self.current = Some((ht, px));
+                    Some(changed)
+                }
+                None => None, // further back than what is kept: the caller restarts the decoder
+            };
+        }
+        if t > self.time_of(self.next) + 1.0 {
+            return None; // too far ahead to decode through
         }
         let mut changed = false;
         while self.time_of(self.next) <= t + frame * 0.5 {
             match self.frames.recv_timeout(Duration::from_millis(400)) {
                 Ok(buf) => {
-                    self.current = Some((self.time_of(self.next), buf));
+                    let at = self.time_of(self.next);
+                    let keep = HISTORY_FRAMES.min((HISTORY_BYTES / self.frame_len.max(1)).max(2));
+                    while self.history.len() >= keep {
+                        self.history.pop_front();
+                    }
+                    let buf = std::sync::Arc::new(buf);
+                    self.history.push_back((at, buf.clone()));
+                    self.current = Some((at, buf));
                     self.next += 1;
                     changed = true;
                 }
@@ -274,5 +310,36 @@ mod tests {
         assert_eq!(ratio("60/1"), Some(60.0));
         assert_eq!(ratio("0/0"), None);
         assert_eq!(ratio("25"), Some(25.0));
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Decode speed under time-remap patterns: `KM_BENCH=clip.mp4 cargo test -p km_engine remap_patterns -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn remap_patterns() {
+        let src = PathBuf::from(std::env::var("KM_BENCH").expect("KM_BENCH"));
+        let info = probe(&src, km_core::project::MediaKind::Video).expect("probe");
+        let fps = info.fps;
+        let size: [u32; 2] = std::env::var("KM_BENCH_SIZE").ok().and_then(|v| v.split_once('x').map(|(a, b)| [a.parse().unwrap(), b.parse().unwrap()])).unwrap_or([1280, 720]);
+        for (name, speed) in [("1x", 1.0), ("4x", 4.0), ("-1x (reverse)", -1.0), ("-0.5x (reverse)", -0.5)] {
+            let mut t = if speed < 0.0 { info.duration - 1.0 } else { 1.0 };
+            let mut s = VideoStream::open(&src, t, size, fps).expect("open");
+            let (mut reopen, start) = (0, std::time::Instant::now());
+            let n = 120;
+            for _ in 0..n {
+                if s.seek_forward(t).is_none() {
+                    s = VideoStream::open(&src, s.restart_at(t), size, fps).expect("open");
+                    s.seek_forward(t);
+                    reopen += 1;
+                }
+                t += speed / 60.0;
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            eprintln!("{name:>14}: {ms:6.1} ms per frame ({:.0} fps), {reopen} reopens", 1000.0 / ms);
+        }
     }
 }
