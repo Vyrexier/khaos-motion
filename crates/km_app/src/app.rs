@@ -1063,7 +1063,7 @@ impl KhaosApp {
 
 /// Intro length at speed 1: the mark springs in (0..INTRO_SWEEP), then a blue sweep wipes it off
 /// and Home is there behind it.
-const INTRO: f64 = 1.3;
+const INTRO: f64 = 1.5;
 const INTRO_SWEEP: f32 = 0.9;
 
 pub fn ease_out(t: f32) -> f32 {
@@ -1100,15 +1100,19 @@ fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle,
     p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, 2.0)), 1.0, theme::BRAND_LINE);
 }
 
-/// The wipe at the end of the intro: a slanted blue band crosses left to right; behind it the app is
-/// already there, ahead of it the intro still shows. `k` 0..1.
+/// The wipe at the end of the intro and between screens: three slanted bands in the brand blues
+/// cross left to right one just after another; behind them the app is already there, ahead of the
+/// first one the intro (or, between screens, a blank page) still shows. `k` 0..1.
 fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: Option<&egui::TextureHandle>, k: f32) {
-    let band = 140.0;
+    let band = 110.0;
     let slant = rect.height() * 0.25;
-    let edge = rect.min.x - band - slant + (rect.width() + 2.0 * band + slant) * ease_out(k);
-    let ahead = egui::Rect::from_min_max(egui::pos2(edge + band, rect.min.y), rect.max);
+    let travel = rect.width() + 2.0 * band + slant;
+    // leading band first: light, brand, deep; each starts a little after the one before
+    let bands = [(0.0, Color32::from_rgb(0x7C, 0x9B, 0xFF)), (0.12, theme::BRAND_LINE), (0.24, Color32::from_rgb(0x0E, 0x2A, 0x99))];
+    let edge_of = |delay: f32| rect.min.x - band - slant + travel * ease_out(((k - delay) / (1.0 - 0.24)).clamp(0.0, 1.0));
+    let lead = edge_of(0.0);
+    let ahead = egui::Rect::from_min_max(egui::pos2(lead + band, rect.min.y), rect.max);
     if ahead.width() > 0.0 {
-        // ahead of the band: the intro, or (changing screens) a blank page
         match logo {
             Some(logo) => intro_screen(&p.with_clip_rect(ahead), rect, logo, INTRO_SWEEP),
             None => {
@@ -1118,7 +1122,11 @@ fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: Option<&egui::TextureH
     }
     let (t, b) = (rect.min.y, rect.max.y);
     let quad = |x0: f32, x1: f32| vec![egui::pos2(x0 + slant, t), egui::pos2(x1 + slant, t), egui::pos2(x1, b), egui::pos2(x0, b)];
-    p.add(egui::Shape::convex_polygon(quad(edge, edge + band), theme::BRAND_LINE, egui::Stroke::NONE));
+    // the last band is drawn first so the leading one stays on top
+    for (delay, color) in bands.iter().rev() {
+        let edge = edge_of(*delay);
+        p.add(egui::Shape::convex_polygon(quad(edge, edge + band), *color, egui::Stroke::NONE));
+    }
 }
 /// The app's only title bar: logo, editor menus, the file name, and window buttons.
 /// The window has no Windows decorations, so dragging, double-click maximize and edge resizing live here.
@@ -1494,7 +1502,7 @@ impl eframe::App for KhaosApp {
             self.screen_since = now;
         }
         if let Some(since) = ctx.data(|d| d.get_temp::<f64>(sweep_key)) {
-            let k = ((now - since) * speed / 0.55) as f32;
+            let k = ((now - since) * speed / 0.7) as f32;
             if k < 1.0 && sweep {
                 let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("screen_sweep_paint")));
                 intro_sweep(&top, ui.max_rect(), None, k);

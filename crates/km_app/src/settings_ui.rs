@@ -332,7 +332,7 @@ fn appearance(ui: &mut egui::Ui, s: &mut Settings) {
                 }
             }
         });
-        setting(ui, "Bounce", "How far things spring past their place before they settle", |ui| {
+        setting(ui, "Pop", "Toggles (eye, lock…) and confirm buttons pop past their size and settle. Everything else eases in without going past", |ui| {
             for (v, label) in [(MotionBounce::None, "None"), (MotionBounce::Subtle, "Subtle"), (MotionBounce::Lively, "Lively")] {
                 if theme::segment(ui, a.motion_bounce == v, label).clicked() {
                     a.motion_bounce = v;
@@ -345,6 +345,7 @@ fn appearance(ui: &mut egui::Ui, s: &mut Settings) {
             (&mut a.motion_dialogs, "Dialogs", "Rise from a little under their size and settle"),
             (&mut a.motion_toasts, "Notifications", "Saved, Imported…: spring in from the side"),
             (&mut a.motion_rows, "Layer rows", "Unroll when a layer is twirled open, roll up when closed"),
+            (&mut a.motion_tabs, "Tabs", "The open tab's line slides to the new tab, its page slides in from that side"),
             (&mut a.motion_sweep, "Page sweep", "A blue band crosses the screen at start-up and between Home and the editor"),
         ] {
             setting(ui, name, about, |ui| {

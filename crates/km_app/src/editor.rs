@@ -577,7 +577,8 @@ fn tool_bar(ui: &mut egui::Ui, app: &mut KhaosApp) {
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, !doc.pen, "Selection (V)", |p, r, c| {
+                let tools = egui::Id::unique("tool_slide");
+                if widgets::tool_button(ui, tools, !doc.pen, "Selection (V)", |p, r, c| {
                     let o = r.min;
                     let pts = [o + vec2(1.0, 0.0), o + vec2(10.0, 7.5), o + vec2(5.5, 8.0), o + vec2(3.5, 12.0)];
                     p.add(Shape::convex_polygon(pts.to_vec(), c, Stroke::NONE));
@@ -586,7 +587,7 @@ fn tool_bar(ui: &mut egui::Ui, app: &mut KhaosApp) {
                 {
                     doc.pen = false;
                 }
-                if icon_button(ui, doc.pen, "Pen (G): click for corners, drag for curves, click the first point to close. With a layer selected it draws a mask on it; with none, a new shape", |p, r, c| {
+                if widgets::tool_button(ui, tools, doc.pen, "Pen (G): click for corners, drag for curves, click the first point to close. With a layer selected it draws a mask on it; with none, a new shape", |p, r, c| {
                     let tip = r.center_bottom() + vec2(0.0, -1.0);
                     p.add(Shape::convex_polygon(vec![r.center_top() + vec2(0.0, 1.0), r.right_center() + vec2(-1.5, 0.0), tip, r.left_center() + vec2(1.5, 0.0)], Color32::TRANSPARENT, Stroke::new(1.3, c)));
                     p.circle_filled(r.center() + vec2(0.0, 1.0), 1.3, c);
@@ -753,6 +754,10 @@ impl egui_dock::TabViewer for Tabs<'_> {
         }
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        response.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("tab_btn", *tab)), response.rect));
+    }
+
     // shortcut: panels dock only; floating windows need their own frame styling first
     fn allowed_in_windows(&self, _tab: &mut Tab) -> bool {
         false
@@ -761,6 +766,18 @@ impl egui_dock::TabViewer for Tabs<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         ui.style_mut().spacing.interact_size.y = ROW;
         ui.style_mut().spacing.button_padding = vec2(8.0, 1.0);
+        // the tab line slides; a newly opened tab's page slides in from the side it came from
+        let dx = ui.data(|d| d.get_temp::<Rect>(egui::Id::unique(("tab_btn", *tab)))).map(|btn| widgets::tab_motion(ui, btn)).unwrap_or(0.0);
+        if dx.abs() > 0.5 {
+            ui.with_visual_transform(egui::emath::TSTransform::from_translation(vec2(dx, 0.0)), |ui| self.tab_body(ui, tab));
+        } else {
+            self.tab_body(ui, tab);
+        }
+    }
+}
+
+impl Tabs<'_> {
+    fn tab_body(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         match tab {
             Tab::Project => padded(ui, |ui| project_panel(ui, self.doc, self.actions)),
             Tab::Viewer => viewer(ui, self.doc, self.gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), self.idle_cache),
@@ -4532,7 +4549,9 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 }
                 row_ui.add_space(2.0);
                 let visible = layer.visible;
-                let eye = icon_button(&mut row_ui, false, if visible { "Hide layer" } else { "Show layer" }, |p, rr, c| widgets::eye_icon(p, rr, c, visible));
+                // a switched eye or speaker pops a little and settles
+                let k_eye = theme::pop(ui.ctx(), egui::Id::unique(("eye_pop", *id)), visible);
+                let eye = icon_button(&mut row_ui, false, if visible { "Hide layer" } else { "Show layer" }, |p, rr, c| widgets::eye_icon(p, theme::scaled(rr, k_eye), c, visible));
                 if eye.clicked() {
                     layer.visible = !layer.visible;
                 }
@@ -4540,7 +4559,8 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 let has_sound = matches!(layer.kind, LayerKind::Media { media } if comp.media_has_audio(&doc_media, media));
                 if has_sound {
                     let on = layer.audio_on;
-                    let sp = icon_button(&mut row_ui, false, if on { "Mute this layer's sound" } else { "Turn this layer's sound on" }, |p, rr, c| widgets::speaker_icon(p, rr, c, on));
+                    let k_sp = theme::pop(ui.ctx(), egui::Id::unique(("speaker_pop", *id)), on);
+                    let sp = icon_button(&mut row_ui, false, if on { "Mute this layer's sound" } else { "Turn this layer's sound on" }, |p, rr, c| widgets::speaker_icon(p, theme::scaled(rr, k_sp), c, on));
                     if sp.clicked() {
                         layer.audio_on = !layer.audio_on;
                     }

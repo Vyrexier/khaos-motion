@@ -562,6 +562,89 @@ mod color_tests {
 // shared with the mobile app
 pub use km_engine::theme::{glide, scaled};
 
+/// A highlight that slides to whichever item is picked instead of jumping (sidebar, tool group,
+/// tabs): returns where to draw it this frame, easing on expo from where it was. `group` names the
+/// set of items; `target` is the picked item's box.
+pub fn slide_rect(ctx: &egui::Context, group: egui::Id, target: Rect) -> Rect {
+    use theme::{Part, SLIDE, spring_to};
+    let s = |k: &str, v: f32| spring_to(ctx, Part::Buttons, group.with(k), v, SLIDE);
+    Rect::from_min_max(pos2(s("x0", target.min.x), s("y0", target.min.y)), pos2(s("x1", target.max.x), s("y1", target.max.y)))
+}
+
+/// A paint slot kept under the first item of a set this frame, for that set's sliding highlight
+/// (so the highlight passes under every item's label, not over the ones drawn before it).
+pub fn slide_slot(ui: &egui::Ui, group: egui::Id) -> egui::layers::ShapeIdx {
+    let frame = ui.ctx().cumulative_frame_nr();
+    match ui.data(|d| d.get_temp::<(u64, egui::layers::ShapeIdx)>(group.with("slot"))) {
+        Some((f, idx)) if f == frame => idx,
+        _ => {
+            let idx = ui.painter().add(Shape::Noop);
+            ui.data_mut(|d| d.insert_temp(group.with("slot"), (frame, idx)));
+            idx
+        }
+    }
+}
+
+/// `icon_button` for a set where one is picked (tools): the picked one's fill slides between them.
+pub fn tool_button(ui: &mut egui::Ui, group: egui::Id, on: bool, tip: &str, paint: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
+    let slot = slide_slot(ui, group);
+    let (slot_rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let rect = squash(ui, slot_rect, &resp, 0.8, 1.1);
+    let p = ui.painter();
+    if on {
+        let r = slide_rect(ui.ctx(), group, slot_rect);
+        p.set(slot, Shape::rect_filled(r, R_CONTROL, Color32::from_rgb(0x1A, 0x21, 0x40)));
+    } else if resp.hovered() {
+        p.rect_filled(rect, R_CONTROL, theme::RAISED);
+    }
+    let col = if on { HOT } else if resp.hovered() { TEXT } else { TEXT2 };
+    paint(p, rect.shrink(6.0), col);
+    resp.on_hover_text(tip)
+}
+/// A dialog's header: the title in large type with a line of help under it, sliding in as the dialog
+/// opens, and a brand line that draws itself across under them.
+pub fn dialog_header(ui: &mut egui::Ui, title: &str, about: &str) {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let key = ui.scope_id().with(("dialog_header", title));
+    // (shown since, last frame shown): a gap means it was closed in between
+    let (since, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, frame));
+    let since = if frame > last + 1 { now } else { since };
+    ctx.data_mut(|d| d.insert_temp(key, (since, frame)));
+    let age = (now - since) as f32;
+    let k = theme::arrive(&ctx, theme::Part::Dialogs, theme::SLIDE, age);
+    let k2 = theme::arrive(&ctx, theme::Part::Dialogs, theme::SLIDE, age - 0.06);
+    let line = theme::arrive(&ctx, theme::Part::Dialogs, theme::Spring { omega: 9.0, zeta: 1.0 }, age - 0.08);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
+    let p = ui.painter();
+    p.text(rect.left_top() + vec2((1.0 - k) * -14.0, 0.0), Align2::LEFT_TOP, title, theme::medium(18.0), TEXT.gamma_multiply(k.clamp(0.0, 1.0)));
+    p.text(rect.left_top() + vec2((1.0 - k2) * -14.0, 26.0), Align2::LEFT_TOP, about, theme::body(12.0), MUTED.gamma_multiply(k2.clamp(0.0, 1.0)));
+    p.rect_filled(Rect::from_min_size(pos2(rect.min.x, rect.max.y - 2.0), vec2(w * line.clamp(0.0, 1.0), 2.0)), 1.0, BRAND);
+    if k2 < 1.0 || line < 1.0 {
+        ctx.request_repaint();
+    }
+}
+/// A docked panel tab: a brand line under the open tab of each tab bar slides to the newly opened
+/// one, and the new tab's content slides in from that side. Call at the start of the tab's `ui`
+/// with its button's box (from `on_tab_button`); returns the content's sideways offset.
+pub fn tab_motion(ui: &egui::Ui, btn: Rect) -> f32 {
+    use theme::{Part, SLIDE};
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let group = egui::Id::unique(("tab_bar", btn.min.y.round() as i32, ui.max_rect().min.x.round() as i32));
+    // the open tab changed: remember from which side the new one came
+    let (last_x, last_frame, since, dir) = ctx.data(|d| d.get_temp::<(f32, u64, f64, f32)>(group)).unwrap_or((btn.min.x, frame, f64::NEG_INFINITY, 0.0));
+    let (since, dir) = if (last_x - btn.min.x).abs() > 1.0 && last_frame + 2 >= frame { (now, (btn.min.x - last_x).signum()) } else { (since, dir) };
+    ctx.data_mut(|d| d.insert_temp(group, (btn.min.x, frame, since, dir)));
+    let line = slide_rect(ctx, group.with("line"), Rect::from_min_max(pos2(btn.min.x, btn.max.y - 2.0), btn.max));
+    let bar = Rect::from_x_y_ranges(ui.max_rect().x_range(), btn.y_range());
+    ui.painter().with_clip_rect(bar).rect_filled(line, 0.0, BRAND);
+    let p = theme::arrive(ctx, Part::Tabs, SLIDE, (now - since) as f32);
+    (1.0 - p) * dir * 56.0
+}
 /// A button's box as it moves: pressed it squashes to `press` on the PRESS spring; hovered it
 /// swells to `hover`, width and height on different springs so it wobbles like a drop (Liquid Glass).
 pub fn squash(ui: &egui::Ui, slot: Rect, resp: &egui::Response, press: f32, hover: f32) -> Rect {
@@ -647,6 +730,43 @@ pub fn modal(ctx: &egui::Context, id: egui::Id, dim: u8) -> egui::Modal {
     egui::Modal::new(id).backdrop_color(Color32::TRANSPARENT)
 }
 
+/// In a menu or dropdown the hover highlight slides from item to item instead of jumping: egui's
+/// own hover fill on the item under the pointer is moved to the eased place.
+fn slide_hover(ctx: &egui::Context, l: egui::LayerId, fresh: bool) {
+    let group = egui::Id::unique(("hover_slide", l));
+    if fresh {
+        for k in ["x0", "y0", "x1", "y1"] {
+            ctx.data_mut(|d| d.remove_temp::<f32>(group.with(k)));
+        }
+    }
+    let Some(p) = ctx.pointer_hover_pos() else { return };
+    let item = ctx.viewport(|v| {
+        v.this_pass.widgets.get_layer(l).filter(|w| w.enabled && w.sense.senses_click() && w.rect.contains(p)).map(|w| w.rect).min_by(|a, b| a.area().total_cmp(&b.area()))
+    });
+    let Some(item) = item else { return };
+    let vis = ctx.global_style().visuals.widgets.hovered;
+    let target = item.expand(vis.expansion);
+    let slid = slide_rect(ctx, group, target);
+    if slid == target {
+        return;
+    }
+    let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
+    ctx.graphics_mut(|g| {
+        if let Some(list) = g.get_mut(l) {
+            for i in 0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |cs| {
+                    if let Shape::Rect(r) = &mut cs.shape
+                        && r.fill == vis.weak_bg_fill
+                        && near(r.rect, target)
+                    {
+                        r.rect = slid;
+                    }
+                });
+            }
+        }
+    });
+}
+
 /// Menus, dropdowns, pickers and dialogs slide into place, no scaling and no bounce: a menu is
 /// uncovered from the side it opened from (a dropdown rolls down out of its button, a menu above
 /// its button rolls up) while its content slides along; a dialog rises a little into place.
@@ -668,7 +788,11 @@ pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMa
         let Some(rect) = ctx.memory(|m| m.area_rect(l.id)) else { continue };
         // a dialog's layer covers the screen (its dim backdrop is drawn apart by `modal`)
         let dialog = rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9;
+        let fresh = !opened.contains_key(&l);
         let (since, from) = *opened.entry(l).or_insert_with(|| (now, if dialog { rect.center() } else { pointer.unwrap_or(rect.center()) }));
+        if !dialog {
+            slide_hover(ctx, l, fresh);
+        }
         let age = (now - since) as f32;
         let part = if dialog { theme::Part::Dialogs } else { theme::Part::Menus };
         let p = if anim == UiAnimation::Reduced { theme::expo_out(age / dur) } else { theme::arrive(ctx, part, if dialog { theme::DIALOG } else { theme::MENU }, age) };

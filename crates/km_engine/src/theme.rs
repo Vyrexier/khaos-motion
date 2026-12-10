@@ -147,7 +147,7 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
     let cfg = MotionCfg {
         quick: a.motion_tempo == km_core::settings::MotionTempo::Quick,
         bounce: a.motion_bounce,
-        off: [!a.motion_buttons, !a.motion_menus, !a.motion_dialogs, !a.motion_toasts, !a.motion_rows, !a.motion_sweep],
+        off: [!a.motion_buttons, !a.motion_menus, !a.motion_dialogs, !a.motion_toasts, !a.motion_rows, !a.motion_sweep, !a.motion_tabs],
     };
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("km_motion_cfg"), cfg));
     ctx.set_zoom_factor(settings.appearance.ui_scale);
@@ -250,13 +250,14 @@ pub enum Part {
     Toasts,
     Rows,
     Sweep,
+    Tabs,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct MotionCfg {
     quick: bool,
     bounce: km_core::settings::MotionBounce,
-    off: [bool; 6],
+    off: [bool; 7],
 }
 
 fn cfg(ctx: &egui::Context) -> MotionCfg {
@@ -294,52 +295,62 @@ pub fn spring_at(t: f32, s: Spring) -> f32 {
     1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
 }
 
-/// 0..1 (and past) for something that appeared `age` seconds ago, on its tuned spring; 1 when that
-/// part does not move.
-pub fn arrive(ctx: &egui::Context, part: Part, s: Spring, age: f32) -> f32 {
-    if !moves(ctx, part) { 1.0 } else { spring_at(age, tuned(ctx, s)) }
+
+/// How long a motion on `s` takes, from its speed (and Settings' Speed and Tempo).
+fn span(ctx: &egui::Context, s: Spring) -> f32 {
+    6.0 / tuned(ctx, s).omega.max(0.1)
 }
 
-/// One exact step of a damped spring toward `target` (physics.ts stepSpring). True while moving.
-fn step(x: &mut f32, v: &mut f32, target: f32, s: Spring, dt: f32) -> bool {
-    let (w, z) = (s.omega, s.zeta);
-    let d = *x - target;
-    if z > 0.9995 {
-        let b = *v + w * d;
-        let e = (-w * dt).exp();
-        *x = target + (d + b * dt) * e;
-        *v = (*v - w * b * dt) * e;
-    } else {
-        let wd = w * (1.0 - z * z).sqrt();
-        let b = (*v + z * w * d) / wd;
-        let e = (-z * w * dt).exp();
-        let (sin, cos) = (wd * dt).sin_cos();
-        let off = (d * cos + b * sin) * e;
-        *x = target + off;
-        *v = e * wd * (b * cos - d * sin) - z * w * off;
-    }
-    let settled = (*x - target).abs() < 5e-4 * target.abs().max(1.0) && v.abs() < 0.005;
-    if settled {
-        (*x, *v) = (target, 0.0);
-    }
-    !settled
-}
-
-/// A value that springs toward `target` and can be turned round at any time. Jumps when the part
-/// does not move.
+/// A value easing toward `target` on the expo curve (fast at first, then a long soft landing, never
+/// past it), from wherever it is, so it can be turned round at any time. `s` sets how long it takes.
+/// Jumps when the part does not move.
 pub fn spring_to(ctx: &egui::Context, part: Part, id: egui::Id, target: f32, s: Spring) -> f32 {
     if !moves(ctx, part) {
-        ctx.data_mut(|d| d.remove_temp::<(f32, f32)>(id));
+        ctx.data_mut(|d| d.remove_temp::<f32>(id));
         return target;
     }
-    let s = tuned(ctx, s);
     let dt = ctx.input(|i| i.stable_dt).min(1.0 / 20.0);
-    let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
-    if step(&mut x, &mut v, target, s, dt) {
+    let mut x = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
+    // expo_out covers 1 - 2^-10 of the way in `span` seconds: the same share every step
+    x += (target - x) * (1.0 - 2f32.powf(-10.0 * dt / span(ctx, s)));
+    if (x - target).abs() < 1e-3 * target.abs().max(1.0) {
+        x = target;
+    } else {
         ctx.request_repaint();
     }
-    ctx.data_mut(|d| d.insert_temp(id, (x, v)));
+    ctx.data_mut(|d| d.insert_temp(id, x));
     x
+}
+
+/// 0..1 on the expo curve for something that appeared `age` seconds ago; 1 when that part does not move.
+pub fn arrive(ctx: &egui::Context, part: Part, s: Spring, age: f32) -> f32 {
+    if !moves(ctx, part) { 1.0 } else { expo_out(age / span(ctx, s)) }
+}
+
+/// The one place things go past their size: a toggle that was just switched (an eye, a lock) or a
+/// button asking to confirm pops a little larger and settles (not on hover). Returns its scale;
+/// `on` is the toggle's state, a change starts the pop.
+pub fn pop(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let key = id.with("km_pop");
+    let (last, since) = ctx.data(|d| d.get_temp::<(bool, f64)>(key)).unwrap_or((on, f64::NEG_INFINITY));
+    let since = if last != on { now } else { since };
+    ctx.data_mut(|d| d.insert_temp(key, (on, since)));
+    use km_core::settings::MotionBounce;
+    let zeta = match cfg(ctx).bounce {
+        MotionBounce::None => return 1.0,
+        MotionBounce::Subtle => 0.5,
+        MotionBounce::Lively => 0.3,
+    };
+    if motion(ctx) == 0.0 || cfg(ctx).off[Part::Buttons as usize] {
+        return 1.0;
+    }
+    let age = (now - since) as f32 * motion(ctx);
+    if age > 0.6 {
+        return 1.0;
+    }
+    ctx.request_repaint();
+    0.7 + 0.3 * spring_at(age, Spring { omega: 22.0, zeta })
 }
 /// Rect scaled about its center (press squash, pop-in).
 pub fn scaled(r: egui::Rect, k: f32) -> egui::Rect {

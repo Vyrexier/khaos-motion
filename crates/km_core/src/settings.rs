@@ -72,6 +72,7 @@ pub struct Appearance {
     pub motion_toasts: bool,
     pub motion_rows: bool,
     pub motion_sweep: bool,
+    pub motion_tabs: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,11 +82,11 @@ pub enum MotionTempo {
     Quick,
 }
 
-/// How far springs go past where they land before settling.
+/// How far a switched toggle or a confirm button pops past its size (everything else eases on expo).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MotionBounce {
-    #[default]
     None,
+    #[default]
     Subtle,
     Lively,
 }
@@ -145,13 +146,14 @@ impl Default for Appearance {
             animation: UiAnimation::On,
             animation_speed: 1.0,
             motion_tempo: MotionTempo::Quick,
-            motion_bounce: MotionBounce::None,
+            motion_bounce: MotionBounce::Subtle,
             motion_buttons: true,
             motion_menus: true,
             motion_dialogs: true,
             motion_toasts: true,
             motion_rows: true,
             motion_sweep: true,
+            motion_tabs: true,
         }
     }
 }

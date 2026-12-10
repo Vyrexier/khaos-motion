@@ -50,7 +50,7 @@ fn nav(ui: &mut egui::Ui, app: &mut KhaosApp) {
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.label(RichText::new(format!("v{} · open source", km_core::APP_VERSION)).font(theme::mono(11.0)).color(MUTED));
         ui.add_space(8.0);
-        if nav_item(ui, "Donate", false).on_hover_text(format!("Support Khaos Motion: {}", km_core::DONATE_URL)).clicked() {
+        if donate_button(ui).on_hover_text(format!("Khaos Motion is free and open source. Support it: {}", km_core::DONATE_URL)).clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(km_core::DONATE_URL));
         }
         if nav_item(ui, "Settings", false).clicked() {
@@ -59,14 +59,65 @@ fn nav(ui: &mut egui::Ui, app: &mut KhaosApp) {
     });
 }
 
+/// Donate: a brand-blue card with a heart that beats now and then and a sheen that crosses it, so
+/// it reads as something to do rather than one more menu entry.
+fn donate_button(ui: &mut egui::Ui) -> egui::Response {
+    let (slot, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let ctx = ui.ctx().clone();
+    let rect = crate::widgets::squash(ui, slot, &resp, 0.96, 1.02);
+    let t = ctx.input(|i| i.time) as f32;
+    let moving = theme::motion(&ctx) > 0.0;
+    let p = ui.painter().with_clip_rect(rect.expand(2.0));
+    let top = if resp.hovered() { Color32::from_rgb(0x3A, 0x66, 0xFF) } else { theme::BRAND };
+    // two-tone fill: brand blue fading to a deeper blue toward the bottom
+    let mut mesh = egui::Mesh::default();
+    let deep = Color32::from_rgb(0x12, 0x33, 0xB8);
+    for (pos, col) in [(rect.left_top(), top), (rect.right_top(), top), (rect.right_bottom(), deep), (rect.left_bottom(), deep)] {
+        mesh.colored_vertex(pos, col);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+    // a sheen crosses every few seconds
+    if moving {
+        let phase = (t / 3.2).fract();
+        let x = rect.min.x - 60.0 + (rect.width() + 120.0) * theme::expo_out(phase / 0.35);
+        if phase < 0.35 {
+            let sheen = vec![egui::pos2(x, rect.min.y), egui::pos2(x + 28.0, rect.min.y), egui::pos2(x + 8.0, rect.max.y), egui::pos2(x - 20.0, rect.max.y)];
+            p.add(egui::Shape::convex_polygon(sheen, Color32::from_white_alpha(38), Stroke::NONE));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(if phase < 0.4 { 16 } else { 200 }));
+    }
+    p.rect_stroke(rect, R_CARD, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Inside);
+    // heart: beats twice, then rests
+    let beat = if moving { let b = (t / 2.4).fract(); 1.0 + 0.18 * ((b * 2.0 * std::f32::consts::TAU).sin().max(0.0)) * (b < 0.5) as u8 as f32 } else { 1.0 };
+    let hc = rect.left_center() + vec2(22.0, 1.0);
+    let s = 6.0 * beat;
+    // two lobes and a point (egui fills only convex shapes)
+    let r = s * 0.55;
+    for dx in [-0.5, 0.5] {
+        p.circle_filled(hc + vec2(dx * s, -0.35 * s), r, Color32::WHITE);
+    }
+    p.add(egui::Shape::convex_polygon(vec![hc + vec2(-s * 1.02, -0.15 * s), hc + vec2(s * 1.02, -0.15 * s), hc + vec2(0.0, s * 1.05)], Color32::WHITE, Stroke::NONE));
+    p.text(rect.left_center() + vec2(40.0, -8.0), Align2::LEFT_CENTER, "Support Khaos Motion", theme::medium(13.0), Color32::WHITE);
+    p.text(rect.left_center() + vec2(40.0, 9.0), Align2::LEFT_CENTER, "Free and open source", theme::body(11.0), Color32::from_white_alpha(200));
+    resp
+}
+
 pub fn nav_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    // the picked item's highlight slides between items: it is drawn into a slot kept under the
+    // first item of the list each frame, so it passes under the other labels
+    let group = ui.scope_id().with("nav_slide");
+    let slot = crate::widgets::slide_slot(ui, group);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let p = ui.painter();
-    if active || resp.hovered() {
+    if resp.hovered() && !active {
         p.rect_filled(rect, R_CONTROL, RAISED);
     }
     if active {
-        p.rect_filled(egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, theme::BRAND);
+        let r = crate::widgets::slide_rect(ui.ctx(), group, rect);
+        let bar = egui::Rect::from_min_size(r.min, vec2(2.0, r.height()));
+        p.set(slot, egui::Shape::Vec(vec![egui::Shape::rect_filled(r, R_CONTROL, RAISED), egui::Shape::rect_filled(bar, 0.0, theme::BRAND)]));
     }
     let color = if active { TEXT } else { TEXT2 };
     p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, label, theme::body(14.0), color);
@@ -376,8 +427,9 @@ pub fn empty(ui: &mut egui::Ui, title: &str, text: &str) {
 pub fn new_project_form(ui: &mut egui::Ui, form: &mut NewProjectForm, title: &str, close: &mut bool, create: &mut Option<NewProjectForm>) {
     use crate::widgets::{dialog_button, hot_value};
     ui.set_width(440.0);
-    ui.label(RichText::new(title).font(theme::medium(13.0)).color(TEXT));
-    ui.add_space(12.0);
+    let about = if title.starts_with("Composition") { "Size, frame rate and length of the open comp" } else { "Size, frame rate and length of the new project" };
+    crate::widgets::dialog_header(ui, title, about);
+    ui.add_space(14.0);
     let label = |ui: &mut egui::Ui, text: &str| {
         let (r, _) = ui.allocate_exact_size(vec2(96.0, 20.0), Sense::hover());
         ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, theme::body(12.0), TEXT2);
