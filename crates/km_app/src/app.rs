@@ -118,6 +118,8 @@ pub enum Tab {
     Tracker,
     /// record from the microphone through live effects (Vault: 76 - Audio FX & Voice Over)
     VoiceOver,
+    /// AE Composition Settings: the open comp's size, rate, length, background and work area
+    CompSettings,
 }
 
 pub struct Doc {
@@ -191,7 +193,7 @@ impl Doc {
         let s = dock.main_surface_mut();
         let [top, _] = s.split_below(egui_dock::NodeIndex::root(), 0.70, vec![Tab::Timeline, Tab::Queue]);
         let [_, viewer] = s.split_right(top, 0.17, vec![Tab::Viewer]);
-        let [_, props] = s.split_right(viewer, 0.74, vec![Tab::Properties]);
+        let [_, props] = s.split_right(viewer, 0.74, vec![Tab::Properties, Tab::CompSettings]);
         s.split_below(props, 0.58, vec![Tab::Effects, Tab::Audio]);
         let selected = project.comp().layers.first().map(|l| l.id);
         Doc {
@@ -407,6 +409,12 @@ pub struct KhaosApp {
     /// when the current screen appeared, for its fade-in
     pub screen_since: f64,
     shown_screen: Option<Screen>,
+    /// screen change waiting for a picture of the old screen (to push it out beside the new one)
+    push_pending: Option<Screen>,
+    /// the old screen's picture and when the push began
+    push: Option<(egui::TextureHandle, f64)>,
+    /// where the screenshot callback leaves the old page's picture
+    push_shot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 impl KhaosApp {
@@ -456,6 +464,9 @@ impl KhaosApp {
             started: None,
             screen_since: 0.0,
             shown_screen: None,
+            push_pending: None,
+            push: None,
+            push_shot: Default::default(),
             mcp: None,
             voice: Default::default(),
             popup_open: Default::default(),
@@ -1063,7 +1074,7 @@ impl KhaosApp {
 
 /// Intro length at speed 1: the mark springs in (0..INTRO_SWEEP), then a blue sweep wipes it off
 /// and Home is there behind it.
-const INTRO: f64 = 1.5;
+const INTRO: f64 = 1.45;
 const INTRO_SWEEP: f32 = 0.9;
 
 pub fn ease_out(t: f32) -> f32 {
@@ -1100,34 +1111,6 @@ fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle,
     p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, 2.0)), 1.0, theme::BRAND_LINE);
 }
 
-/// The wipe at the end of the intro and between screens: three slanted bands in the brand blues
-/// cross left to right one just after another; behind them the app is already there, ahead of the
-/// first one the intro (or, between screens, a blank page) still shows. `k` 0..1.
-fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: Option<&egui::TextureHandle>, k: f32) {
-    let band = 110.0;
-    let slant = rect.height() * 0.25;
-    let travel = rect.width() + 2.0 * band + slant;
-    // leading band first: light, brand, deep; each starts a little after the one before
-    let bands = [(0.0, Color32::from_rgb(0x7C, 0x9B, 0xFF)), (0.12, theme::BRAND_LINE), (0.24, Color32::from_rgb(0x0E, 0x2A, 0x99))];
-    let edge_of = |delay: f32| rect.min.x - band - slant + travel * ease_out(((k - delay) / (1.0 - 0.24)).clamp(0.0, 1.0));
-    let lead = edge_of(0.0);
-    let ahead = egui::Rect::from_min_max(egui::pos2(lead + band, rect.min.y), rect.max);
-    if ahead.width() > 0.0 {
-        match logo {
-            Some(logo) => intro_screen(&p.with_clip_rect(ahead), rect, logo, INTRO_SWEEP),
-            None => {
-                p.with_clip_rect(ahead).rect_filled(rect, 0.0, theme::BG);
-            }
-        }
-    }
-    let (t, b) = (rect.min.y, rect.max.y);
-    let quad = |x0: f32, x1: f32| vec![egui::pos2(x0 + slant, t), egui::pos2(x1 + slant, t), egui::pos2(x1, b), egui::pos2(x0, b)];
-    // the last band is drawn first so the leading one stays on top
-    for (delay, color) in bands.iter().rev() {
-        let edge = edge_of(*delay);
-        p.add(egui::Shape::convex_polygon(quad(edge, edge + band), *color, egui::Stroke::NONE));
-    }
-}
 /// The app's only title bar: logo, editor menus, the file name, and window buttons.
 /// The window has no Windows decorations, so dragging, double-click maximize and edge resizing live here.
 fn title_bar(ui: &mut egui::Ui, app: &mut KhaosApp) {
@@ -1487,36 +1470,53 @@ impl eframe::App for KhaosApp {
                 intro_screen(ui.painter(), ui.max_rect(), &self.logo, secs);
                 return;
             }
-            // the app draws below as usual; the sweep wipes the intro off on top of it
-            // Tooltip order: on top of everything, and not scaled like a popup
-            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("intro_sweep")));
-            intro_sweep(&top, ui.max_rect(), Some(&self.logo), (secs - INTRO_SWEEP) / (INTRO as f32 - INTRO_SWEEP));
+            // the intro and Home side by side: Home pushes the intro out to the left (moved at the
+            // end of the frame by `draw_push`); Tooltip order keeps the intro on top and unmoved by popups
+            let k = theme::expo_out((secs - INTRO_SWEEP) / (INTRO as f32 - INTRO_SWEEP));
+            let screen = ui.max_rect();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("intro_push_dx"), (1.0 - k) * screen.width()));
+            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("intro_push")));
+            let at = screen.translate(egui::vec2(-k * screen.width(), 0.0));
+            intro_screen(&top.with_clip_rect(at), at, &self.logo, INTRO_SWEEP);
         }
-        // Home <-> Editor: the same sweep, with the new screen behind the band (Liquid Glass Sweep)
-        let sweep_key = egui::Id::unique("screen_sweep");
-        if self.shown_screen != Some(self.screen) {
-            if self.shown_screen.is_some() && sweep {
-                ctx.data_mut(|d| d.insert_temp(sweep_key, now));
+        // Changing screens (Home, editor, Settings): the two pages sit side by side and the new one
+        // pushes the old one out. The old page is photographed first (this frame still draws it),
+        // then drawn as a picture sliding left while the new, live page slides in from the right.
+        if let Some(old) = self.shown_screen
+            && old != self.screen
+            && self.push_pending.is_none()
+            && sweep
+        {
+            self.push_pending = Some(self.screen);
+            self.screen = old;
+            let (slot, c2) = (self.push_shot.clone(), ctx.clone());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                *slot.lock().expect("push shot") = Some(image);
+                c2.request_repaint();
+            })));
+            ctx.request_repaint();
+        }
+        if self.push_pending.is_some() {
+            let shot = self.push_shot.lock().expect("push shot").take();
+            if let Some(image) = shot {
+                let tex = ctx.load_texture("screen_push_old", (*image).clone(), egui::TextureOptions::LINEAR);
+                self.screen = self.push_pending.take().expect("checked");
+                self.push = Some((tex, now));
+            } else if now - self.screen_since > 1.0 {
+                // no picture came: just change
+                self.screen = self.push_pending.take().expect("checked");
             }
+        }
+        if self.shown_screen != Some(self.screen) {
             self.shown_screen = Some(self.screen);
             self.screen_since = now;
-        }
-        if let Some(since) = ctx.data(|d| d.get_temp::<f64>(sweep_key)) {
-            let k = ((now - since) * speed / 0.7) as f32;
-            if k < 1.0 && sweep {
-                let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("screen_sweep_paint")));
-                intro_sweep(&top, ui.max_rect(), None, k);
-                ctx.request_repaint();
-            } else {
-                ctx.data_mut(|d| d.remove_temp::<f64>(sweep_key));
-            }
         }
         let fade = match anim {
             UiAnimation::On => 0.28 / speed,
             UiAnimation::Reduced => 0.12,
             UiAnimation::Off => 0.0,
         };
-        let k = if fade > 0.0 { ((now - self.screen_since) / fade).clamp(0.0, 1.0) as f32 } else { 1.0 };
+        let k = if fade > 0.0 && self.push.is_none() { ((now - self.screen_since) / fade).clamp(0.0, 1.0) as f32 } else { 1.0 };
         if k < 1.0 {
             ui.multiply_opacity(ease_out(k));
             ctx.request_repaint();
@@ -1555,10 +1555,46 @@ impl eframe::App for KhaosApp {
         self.save_settings_if_changed(&ctx);
         self.window_title(&ctx);
         crate::widgets::animate_popups(&ctx, &mut self.popup_open, anim, self.settings.appearance.animation_speed);
+        draw_push(self, &ctx);
     }
+
+
 
     fn on_exit(&mut self) {
         self.settings.clamp();
         let _ = self.settings.save_to(&self.settings_path);
     }
+}
+
+/// The screen change push: every layer of the new page is moved right by what is left of the
+/// way, and the old page's picture sits just left of it, both easing on expo.
+fn draw_push(app: &mut KhaosApp, ctx: &egui::Context) {
+    // the intro handing over to Home: only the live page moves here, the intro draws itself
+    if let Some(dx) = ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("intro_push_dx"))) {
+        for l in ctx.memory(|m| m.areas().visible_layer_ids()) {
+            if l.order != egui::Order::Tooltip {
+                ctx.transform_layer_shapes(l, egui::emath::TSTransform::from_translation(egui::vec2(dx, 0.0)));
+            }
+        }
+    }
+    let Some((tex, since)) = &app.push else { return };
+    let span = 0.55 / app.settings.appearance.animation_speed.max(0.1) as f64;
+    let k = theme::expo_out(((ctx.input(|i| i.time) - since) / span) as f32);
+    if k >= 1.0 {
+        app.push = None;
+        return;
+    }
+    let screen = ctx.content_rect();
+    let dx = (1.0 - k) * screen.width();
+    for l in ctx.memory(|m| m.areas().visible_layer_ids()) {
+        if l.order != egui::Order::Tooltip {
+            ctx.transform_layer_shapes(l, egui::emath::TSTransform::from_translation(egui::vec2(dx, 0.0)));
+        }
+    }
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("screen_push")));
+    let old = screen.translate(egui::vec2(dx - screen.width(), 0.0));
+    p.image(tex.id(), old, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    // a hairline where the two pages meet
+    p.vline(old.max.x, screen.y_range(), egui::Stroke::new(1.0, theme::BRAND_LINE));
+    ctx.request_repaint();
 }

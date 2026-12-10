@@ -238,8 +238,8 @@ pub const DIALOG: Spring = Spring { omega: 16.0, zeta: 0.6 };
 pub const TOAST: Spring = DIALOG;
 /// Rows opening like the accordion tiles: stiffness 300, damping 20 (~10% past, then settles).
 pub const ROWS: Spring = Spring { omega: 17.32, zeta: 0.577 };
-/// A menu rolling out of its button: quicker than Liquid Glass' period 0.94 s, in place by ~0.25 s.
-pub const MENU: Spring = Spring { omega: 24.0, zeta: 0.82 };
+/// A menu rolling out of its button: ~0.27 s at the Quick tempo, ~0.43 s at Default.
+pub const MENU: Spring = Spring { omega: 14.0, zeta: 0.82 };
 
 /// Which kinds of motion Settings › Appearance has turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

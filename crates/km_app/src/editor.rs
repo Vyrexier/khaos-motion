@@ -556,7 +556,7 @@ pub fn menus(ui: &mut egui::Ui, app: &mut KhaosApp) {
             }
         });
         ui.menu_button("Window", |ui| {
-            for (tab, name) in [(Tab::Properties, "Properties"), (Tab::EffectControls, "Effect Controls"), (Tab::Effects, "Effects & Presets"), (Tab::Audio, "Audio"), (Tab::Tracker, "Tracker"), (Tab::VoiceOver, "Voice Over"), (Tab::Queue, "Render Queue"), (Tab::Project, "Project")] {
+            for (tab, name) in [(Tab::Properties, "Properties"), (Tab::CompSettings, "Composition Settings"), (Tab::EffectControls, "Effect Controls"), (Tab::Effects, "Effects & Presets"), (Tab::Audio, "Audio"), (Tab::Tracker, "Tracker"), (Tab::VoiceOver, "Voice Over"), (Tab::Queue, "Render Queue"), (Tab::Project, "Project")] {
                 if ui.button(name).clicked() {
                     doc.open_tab(tab);
                 }
@@ -730,6 +730,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
             Tab::Properties => "Properties".into(),
             Tab::Timeline => comp.into(),
             Tab::Audio => "Audio".into(),
+            Tab::CompSettings => "Composition Settings".into(),
             Tab::Effects => "Effects & Presets".into(),
             Tab::Tracker => "Tracker".into(),
             Tab::VoiceOver => "Voice Over".into(),
@@ -769,7 +770,12 @@ impl egui_dock::TabViewer for Tabs<'_> {
         // the tab line slides; a newly opened tab's page slides in from the side it came from
         let dx = ui.data(|d| d.get_temp::<Rect>(egui::Id::unique(("tab_btn", *tab)))).map(|btn| widgets::tab_motion(ui, btn)).unwrap_or(0.0);
         if dx.abs() > 0.5 {
-            ui.with_visual_transform(egui::emath::TSTransform::from_translation(vec2(dx, 0.0)), |ui| self.tab_body(ui, tab));
+            // laid out shifted, but clipped to the panel so nothing slides over its neighbours
+            let clip = ui.clip_rect().intersect(ui.max_rect());
+            let mut moved = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().translate(vec2(dx, 0.0))).layout(*ui.layout()));
+            moved.set_clip_rect(clip);
+            self.tab_body(&mut moved, tab);
+            ui.allocate_rect(ui.max_rect(), Sense::hover());
         } else {
             self.tab_body(ui, tab);
         }
@@ -787,6 +793,13 @@ impl Tabs<'_> {
             }
             Tab::Timeline => timeline(ui, self.doc, self.easy, self.peaks, self.cached, self.on_disk),
             Tab::Audio => padded(ui, |ui| audio_panel(ui, self.doc, self.peak)),
+            Tab::CompSettings => padded(ui, |ui| {
+                let comp = self.doc.project.comp_mut();
+                let about = format!("{}  ·  size, frame rate, length and work area", comp.name);
+                widgets::dialog_header(ui, "Composition Settings", &about);
+                ui.add_space(10.0);
+                comp_settings(ui, comp);
+            }),
             Tab::Effects => padded(ui, |ui| effect_library(ui, self.doc)),
             Tab::EffectControls => padded(ui, |ui| effect_controls(ui, self.doc, self.easy)),
             Tab::Tracker => padded(ui, |ui| tracker_panel(ui, self.doc)),
@@ -3762,10 +3775,10 @@ fn align_panel(ui: &mut egui::Ui, doc: &mut Doc, renderer: Option<&crate::render
 }
 
 fn comp_settings(ui: &mut egui::Ui, comp: &mut Comp) {
-    ui.label(RichText::new("Properties: Composition").font(theme::body(12.0)).color(MUTED));
-    ui.add_space(4.0);
-    ui.add(egui::TextEdit::singleline(&mut comp.name).font(theme::medium(12.0)).frame(egui::Frame::NONE));
     egui::Grid::new("comp").num_columns(2).spacing(vec2(12.0, 2.0)).show(ui, |ui| {
+        ui.label(RichText::new("Name").font(theme::body(12.0)).color(TEXT2));
+        ui.add(egui::TextEdit::singleline(&mut comp.name).font(theme::medium(12.0)).desired_width(180.0));
+        ui.end_row();
         ui.label(RichText::new("Size").font(theme::body(12.0)).color(TEXT2));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;

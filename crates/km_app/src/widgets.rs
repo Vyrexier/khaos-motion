@@ -641,7 +641,8 @@ pub fn tab_motion(ui: &egui::Ui, btn: Rect) -> f32 {
     ctx.data_mut(|d| d.insert_temp(group, (btn.min.x, frame, since, dir)));
     let line = slide_rect(ctx, group.with("line"), Rect::from_min_max(pos2(btn.min.x, btn.max.y - 2.0), btn.max));
     let bar = Rect::from_x_y_ranges(ui.max_rect().x_range(), btn.y_range());
-    ui.painter().with_clip_rect(bar).rect_filled(line, 0.0, BRAND);
+    // its own layer above the dock, which paints its tab bar after the tab's content
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, group.with("line_layer"))).with_clip_rect(bar).rect_filled(line, 0.0, BRAND);
     let p = theme::arrive(ctx, Part::Tabs, SLIDE, (now - since) as f32);
     (1.0 - p) * dir * 56.0
 }
