@@ -793,13 +793,9 @@ impl Tabs<'_> {
             }
             Tab::Timeline => timeline(ui, self.doc, self.easy, self.peaks, self.cached, self.on_disk),
             Tab::Audio => padded(ui, |ui| audio_panel(ui, self.doc, self.peak)),
-            Tab::CompSettings => padded(ui, |ui| {
-                let comp = self.doc.project.comp_mut();
-                let about = format!("{}  ·  size, frame rate, length and work area", comp.name);
-                widgets::dialog_header(ui, "Composition Settings", &about);
-                ui.add_space(10.0);
-                comp_settings(ui, comp);
-            }),
+            // no animated header here: the tab already names it, and replaying the header every time
+            // the tab opened looked like a page reloading
+            Tab::CompSettings => padded(ui, |ui| comp_settings(ui, self.doc.project.comp_mut())),
             Tab::Effects => padded(ui, |ui| effect_library(ui, self.doc)),
             Tab::EffectControls => padded(ui, |ui| effect_controls(ui, self.doc, self.easy)),
             Tab::Tracker => padded(ui, |ui| tracker_panel(ui, self.doc)),

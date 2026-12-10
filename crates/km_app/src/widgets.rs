@@ -626,8 +626,7 @@ pub fn dialog_header(ui: &mut egui::Ui, title: &str, about: &str) {
         ctx.request_repaint();
     }
 }
-/// A docked panel tab: a brand line under the open tab of each tab bar slides to the newly opened
-/// one, and the new tab's content slides in from that side. Call at the start of the tab's `ui`
+/// A docked panel tab: the newly opened tab's content slides in from the side its tab is on. Call at the start of the tab's `ui`
 /// with its button's box (from `on_tab_button`); returns the content's sideways offset.
 pub fn tab_motion(ui: &egui::Ui, btn: Rect) -> f32 {
     use theme::{Part, SLIDE};
@@ -639,10 +638,7 @@ pub fn tab_motion(ui: &egui::Ui, btn: Rect) -> f32 {
     let (last_x, last_frame, since, dir) = ctx.data(|d| d.get_temp::<(f32, u64, f64, f32)>(group)).unwrap_or((btn.min.x, frame, f64::NEG_INFINITY, 0.0));
     let (since, dir) = if (last_x - btn.min.x).abs() > 1.0 && last_frame + 2 >= frame { (now, (btn.min.x - last_x).signum()) } else { (since, dir) };
     ctx.data_mut(|d| d.insert_temp(group, (btn.min.x, frame, since, dir)));
-    let line = slide_rect(ctx, group.with("line"), Rect::from_min_max(pos2(btn.min.x, btn.max.y - 2.0), btn.max));
-    let bar = Rect::from_x_y_ranges(ui.max_rect().x_range(), btn.y_range());
-    // its own layer above the dock, which paints its tab bar after the tab's content
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, group.with("line_layer"))).with_clip_rect(bar).rect_filled(line, 0.0, BRAND);
+    // the open tab shows by its lighter fill (the dock style), no line under it
     let p = theme::arrive(ctx, Part::Tabs, SLIDE, (now - since) as f32);
     (1.0 - p) * dir * 56.0
 }
