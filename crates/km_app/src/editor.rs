@@ -841,10 +841,13 @@ fn group_row(ui: &mut egui::Ui, layer: &mut Layer, sound: bool, g: usize, t: f64
         }
         KeyNav::None => {}
     }
-    if stopwatch(ui, animated).clicked() {
+    let sw = stopwatch(ui, animated);
+    if sw.clicked() && ui.input(|i| i.modifiers.alt) {
+        crate::expr_ui::toggle(ui, layer_id, g, &mut props);
+    } else if sw.clicked() {
         for p in props.iter_mut() {
             if animated {
-                p.v = p.value_at(t);
+                p.v = p.keyed_at(t);
                 p.keys.clear();
             } else {
                 p.toggle_key(t);
@@ -853,6 +856,7 @@ fn group_row(ui: &mut egui::Ui, layer: &mut Layer, sound: bool, g: usize, t: f64
         }
         *graph_sel = g;
     }
+    crate::expr_ui::mark(ui, layer_id, g, &group.name, &mut props, t);
     let selected = *graph_sel == g;
     let name_font = if selected {
         theme::medium(12.0)

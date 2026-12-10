@@ -11,3 +11,4 @@ toml = "0.9"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 dirs = "6"
+mlua = { version = "0.12", features = ["luau"] }

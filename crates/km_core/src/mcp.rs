@@ -67,6 +67,8 @@ pub fn tools() -> Value {
         { "name": "set_keyframes", "description": "Replace all keyframes of a number property (same names as set_property; a color takes [r,g,b] values). An empty list removes the animation and keeps the current value.",
           "inputSchema": obj(json!({ "layer": id, "property": {"type":"string"},
               "keys": {"type":"array","items": obj(json!({ "time": {"type":"number"}, "value": value, "ease": ease }), &["time","value"])} }), &["layer","property","keys"]) },
+        { "name": "set_expression", "description": "Give a number property an AE-style expression in Luau (same names as set_property), run on top of its keyed value every frame. Helpers: time, value, wiggle(freq, amp [, octaves, amp_mult, t]), loopOut/loopIn(\"cycle\"|\"pingpong\"|\"offset\"), valueAtTime(t), random(...), noise(x), linear/ease/easeIn/easeOut(t, tMin, tMax, a, b), clamp, math.*. One line needs no return; a script ends with return. An empty expression removes it. Returns the value at the playhead or the error.",
+          "inputSchema": obj(json!({ "layer": id, "property": {"type":"string"}, "expression": {"type":"string"}, "enabled": {"type":"boolean"} }), &["layer","property","expression"]) },
         { "name": "add_effect", "description": "Add an effect at the bottom of a layer's stack (effects run top to bottom). params: {\"param name\": value}. Returns its index.",
           "inputSchema": obj(json!({ "layer": id, "effect": {"type":"string","description":"effect name from list_effects"}, "params": {"type":"object"} }), &["layer","effect"]) },
         { "name": "update_effect", "description": "Turn an effect on/off or move it to another place in the stack.",

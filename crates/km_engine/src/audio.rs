@@ -89,7 +89,7 @@ pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
             Some(p) => p.value_at(t),
             None => t - c.origin,
         };
-        let flat = c.levels.iter().all(|p| p.keys.is_empty());
+        let flat = c.levels.iter().all(|p| !p.animated());
         let gains = |t: f64| [0, 1].map(|ch| km_core::project::db_to_gain(c.levels[ch].value_at(t)));
         let mut gain = gains(t0);
         // the remap and level curves are read every 32 samples and blended between (a bezier solve per sample is too slow)
@@ -414,7 +414,7 @@ mod tests {
         use km_core::anim::{Key, Prop};
         // a ramp: the sample value is its own time in seconds
         let ramp: Vec<f32> = (0..RATE as usize).flat_map(|f| [f as f32 / RATE as f32; 2]).collect();
-        let remap = Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, 1.0)] };
+        let remap = Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, 1.0)], expr: None };
         let clips = vec![Clip { samples: Arc::new(ramp), start: 0.0, end: 2.0, origin: 0.0, levels: Default::default(), remap: Some(remap) }];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 1.0);
@@ -426,7 +426,7 @@ mod tests {
         use km_core::anim::{Key, Prop};
         let tone = Arc::new(vec![0.5f32; RATE as usize * 4]); // 2 s
         // left -6 dB fixed, right fades from 0 dB to silence over 2 s
-        let levels = [Prop { v: -6.0, keys: vec![] }, Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, -96.0)] }];
+        let levels = [Prop { v: -6.0, keys: vec![], expr: None }, Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, -96.0)], expr: None }];
         let clips = vec![Clip { samples: tone, start: 0.0, end: 2.0, origin: 0.0, levels, remap: None }];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 0.0);

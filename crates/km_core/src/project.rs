@@ -339,7 +339,7 @@ impl FrameBlend {
 }
 
 fn levels_untouched(l: &[Prop; 2]) -> bool {
-    l.iter().all(|p| p.v == 0.0 && p.keys.is_empty())
+    l.iter().all(|p| p.v == 0.0 && !p.animated())
 }
 
 /// dB to a linear gain; -96 dB and below is silence.
@@ -390,7 +390,7 @@ impl Layer {
     pub fn toggle_time_remap(&mut self) {
         self.time_remap = match self.time_remap {
             Some(_) => None,
-            None => Some(Prop { v: 0.0, keys: vec![Key::new(self.start, self.source_time(self.start)), Key::new(self.end, self.source_time(self.end))] }),
+            None => Some(Prop { v: 0.0, keys: vec![Key::new(self.start, self.source_time(self.start)), Key::new(self.end, self.source_time(self.end))], expr: None }),
         };
     }
 

@@ -2035,7 +2035,7 @@ impl Renderer {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             format!("{:?}{:?}{}", layer.masks, w, res).hash(&mut h);
             // keyframed feather/opacity/expansion change with time
-            if layer.masks.iter().any(|m| !m.path_keys.is_empty() || [&m.feather, &m.opacity, &m.expansion].iter().any(|p| !p.keys.is_empty())) {
+            if layer.masks.iter().any(|m| !m.path_keys.is_empty() || [&m.feather, &m.opacity, &m.expansion].iter().any(|p| p.animated())) {
                 t.to_bits().hash(&mut h);
             }
             size.hash(&mut h);

@@ -243,6 +243,7 @@ fn call(app: &mut KhaosApp, ctx: &egui::Context, name: &str, a: &Value) -> R {
         }
         "set_property" => set_property(app, a),
         "set_keyframes" => set_keyframes(app, a),
+        "set_expression" => set_expression(app, a),
         "add_effect" => add_effect(app, a),
         "update_effect" => {
             let doc = cur(app)?;
@@ -1131,6 +1132,26 @@ fn set_property(app: &mut KhaosApp, a: &Value) -> R {
         Some(t) => format!("{prop} keyed at {t:.3}s"),
         None => format!("{prop} set"),
     }))
+}
+
+fn set_expression(app: &mut KhaosApp, a: &Value) -> R {
+    let doc = cur(app)?;
+    let li = layer(doc, a)?;
+    let prop = a["property"].as_str().ok_or("property is needed")?;
+    let src = a["expression"].as_str().ok_or("expression must be text")?;
+    let on = a["enabled"].as_bool().unwrap_or(true);
+    let t = doc.time;
+    let l = &mut doc.project.comp_mut().layers[li];
+    let tg = target(l, prop)?;
+    let ps = props(l, &tg).ok_or_else(|| format!("{prop} can't take an expression"))?;
+    let mut out = Vec::new();
+    for p in ps {
+        p.expr = (!src.trim().is_empty()).then(|| km_core::expr::Expr { on, ..km_core::expr::Expr::new(src) });
+        if p.expr.is_some() {
+            out.push(km_core::expr::check(p, t).map_err(|e| format!("{prop}: {e} (kept; it uses the keyed value until fixed)"))?);
+        }
+    }
+    Ok(text(if out.is_empty() { format!("{prop}: expression removed") } else { format!("{prop} = {out:?} at {t:.3}s") }))
 }
 
 fn set_keyframes(app: &mut KhaosApp, a: &Value) -> R {

@@ -1,8 +1,10 @@
 //! Khaos Motion core: data model, keyframes, project files and settings. No UI here.
+#![recursion_limit = "256"]
 pub mod anim;
 pub mod beat;
 pub mod dsp;
 pub mod export;
+pub mod expr;
 pub mod file;
 pub mod fx;
 pub mod mcp;

@@ -66,6 +66,9 @@ pub struct Prop {
     pub v: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<Key>,
+    /// AE expression (Luau) run on top of the keyed value
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<crate::expr::Expr>,
 }
 
 fn bez(a: f64, b: f64, t: f64) -> f64 {
@@ -97,14 +100,21 @@ const SAME_TIME: f64 = 1e-4;
 
 impl Prop {
     pub fn new(v: f64) -> Self {
-        Prop { v, keys: Vec::new() }
+        Prop { v, keys: Vec::new(), expr: None }
     }
 
+    /// Changes over time: keyframed, or driven by an expression.
     pub fn animated(&self) -> bool {
-        !self.keys.is_empty()
+        !self.keys.is_empty() || self.expr.as_ref().is_some_and(|e| e.on)
     }
 
     pub fn value_at(&self, t: f64) -> f64 {
+        let keyed = self.keyed_at(t);
+        if self.expr.is_some() { crate::expr::eval(self, t, keyed) } else { keyed }
+    }
+
+    /// The value from the keyframes alone (what `value` is inside an expression).
+    pub fn keyed_at(&self, t: f64) -> f64 {
         let k = &self.keys;
         let (Some(first), Some(last)) = (k.first(), k.last()) else { return self.v };
         if t <= first.t {
@@ -149,7 +159,7 @@ impl Prop {
     }
 
     pub fn toggle_key(&mut self, t: f64) {
-        let v = self.value_at(t);
+        let v = self.keyed_at(t);
         if let Some(i) = self.keys.iter().position(|k| (k.t - t).abs() < SAME_TIME) {
             self.keys.remove(i);
             if self.keys.is_empty() {

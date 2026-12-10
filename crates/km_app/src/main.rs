@@ -4,6 +4,7 @@ mod app;
 pub use km_engine::{ai, audio, flow, fonts, fxgpu, media, model, render, theme};
 mod editor;
 mod export_ui;
+mod expr_ui;
 mod home;
 mod keys;
 mod motionpath;

@@ -25,7 +25,7 @@ pub fn levels(samples: &[f32], rate: u32, fps: f64) -> Vec<[f32; 3]> {
 /// One keyframe per frame from `values`, starting at comp time `start`.
 pub fn keyed(values: impl IntoIterator<Item = f64>, start: f64, fps: f64) -> Prop {
     let keys: Vec<Key> = values.into_iter().enumerate().map(|(i, v)| Key::new(start + i as f64 / fps, v)).collect();
-    Prop { v: keys.first().map(|k| k.v).unwrap_or(0.0), keys }
+    Prop { v: keys.first().map(|k| k.v).unwrap_or(0.0), keys, expr: None }
 }
 
 /// Beat (onset) times in seconds from the start of the sound: moments where it gets suddenly
