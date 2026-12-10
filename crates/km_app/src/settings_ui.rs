@@ -378,7 +378,10 @@ fn performance(ui: &mut egui::Ui, s: &mut Settings, total: u64) {
             p.vram_percent = v.round() as _;
         }
     });
-    setting(ui, "Disk cache size", "Rendered frames kept on disk between sessions", |ui| {
+    setting(ui, "Cache frames when idle", "While you're not doing anything, the work area renders into the cache (green bar) so it plays smoothly", |ui| {
+        ui.checkbox(&mut p.idle_cache, "");
+    });
+    setting(ui, "Disk cache size", "Frames that don't fit in RAM go to disk (blue bar); emptied when the app closes", |ui| {
         ui.add(egui::DragValue::new(&mut p.disk_cache_gb).range(1..=2000).suffix(" GB"));
     });
     let dir = p.cache_dir.clone().unwrap_or_else(|| km_core::file::data_dir().join("Cache"));

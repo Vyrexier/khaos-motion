@@ -80,6 +80,8 @@ pub struct Performance {
     pub vram_percent: u8,
     pub disk_cache_gb: u32,
     pub cache_dir: Option<PathBuf>,
+    /// render the work area into the cache while nothing happens (AE: Cache Frames When Idle)
+    pub idle_cache: bool,
 }
 
 impl Default for Settings {
@@ -124,7 +126,7 @@ impl Default for Timeline {
 
 impl Default for Performance {
     fn default() -> Self {
-        Performance { ram_percent: 60, ram_reserve_gb: 4, vram_percent: 75, disk_cache_gb: 20, cache_dir: None }
+        Performance { ram_percent: 60, ram_reserve_gb: 4, vram_percent: 75, disk_cache_gb: 20, cache_dir: None, idle_cache: true }
     }
 }
 

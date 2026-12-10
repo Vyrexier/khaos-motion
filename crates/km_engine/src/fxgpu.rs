@@ -1167,8 +1167,9 @@ impl Fx {
                 let at = g.at(t);
                 // Mesh Warp bends along curves between its few points; Liquify's dense field is used as is
                 let (points, offs) = if e.kind == EffectKind::MeshWarp {
-                    const N: usize = 32;
-                    ([N as u32 + 1; 2], g.smooth(&at, N))
+                    // a few samples per cell so the curves stay smooth on fine grids too
+                    let n = (g.cols.max(g.rows) * 4).clamp(32, 128);
+                    ([n as u32 + 1; 2], g.smooth(&at, n))
                 } else {
                     ([g.cols as u32 + 1, g.rows as u32 + 1], at)
                 };

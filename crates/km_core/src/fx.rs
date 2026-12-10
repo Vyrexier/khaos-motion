@@ -466,7 +466,7 @@ const DEPTH_MAP: &[ParamDef] = &[
     num("Fog amount", 80.0, 0.0, 100.0, 0.2, 0, "%"),
     color("Fog color", 0xC8D2E6),
 ];
-const MESH_WARP: &[ParamDef] = &[num("Rows", 3.0, 1.0, 12.0, 0.02, 0, ""), num("Columns", 3.0, 1.0, 12.0, 0.02, 0, ""), num("Amount", 100.0, 0.0, 200.0, 0.2, 0, "%")];
+const MESH_WARP: &[ParamDef] = &[num("Rows", 3.0, 1.0, 32.0, 0.02, 0, ""), num("Columns", 3.0, 1.0, 32.0, 0.02, 0, ""), num("Amount", 100.0, 0.0, 200.0, 0.2, 0, "%")];
 pub const LIQUIFY_TOOLS: &[&str] = &["Push", "Twirl clockwise", "Twirl counterclockwise", "Pucker", "Bloat", "Reconstruct"];
 const LIQUIFY: &[ParamDef] = &[
     choice("Brush in viewer", 1.0, OFF_ON),

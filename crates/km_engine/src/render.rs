@@ -1222,6 +1222,15 @@ impl Renderer {
         (ram, disk)
     }
 
+    /// Room to cache one more frame of the viewer's size (RAM or disk), and few readbacks waiting.
+    pub fn can_cache(&self) -> bool {
+        let Some(size) = self.target.as_ref().map(|t| t.size) else { return false };
+        let bytes = padded_row(size[0]) as u64 * size[1] as u64;
+        let ram = self.cache.bytes + self.cache.pending_bytes() + bytes <= self.cache.budget;
+        let disk = self.cache.disk.dir.is_some() && self.cache.disk.bytes + bytes <= self.cache.disk.budget;
+        self.cache.pending.len() < 4 && (ram || disk)
+    }
+
     /// Disk cache folder and size (Settings › Performance).
     pub fn set_disk_cache(&mut self, root: PathBuf, bytes: u64) {
         self.cache.disk.set(root, bytes);

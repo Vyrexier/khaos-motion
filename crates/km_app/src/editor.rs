@@ -343,6 +343,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
         if hit(Cmd::RevealAnimated) {
             toggle_reveal(doc);
         }
+        // Enter renames the selected layer (AE), unless typing somewhere or drawing with the Pen
+        let renaming = ui.data(|d| d.get_temp::<Option<(Uuid, String)>>(rename_id())).flatten().is_some();
+        if !renaming
+            && !doc.pen
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none())
+            && doc.also.is_empty()
+            && let Some(id) = doc.selected
+        {
+            let name = doc.project.comp().layers.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_default();
+            ui.data_mut(|d| d.insert_temp(rename_id(), Some((id, name))));
+        }
         if hit(Cmd::Move3d) {
             doc.gizmo = crate::view3d::GizmoMode::Move;
         }
@@ -409,7 +421,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
         .show_close_buttons(false)
         .show_leaf_close_all_buttons(false)
         .show_leaf_collapse_buttons(false)
-        .show_inside(ui, &mut Tabs { doc, actions: &mut app.actions, easy, gpu: app.gpu.as_mut().zip(rs), peaks: &peaks, peak, cached: &cached, on_disk: &on_disk, queue: &app.queue, webhook_on: !app.settings.render.webhook_url.trim().is_empty(), voice: &mut app.voice, voice_fx: &mut app.settings.voice_fx, monitor: &app.audio.monitor, close: &mut close });
+        .show_inside(ui, &mut Tabs { doc, actions: &mut app.actions, easy, gpu: app.gpu.as_mut().zip(rs), peaks: &peaks, peak, cached: &cached, on_disk: &on_disk, queue: &app.queue, webhook_on: !app.settings.render.webhook_url.trim().is_empty(), voice: &mut app.voice, voice_fx: &mut app.settings.voice_fx, monitor: &app.audio.monitor, close: &mut close, idle_cache: app.settings.performance.idle_cache });
     // right-click a panel's tab › Close panel (Window menu opens it again)
     if let Some(at) = close.and_then(|t| dock.find_tab(&t)) {
         dock.remove_tab(at);
@@ -676,6 +688,8 @@ struct Tabs<'a> {
     doc: &'a mut Doc,
     /// a panel closed from its tab's right-click menu this frame
     close: &'a mut Option<Tab>,
+    /// Settings › Performance › Cache frames when idle
+    idle_cache: bool,
     actions: &'a mut Vec<Action>,
     /// Settings › Timeline › New keyframes
     easy: bool,
@@ -746,7 +760,7 @@ impl egui_dock::TabViewer for Tabs<'_> {
         ui.style_mut().spacing.button_padding = vec2(8.0, 1.0);
         match tab {
             Tab::Project => padded(ui, |ui| project_panel(ui, self.doc, self.actions)),
-            Tab::Viewer => viewer(ui, self.doc, self.gpu.as_mut().map(|(r, rs)| (&mut **r, *rs))),
+            Tab::Viewer => viewer(ui, self.doc, self.gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), self.idle_cache),
             Tab::Properties => {
                 let r = self.gpu.as_ref().map(|(r, _)| &**r);
                 padded(ui, |ui| properties(ui, self.doc, self.easy, r))
@@ -2295,6 +2309,11 @@ fn delete_selection(doc: &mut Doc) {
 }
 
 /// Right-click menu for the selected layers (viewer and timeline share it).
+/// The layer whose name is being edited in the timeline, and the text so far.
+fn rename_id() -> egui::Id {
+    egui::Id::unique("layer_rename")
+}
+
 fn layer_menu(ui: &mut egui::Ui, doc: &mut Doc) {
     let ids = doc.selection();
     if ids.is_empty() {
@@ -2308,6 +2327,11 @@ fn layer_menu(ui: &mut egui::Ui, doc: &mut Doc) {
         let c = doc.project.comp();
         (c.width as f64, c.height as f64)
     };
+    if ids.len() == 1 && ui.add(egui::Button::new("Rename").shortcut_text("Enter")).clicked() {
+        let name = doc.project.comp().layers.iter().find(|l| l.id == ids[0]).map(|l| l.name.clone()).unwrap_or_default();
+        ui.data_mut(|d| d.insert_temp(rename_id(), Some((ids[0], name))));
+        ui.close();
+    }
     if ui.add(egui::Button::new("Duplicate").shortcut_text(crate::keys::label(crate::keys::Cmd::Duplicate))).clicked() {
         duplicate_selection(doc);
         ui.close();
@@ -2403,21 +2427,21 @@ fn layer_menu(ui: &mut egui::Ui, doc: &mut Doc) {
 }
 
 /// The Viewer: the comp through its camera, and in 3D mode the free Custom view beside it.
-fn viewer(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render::Renderer, &eframe::egui_wgpu::RenderState)>) {
+fn viewer(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render::Renderer, &eframe::egui_wgpu::RenderState)>, idle_cache: bool) {
     let full = ui.available_rect_before_wrap();
     if !doc.project.comp().three_d {
-        camera_view(ui, doc, gpu, full);
+        camera_view(ui, doc, gpu, full, idle_cache);
         return;
     }
     let (mid, mid_y) = (full.center().x, full.center().y);
     let line = Stroke::new(2.0, DEEP);
     match doc.views {
-        1 => camera_view(ui, doc, gpu, full),
+        1 => camera_view(ui, doc, gpu, full, idle_cache),
         4 => {
             // Camera · Custom over Top · Front
             let top = full.with_max_y(mid_y - 1.0);
             let bottom = full.with_min_y(mid_y + 1.0);
-            camera_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), top.with_max_x(mid - 1.0));
+            camera_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), top.with_max_x(mid - 1.0), idle_cache);
             crate::view3d::custom_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), top.with_min_x(mid + 1.0), 0);
             crate::view3d::custom_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), bottom.with_max_x(mid - 1.0), 1);
             crate::view3d::custom_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), bottom.with_min_x(mid + 1.0), 2);
@@ -2425,14 +2449,14 @@ fn viewer(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render:
             ui.painter().hline(full.x_range(), mid_y, line);
         }
         _ => {
-            camera_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), full.with_max_x(mid - 1.0));
+            camera_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), full.with_max_x(mid - 1.0), idle_cache);
             crate::view3d::custom_view(ui, doc, gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), full.with_min_x(mid + 1.0), 0);
             ui.painter().vline(mid, full.y_range(), line);
         }
     }
 }
 
-fn camera_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render::Renderer, &eframe::egui_wgpu::RenderState)>, full: Rect) {
+fn camera_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::render::Renderer, &eframe::egui_wgpu::RenderState)>, full: Rect, idle_cache: bool) {
     let bar = Rect::from_min_max(pos2(full.min.x, full.max.y - 28.0), full.max);
     let avail = full.with_max_y(bar.min.y);
     ui.allocate_rect(full, Sense::hover());
@@ -2500,6 +2524,41 @@ fn camera_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::re
         // a fixed lower preview decodes the video smaller too (less to copy every frame)
         r.decode_scale = if doc.preview_res == crate::render::PreviewRes::Auto { 1.0 } else { doc.preview_res.factor(0) };
         let interactive = !doc.playing && ui.input(|i| i.pointer.any_down());
+        // idle: render the next uncached frame of the work area into the cache (AE: Cache Frames
+        // When Idle), then the playhead's frame below comes straight from the cache
+        let now = ui.input(|i| i.time);
+        let idle_id = egui::Id::unique("idle_since");
+        let busy = doc.playing || interactive || ui.input(|i| !i.events.is_empty() || i.pointer.is_moving());
+        if busy {
+            ui.data_mut(|d| d.insert_temp(idle_id, now));
+        }
+        let idle_for = now - ui.data(|d| d.get_temp::<f64>(idle_id)).unwrap_or(now);
+        if idle_cache && !busy && idle_for <= 1.0 {
+            // nothing else wakes the window up when nothing happens
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(1100));
+        }
+        if idle_cache && !busy && idle_for > 1.0 && r.loading() == 0 && r.can_cache() {
+            let (ram, disk) = r.cached_frames();
+            let have = |f: i64| ram.binary_search(&f).is_ok() || disk.binary_search(&f).is_ok();
+            let cur = (doc.time * comp.fps).round() as i64;
+            let tried_id = egui::Id::unique("idle_tried");
+            let tried: Vec<i64> = ui.data(|d| d.get_temp(tried_id)).unwrap_or_default();
+            let (ws, we) = ((comp.work_start * comp.fps).round() as i64, (comp.work_end.unwrap_or(comp.duration) * comp.fps).round() as i64);
+            // on from the playhead to the end of the work area, then from its start
+            // only once the playhead's own frame is cached (else the two would fight over the video decoder)
+            if have(cur)
+                && let Some(f) = (cur.max(ws)..we).chain(ws..cur.min(we)).find(|f| !have(*f) && !tried.contains(f))
+            {
+                r.render(rs, &comp, &doc.project.comps, &doc.project.media, f as f64 / comp.fps, res, false);
+                let mut tried = tried;
+                tried.push(f);
+                if tried.len() > 8 {
+                    tried.remove(0);
+                }
+                ui.data_mut(|d| d.insert_temp(tried_id, tried));
+                ui.ctx().request_repaint();
+            }
+        }
         let (tex, size) = r.render(rs, &comp, &doc.project.comps, &doc.project.media, doc.time, res, interactive);
         if doc.playing || r.loading() > 0 {
             ui.ctx().request_repaint();
@@ -3067,7 +3126,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
         ui.label(RichText::new("Out").font(theme::body(12.0)).color(TEXT2));
         hot_value(ui, ("out", id), &mut layer.end, 0.02, 2, " s");
     });
-    layer.start = layer.start.max(0.0);
+    // a layer may start before the comp does (dragged past its start, like AE): never trim it here
     layer.end = layer.end.max(layer.start + 1.0 / comp_fps);
     if graph_sel != graph_before {
         doc.graph_prop = graph_sel;
@@ -4201,7 +4260,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         // AE's U: open the selected layers on what is animated; again closes them
         let sel = doc.selection();
         let u_on = if sel.is_empty() { !doc.revealed.is_empty() } else { sel.iter().all(|id| doc.revealed.contains(id)) };
-        let u = icon_button(ui, u_on, "Open the selected layers (or all) on their animated properties; again closes them (U)", |p, r, c| {
+        let u = icon_button(ui, u_on, "Open the selected layers (or all) on what is animated, their effects and masks; again closes them (U)", |p, r, c| {
             p.text(r.center(), Align2::CENTER_CENTER, "U", theme::medium(13.0), c);
         });
         if u.clicked() {
@@ -4257,11 +4316,11 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         let tid = ui.make_persistent_id(("twirl", layer.id));
         let sound = has_sound(layer, &doc.project.media);
         if doc.revealed.contains(&layer.id) {
-            // U: only the properties that have keyframes (and their effect's header)
+            // U: what is animated, plus what was added to the layer: effects, masks, sliders, time remap
             for g in 0..row_count(layer, sound) {
                 let animated = group_props_ref(layer, sound, g).iter().any(|p| p.animated());
-                let header_of_animated = matches!(extra_at(layer, sound, g), Some(Extra::EffectHeader(e)) if layer.effects.get(e).is_some_and(|fx| fx.params.iter().any(|p| p.animated())));
-                if (animated || header_of_animated) && !row_hidden(ui, layer, sound, g) {
+                let added = matches!(extra_at(layer, sound, g), Some(Extra::EffectHeader(_) | Extra::EffectParam(..) | Extra::MaskHeader(_) | Extra::MaskParam(..) | Extra::Slider(_) | Extra::Remap));
+                if (animated || added) && !row_hidden(ui, layer, sound, g) {
                     rows.push((layer.id, RowKind::Group(g)));
                 }
             }
@@ -4375,12 +4434,37 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                 // name: click selects, drag up or down reorders the stack (all selected layers move together)
                 let name_w = (r.max.x - 92.0 - row_ui.cursor().min.x).max(40.0);
                 let (nr, nresp) = row_ui.allocate_exact_size(vec2(name_w, ROW), Sense::click_and_drag());
-                // clipped to its column so long names don't run under the pick-whip and Parent
-                row_ui.painter_at(nr.with_max_x(nr.max.x - 2.0)).text(nr.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &layer_name, theme::medium(12.0), TEXT);
+                // renaming: a text box in place of the name (double-click, Enter, or right-click › Rename)
+                let renaming = ui.data(|d| d.get_temp::<Option<(Uuid, String)>>(rename_id())).flatten().filter(|(rid, _)| rid == id);
+                if let Some((_, mut text)) = renaming {
+                    let te = row_ui.put(nr.shrink2(vec2(0.0, 1.0)), egui::TextEdit::singleline(&mut text).font(theme::medium(12.0)).margin(vec2(4.0, 0.0)));
+                    if !te.has_focus() && !te.lost_focus() {
+                        te.request_focus();
+                    }
+                    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    if esc {
+                        ui.data_mut(|d| d.insert_temp::<Option<(Uuid, String)>>(rename_id(), None));
+                    } else if enter || te.lost_focus() {
+                        let name = text.trim().to_owned();
+                        if !name.is_empty()
+                            && let Some(l) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == *id)
+                        {
+                            l.name = name;
+                        }
+                        ui.data_mut(|d| d.insert_temp::<Option<(Uuid, String)>>(rename_id(), None));
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(rename_id(), Some((*id, text))));
+                    }
+                } else {
+                    // clipped to its column so long names don't run under the pick-whip and Parent
+                    row_ui.painter_at(nr.with_max_x(nr.max.x - 2.0)).text(nr.left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &layer_name, theme::medium(12.0), TEXT);
+                }
                 if nresp.double_clicked()
                     && let LayerKind::Comp { comp: cid } = kind_now
                 {
                     open_comp_in(doc, cid);
+                } else if nresp.double_clicked() {
+                    ui.data_mut(|d| d.insert_temp(rename_id(), Some((*id, layer_name.clone()))));
                 } else if nresp.clicked() {
                     doc.click_select(*id, ui.input(|i| i.modifiers));
                 } else if nresp.secondary_clicked() && !doc.is_selected(*id) {
@@ -4586,25 +4670,48 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
     {
         let mode = if (pos.x - x_of(ws)).abs() < 8.0 { 1 } else if (pos.x - x_of(we)).abs() < 8.0 { 2 } else { 3 };
         ui.data_mut(|d| d.insert_temp(mode_id, mode));
+        // where the bar and the mouse were when the drag began (moving the whole area)
+        ui.data_mut(|d| d.insert_temp(mode_id.with("origin"), (ws, t_of(pos.x))));
     }
     if let Some(pos) = wresp.hover_pos() {
         let near = (pos.x - x_of(ws)).abs() < 8.0 || (pos.x - x_of(we)).abs() < 8.0;
         ui.ctx().set_cursor_icon(if near { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grab });
     }
     if wresp.dragged_by(egui::PointerButton::Primary) {
-        let dt = (wresp.drag_delta().x / px_per_s) as f64;
         let mode = ui.data(|d| d.get_temp::<i32>(mode_id)).unwrap_or(3);
         let pos_t = wresp.interact_pointer_pos().map(|p| t_of(p.x)).unwrap_or(ws);
-        let c = doc.project.comp_mut();
+        // ends land on frames; Ctrl also snaps them to the playhead, markers, in/out points and keyframes
+        let tol = (10.0 / px_per_s as f64).max(1.5 / comp.fps);
+        let ctrl = ui.input(|i| i.modifiers.command);
+        let targets = snap_targets(&comp, Some(doc.time), &[]);
+        let snap = |edges: &[f64]| if ctrl { snap_delta(edges, &targets, tol) } else { None };
+        let mut line = None;
         match mode {
-            1 => c.set_work(pos_t, we),
-            2 => c.set_work(ws, pos_t),
+            1 | 2 => {
+                let mut tt = comp.snap(pos_t);
+                if let Some(d) = snap(&[tt]) {
+                    tt += d;
+                    line = Some(tt);
+                }
+                let c = doc.project.comp_mut();
+                if mode == 1 { c.set_work(tt, we) } else { c.set_work(ws, tt) }
+            }
             _ => {
                 let len = we - ws;
-                let start = (c.work_start + dt).clamp(0.0, c.duration - len);
+                let (ws0, t0) = ui.data(|d| d.get_temp::<(f64, f64)>(mode_id.with("origin"))).unwrap_or((ws, pos_t));
+                let mut start = comp.snap(ws0 + (pos_t - t0));
+                if let Some(d) = snap(&[start, start + len]) {
+                    start += d;
+                    line = [start, start + len].into_iter().find(|e| targets.iter().any(|c| (c - e).abs() < 1e-6));
+                }
+                let c = doc.project.comp_mut();
+                let start = start.clamp(0.0, (c.duration - len).max(0.0));
                 c.work_start = start;
                 c.work_end = Some(start + len);
             }
+        }
+        if line.is_some() {
+            ui.data_mut(|dd| dd.insert_temp(ui.make_persistent_id("snap_line"), line));
         }
     }
     let (ws, we) = doc.project.comp().work();
