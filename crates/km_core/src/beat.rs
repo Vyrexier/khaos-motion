@@ -37,22 +37,47 @@ pub fn beats(samples: &[f32], rate: u32, sensitivity: f32) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
-    // loudness per hop, in log so quiet and loud passages both show their hits
-    let energy: Vec<f32> = (0..n)
-        .map(|h| {
-            let s = &samples[h * HOP * 2..(h + 1) * HOP * 2];
-            let m = s.chunks_exact(2).map(|c| ((c[0] + c[1]) * 0.5).powi(2)).sum::<f32>() / HOP as f32;
-            m.max(1e-6).ln()
-        })
-        .collect();
-    // onset strength: how far above the loudest of the previous ~30 ms
-    let flux: Vec<f32> = (0..n)
-        .map(|i| {
-            let before = energy[i.saturating_sub(3)..i].iter().copied().fold(FLOOR, f32::max);
-            (energy[i] - before).max(0.0)
-        })
-        .collect();
-    let top = flux.iter().copied().fold(0.0f32, f32::max);
+    // Three bands (under 150 Hz, 150 Hz–2 kHz, above): a heavy bass that rings on for a whole
+    // beat swamps the hits above it in one overall loudness, so each band finds its own hits.
+    let pole = |fc: f32| 1.0 - (-std::f32::consts::TAU * fc / rate as f32).exp();
+    let (a_low, a_mid) = (pole(150.0), pole(2000.0));
+    let (mut lo, mut lm) = (0f32, 0f32);
+    let mut energy = vec![[0f32; 3]; n];
+    for (h, e) in energy.iter_mut().enumerate() {
+        let mut sum = [0f32; 3];
+        for c in samples[h * HOP * 2..(h + 1) * HOP * 2].chunks_exact(2) {
+            let m = (c[0] + c[1]) * 0.5;
+            lo += a_low * (m - lo);
+            lm += a_mid * (m - lm);
+            for (s, v) in sum.iter_mut().zip([lo, lm - lo, m - lm]) {
+                *s += v * v;
+            }
+        }
+        // in log so quiet and loud passages both show their hits
+        *e = sum.map(|s| (s / HOP as f32).max(1e-6).ln());
+    }
+    // onset strength per band: how far above the loudest of the previous ~30 ms
+    let band_flux = |b: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let before = energy[i.saturating_sub(3)..i].iter().map(|e| e[b]).fold(FLOOR, f32::max);
+                (energy[i][b] - before).max(0.0)
+            })
+            .collect()
+    };
+    // in log units a jump means the same in every band (a ratio), so they simply add up; a ringing
+    // bass only wobbles a little, a hit above it jumps
+    let mut flux = vec![0f32; n];
+    for b in 0..3 {
+        for (o, v) in flux.iter_mut().zip(band_flux(b)) {
+            *o += v;
+        }
+    }
+    // the scale of a strong hit: a high percentile, not the maximum (the jump out of silence at the
+    // start, or one huge crash, would otherwise lift the bar over every real beat)
+    let mut sorted = flux.clone();
+    sorted.sort_by(f32::total_cmp);
+    let top = sorted[(sorted.len() - 1) * 998 / 1000];
     if top <= 0.0 {
         return Vec::new();
     }
@@ -106,6 +131,24 @@ mod tests {
         // low sensitivity keeps only the loud ones... at least they stay on the grid
         let strong = beats(&s, 48_000, 0.0);
         assert!(!strong.is_empty() && strong.len() <= 8);
+    }
+
+    #[test]
+    fn hits_over_a_heavy_bass_still_count() {
+        // a loud 55 Hz bass that never stops, and quiet 2 kHz clicks every 0.5 s on top
+        let rate = 48_000;
+        let mut v = Vec::new();
+        for f in 0..rate as usize * 4 {
+            let t = f as f64 / rate as f64;
+            let bass = (t * 55.0 * std::f64::consts::TAU).sin() as f32 * 0.8;
+            let click = if (t % 0.5) < 0.02 { (t * 2000.0 * std::f64::consts::TAU).sin() as f32 * 0.12 } else { 0.0 };
+            v.push(bass + click);
+            v.push(bass + click);
+        }
+        let b = beats(&v, rate, 0.5);
+        let on_grid = b.iter().filter(|t| ((*t + 0.25) % 0.5 - 0.25).abs() < 0.02).count();
+        assert!(on_grid >= 7, "{b:?}");
+        assert!(b.len() <= 9, "{b:?}");
     }
 
     #[test]

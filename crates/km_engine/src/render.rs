@@ -1249,7 +1249,16 @@ impl Renderer {
         if self.export_target.as_ref().is_none_or(|(_, s)| *s != size) {
             self.export_target = Some((Self::make_target(rs, size), size));
         }
-        let built = self.build(rs, comp, comps, media, t, 1.0, u32::MAX, 0, None);
+        let mut built = self.build(rs, comp, comps, media, t, 1.0, u32::MAX, 0, None);
+        // a picture first needed in this frame starts loading during build: wait for it and build
+        // again, or the frame shows the grey placeholder (one grey frame where each picture starts)
+        while !self.waiting.is_empty() {
+            while !self.waiting.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.collect_decoded(rs);
+            }
+            built = self.build(rs, comp, comps, media, t, 1.0, u32::MAX, 0, None);
+        }
         self.prepare(rs, &built, size);
         let (texture, _) = self.export_target.as_ref().expect("export target");
         let view = texture.create_view(&Default::default());
