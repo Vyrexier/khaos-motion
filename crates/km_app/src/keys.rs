@@ -42,6 +42,7 @@ pub enum Cmd {
     Rotate3d,
     Scale3d,
     RevealAnimated,
+    SearchEffects,
 }
 
 pub struct Info {
@@ -87,6 +88,7 @@ pub const ALL: &[Info] = &[
     c(Cmd::Graph, "graph", "Graph editor", "Timeline", &["Shift+F3"], false),
     c(Cmd::EasyEase, "easy_ease", "Easy ease", "Timeline", &["F9"], false),
     c(Cmd::RevealAnimated, "reveal_animated", "Open or close layers, animated properties first (U)", "Timeline", &["U"], false),
+    c(Cmd::SearchEffects, "search_effects", "Search effects (Effects & Presets)", "Edit", &["Ctrl+F"], true),
     c(Cmd::Selection, "selection_tool", "Selection tool", "Tools", &["V"], false),
     c(Cmd::Pen, "pen_tool", "Pen tool", "Tools", &["G"], false),
     c(Cmd::Move3d, "move_3d", "3D move (with turn rings)", "Tools", &["W"], false),

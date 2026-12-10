@@ -343,6 +343,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
         if hit(Cmd::RevealAnimated) {
             toggle_reveal(ui.ctx(), doc);
         }
+        if hit(Cmd::SearchEffects) {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique("fx_search_focus"), true));
+        }
         // Enter renames the selected layer (AE), unless typing somewhere or drawing with the Pen
         let renaming = ui.data(|d| d.get_temp::<Option<(Uuid, String)>>(rename_id())).flatten().is_some();
         if !renaming
@@ -1785,17 +1788,39 @@ fn add_effect_menu(ui: &mut egui::Ui, doc: &mut Doc) {
 
 /// The effect list, by category; returns the one clicked.
 fn pick_effect(ui: &mut egui::Ui, enabled: bool) -> Option<km_core::fx::EffectKind> {
+    // type to filter (focused on open); the list scrolls instead of running off the screen
+    let qid = ui.make_persistent_id("pick_fx_q");
+    let mut q: String = ui.data(|d| d.get_temp(qid)).unwrap_or_default();
+    let search = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search effects").desired_width(180.0).font(theme::body(12.0)));
+    if !search.has_focus() && q.is_empty() {
+        search.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(qid, q.clone()));
+    let ql = q.trim().to_lowercase();
     let mut cat = "";
     let mut picked = None;
-    for kind in km_core::fx::EffectKind::ALL {
-        if kind.category() != cat {
-            cat = kind.category();
-            ui.label(RichText::new(cat).font(theme::body(11.0)).color(MUTED));
+    let max_h = (ui.ctx().content_rect().height() * 0.6).max(200.0);
+    egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+        for kind in km_core::fx::EffectKind::ALL {
+            if !ql.is_empty() && !kind.name().to_lowercase().contains(&ql) && !kind.category().to_lowercase().contains(&ql) {
+                continue;
+            }
+            if kind.category() != cat {
+                cat = kind.category();
+                ui.label(RichText::new(cat).font(theme::body(11.0)).color(MUTED));
+            }
+            if ui.add_enabled(enabled, egui::Button::new(kind.name())).on_hover_text(kind.about()).clicked() {
+                picked = Some(kind);
+            }
         }
-        if ui.add_enabled(enabled, egui::Button::new(kind.name())).on_hover_text(kind.about()).clicked() {
-            picked = Some(kind);
-            ui.close();
-        }
+    });
+    // Enter takes the first match
+    if picked.is_none() && !ql.is_empty() && enabled && search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        picked = km_core::fx::EffectKind::ALL.into_iter().find(|k| k.name().to_lowercase().contains(&ql));
+    }
+    if picked.is_some() {
+        ui.data_mut(|d| d.remove_temp::<String>(qid));
+        ui.close();
     }
     picked
 }
@@ -3744,7 +3769,15 @@ fn effect_library(ui: &mut egui::Ui, doc: &mut Doc) {
     use km_core::fx::EffectKind;
     let qid = ui.make_persistent_id("fx_search");
     let mut q: String = ui.data(|d| d.get_temp(qid)).unwrap_or_default();
-    ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search effects").desired_width(f32::INFINITY).font(theme::body(12.0)));
+    let search = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Search effects  (Ctrl F)").desired_width(f32::INFINITY).font(theme::body(12.0)));
+    // Ctrl+F: jump here and select what was typed before
+    if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("fx_search_focus"))).unwrap_or(false) {
+        search.request_focus();
+        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), search.id) {
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(q.chars().count()))));
+            st.store(ui.ctx(), search.id);
+        }
+    }
     ui.data_mut(|d| d.insert_temp(qid, q.clone()));
     let ql = q.trim().to_lowercase();
     let matches = |k: EffectKind| ql.is_empty() || k.name().to_lowercase().contains(&ql) || k.category().to_lowercase().contains(&ql) || k.about().to_lowercase().contains(&ql);
@@ -4217,8 +4250,11 @@ fn toggle_reveal(ctx: &egui::Context, doc: &mut Doc) {
 
 fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached: &[i64], on_disk: &[i64]) {
     let comp = doc.project.comp().clone();
-    let full = ui.available_rect_before_wrap();
-    ui.allocate_rect(full, Sense::hover());
+    let whole = ui.available_rect_before_wrap();
+    ui.allocate_rect(whole, Sense::hover());
+    // the graph editor opens under the layers (both at once), sharing their time ruler
+    let graph_area = doc.show_graph.then(|| whole.with_min_y(whole.center().y + 2.0));
+    let full = if doc.show_graph { whole.with_max_y(whole.center().y - 2.0) } else { whole };
     let head = Rect::from_min_size(full.min, vec2(full.width(), HEAD));
     // the layer columns: drag their right edge to resize; narrower than the content scrolls sideways
     let cols_w_id = ui.make_persistent_id("tl_cols_w");
@@ -4337,12 +4373,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     rows.push((layer.id, RowKind::Group(g)));
                 }
             }
-        } else if doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false) {
-            for g in 0..row_count(layer, sound) {
-                if !row_hidden(ui, layer, sound, g) {
-                    rows.push((layer.id, RowKind::Group(g)));
-                }
-            }
+        } else {
+            // twirling open or shut unrolls the rows one after another (glides, so it can be interrupted)
+            let open = doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
+            let k = theme::glide(ui.ctx(), egui::Id::unique(("twirl_anim", layer.id)), if open { 1.0 } else { 0.0 });
+            let shown: Vec<usize> = (0..row_count(layer, sound)).filter(|&g| !row_hidden(ui, layer, sound, g)).collect();
+            let n = (k * shown.len() as f32).ceil() as usize;
+            rows.extend(shown.into_iter().take(n).map(|g| (layer.id, RowKind::Group(g))));
         }
     }
     let body_top = colhead.max.y;
@@ -4350,7 +4387,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
     let scroll_id = ui.make_persistent_id("tl_scroll");
     let max_scroll = (rows.len() as f32 * ROW + ROW - (full.max.y - body_top)).max(0.0);
     let mut scroll = ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
-    if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y > body_top && (cols.contains(p) || (lanes.contains(p) && !doc.show_graph))) {
+    if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y > body_top && (cols.contains(p) || lanes.contains(p))) {
         scroll -= ui.input(|i| if i.modifiers.command || i.modifiers.shift { 0.0 } else { i.smooth_scroll_delta().y });
     }
     let scroll = scroll.clamp(0.0, max_scroll);
@@ -4795,11 +4832,16 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         band += 1;
         y += ROW;
     }
-    if doc.show_graph {
-        if let Some(tj) = graph_editor(ui, doc, &comp, body, &x_of, &t_of, peaks) {
+    if let Some(ga) = graph_area {
+        let gp = ui.painter_at(ga);
+        gp.rect_filled(ga.with_max_x(body.min.x), 0.0, PANEL);
+        gp.hline(ga.x_range(), ga.min.y - 2.0, Stroke::new(1.0, DEEP));
+        gp.text(pos2(ga.min.x + 10.0, ga.min.y + 12.0), Align2::LEFT_CENTER, "Graph editor", theme::medium(12.0), TEXT2);
+        if let Some(tj) = graph_editor(ui, doc, &comp, Rect::from_x_y_ranges(body.x_range(), ga.y_range()), &x_of, &t_of, peaks) {
             jump = Some(tj);
         }
-    } else {
+    }
+    {
         // marquee: drag on empty lane space to select every layer whose bar it touches (Shift adds)
         let marquee = ui.interact(body, ui.make_persistent_id("lane_marquee"), Sense::drag());
         let mut bars: Vec<(Uuid, Rect)> = Vec::new();

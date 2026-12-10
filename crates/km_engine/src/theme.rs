@@ -208,6 +208,44 @@ pub fn expo_out(t: f32) -> f32 {
     if t >= 1.0 { 1.0 } else { 1.0 - 2f32.powf(-10.0 * t) }
 }
 
+// A spring for things that arrive (toasts, the intro, rows opening): it overshoots a little, then
+// lands. Stiffness 300, damping 20, mass 1 (react-spring style constants).
+const SPRING_W: f32 = 17.32; // sqrt(300)
+const SPRING_Z: f32 = 0.577; // 20 / (2 sqrt(300))
+
+/// Spring from 0 to 1 over `t` seconds: about 10% past 1 near 0.2 s, settled by ~0.45 s.
+pub fn spring_out(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let wd = SPRING_W * (1.0 - SPRING_Z * SPRING_Z).sqrt();
+    let decay = (-SPRING_Z * SPRING_W * t).exp();
+    1.0 - decay * ((wd * t).cos() + SPRING_Z * SPRING_W / wd * (wd * t).sin())
+}
+
+/// Like `glide`, but on the spring (a little overshoot). With motion off it jumps to the target.
+pub fn spring(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    let m = motion(ctx);
+    if m == 0.0 {
+        return target;
+    }
+    let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0) * m;
+    let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
+    // two half steps keep it stable at low frame rates
+    for _ in 0..2 {
+        let h = dt / 2.0;
+        v += (SPRING_W * SPRING_W * (target - x) - 2.0 * SPRING_Z * SPRING_W * v) * h;
+        x += v * h;
+    }
+    if (x - target).abs() < 1e-3 && v.abs() < 1e-2 {
+        (x, v) = (target, 0.0);
+    } else {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (x, v)));
+    x
+}
+
 /// Rect scaled about its center (press squash, pop-in).
 pub fn scaled(r: egui::Rect, k: f32) -> egui::Rect {
     egui::Rect::from_center_size(r.center(), r.size() * k)

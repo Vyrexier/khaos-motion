@@ -201,6 +201,9 @@ const MOTION_TILE: &[ParamDef] = &[
     choice("Phase shift", 0.0, &["Rows", "Columns"]),
     num("Offset X", 0.0, -1000.0, 1000.0, 0.2, 1, "%"),
     num("Offset Y", 0.0, -1000.0, 1000.0, 0.2, 1, "%"),
+    // AE Output Width/Height: how far the tiles reach past the layer, the picture keeps its size
+    num("Output width", 100.0, 1.0, 1000.0, 0.5, 0, "%"),
+    num("Output height", 100.0, 1.0, 1000.0, 0.5, 0, "%"),
 ];
 const PIXELATE: &[ParamDef] = &[num("Block size", 16.0, 1.0, 500.0, 0.2, 0, " px"), choice("Shape", 0.0, &["Square", "Wide", "Tall"])];
 const BULGE: &[ParamDef] = &[
@@ -671,7 +674,7 @@ impl EffectKind {
             EffectKind::ChromaKey => "Removes a color (green or blue screen)",
             EffectKind::Lens => "Barrel or pincushion distortion and color fringing. Edges: Tile or Mirror fills the gaps when zoomed out",
             EffectKind::TurbulentDisplace => "Warps the picture with flowing noise. Speed animates it without keyframes",
-            EffectKind::MotionTile => "Repeats the picture in tiles, mirrored or not: shrink the tile to fill edges after zooms, shakes or lens",
+            EffectKind::MotionTile => "Repeats the layer in tiles, mirrored or not. Output width/height spreads the tiles past the layer (and the frame) while the picture keeps its size; Tile width/height makes each tile smaller",
             EffectKind::Pixelate => "Big square pixels (mosaic)",
             EffectKind::Halftone => "Print dot screen: black & white, CMYK color or the picture's own colors, as dots, lines or squares",
             EffectKind::Posterize => "Fewer color steps (flat poster look); Solarize flips the bright half for a burnt, overexposed look",

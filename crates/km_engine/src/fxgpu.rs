@@ -198,15 +198,30 @@ fn jit(uv: vec2<f32>) -> f32 { return fract(sin(dot(uv * p.px.xy, vec2<f32>(12.9
     return edge((px + d) * p.px.zw, 0.0);
 }
 
-// a = (tile w, tile h, mirror, phase 0..1), b = (phase on columns, offset u, offset v, 0)
+// In layer units: x across the layer is -0.5..0.5, y is -H/2..H/2 (H = height / width).
+// a = (tile w, tile h, output w (< 0: mirror), output h (< 0: phase on columns))
+// b = (phase 0..1, offset x, offset y, H), c = (layer center px, layer x axis in px per unit)
 @fragment fn tile(i: V) -> @location(0) vec4<f32> {
-    var q = (i.uv - 0.5) / max(p.a.xy, vec2<f32>(0.001)) + 0.5 - p.b.yz / max(p.a.xy, vec2<f32>(0.001));
-    if (p.b.x > 0.5) {
-        q.y += p.a.w * (floor(q.x) % 2.0);
+    let ax = p.c.zw;
+    let ay = vec2<f32>(-ax.y, ax.x);
+    let d = i.uv * p.px.xy - p.c.xy;
+    let l = vec2<f32>(dot(d, ax), dot(d, ay)) / max(dot(ax, ax), 1e-6);
+    let outer = abs(p.a.zw) * vec2<f32>(1.0, p.b.w);
+    if (any(abs(l) > outer * 0.5)) { return vec4<f32>(0.0); }
+    let size = max(p.a.xy * vec2<f32>(1.0, p.b.w), vec2<f32>(1e-4));
+    var q = (l - p.b.yz * vec2<f32>(1.0, p.b.w)) / size + 0.5;
+    if (p.a.w < 0.0) {
+        q.y += p.b.x * abs(floor(q.x) % 2.0);
     } else {
-        q.x += p.a.w * (floor(q.y) % 2.0);
+        q.x += p.b.x * abs(floor(q.y) % 2.0);
     }
-    return edge(q, select(1.0, 2.0, p.a.z > 0.5));
+    if (p.a.z < 0.0) {
+        q = abs(q - 2.0 * floor((q + 1.0) * 0.5)); // mirror: triangle wave 0..1..0
+    } else {
+        q = fract(q);
+    }
+    let src = (q - 0.5) * vec2<f32>(1.0, p.b.w);
+    return at((p.c.xy + src.x * ax + src.y * ay) * p.px.zw);
 }
 
 // a = (block w px, block h px, 0, 0)
@@ -813,7 +828,8 @@ pub enum Fx {
     Key { color: [f32; 3], tolerance: f32, softness: f32, spill: f32, channel: f32 },
     Lens { k: f32, zoom: f32, chroma: f32, edges: f32 },
     Turb { amount: f32, size: f32, octaves: f32, evolution: f32, pin: f32, seed: f32 },
-    Tile { size: [f32; 2], mirror: f32, phase: f32, columns: f32, offset: [f32; 2] },
+    /// `place`: the layer box the tiles repeat (set by the renderer), else the frame
+    Tile { size: [f32; 2], mirror: f32, phase: f32, columns: f32, offset: [f32; 2], out: [f32; 2], place: Option<Placement> },
     Pixelate([f32; 2]),
     Bulge {
         center: [f32; 2],
@@ -927,7 +943,7 @@ pub struct Placement {
 /// Put the layer's Mesh Warp / Liquify grids and Depth Map on the layer, so they ride along with it.
 pub fn place_on_layer(fx: &mut [Fx], place: Placement) {
     for f in fx {
-        if let Fx::Displace { place: p, .. } | Fx::Depth { place: p, .. } = f {
+        if let Fx::Displace { place: p, .. } | Fx::Depth { place: p, .. } | Fx::Tile { place: p, .. } = f {
             *p = Some(place);
         }
     }
@@ -1001,6 +1017,8 @@ impl Fx {
                 phase: v(3) / 360.0,
                 columns: e.choice(4, t) as f32,
                 offset: [v(5) / 100.0, v(6) / 100.0],
+                out: [v(7) / 100.0, v(8) / 100.0],
+                place: None,
             },
             EffectKind::Pixelate => {
                 let b = v(0) * res;
@@ -1767,8 +1785,18 @@ impl FxGpu {
                 self.pass(rs, enc, pool, 9, cur, cur, other, [amount, size, octaves, evolution], [pin, seed, 0.0, 0.0]);
                 other
             }
-            Fx::Tile { size, mirror, phase, columns, offset } => {
-                self.pass(rs, enc, pool, 10, cur, cur, other, [size[0], size[1], mirror, phase], [columns, offset[0], offset[1], 0.0]);
+            Fx::Tile { size, mirror, phase, columns, offset, out, place } => {
+                // not placed on a layer: the frame is the tile
+                let pl = place.unwrap_or(Placement { center: [w / 2.0, h / 2.0], axis: [1.0, 0.0], size: [w, h], stretch: 1.0 });
+                let ax = [pl.axis[0] * pl.size[0], pl.axis[1] * pl.size[0]];
+                let tall = pl.size[1] * pl.stretch / pl.size[0].max(1e-6);
+                let sign = |on: f32, v: f32| if on > 0.5 { -v } else { v };
+                let abc = [
+                    [size[0], size[1], sign(mirror, out[0]), sign(columns, out[1])],
+                    [phase, offset[0], offset[1], tall],
+                    [pl.center[0], pl.center[1], ax[0], ax[1]],
+                ];
+                self.pass3(rs, enc, pool, 10, cur, other, abc);
                 other
             }
             Fx::Pixelate(b) => {

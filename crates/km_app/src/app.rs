@@ -96,6 +96,8 @@ pub struct Toast {
     pub kind: ToastKind,
     pub until: f64,
     pub undo: bool,
+    /// when it appeared (it springs in from the side)
+    pub born: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -487,8 +489,8 @@ impl KhaosApp {
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>, kind: ToastKind) {
-        let until = ctx.input(|i| i.time) + 4.0;
-        self.toasts.push(Toast { text: text.into(), kind, until, undo: false });
+        let now = ctx.input(|i| i.time);
+        self.toasts.push(Toast { text: text.into(), kind, until: now + 4.0, undo: false, born: now });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
@@ -1017,11 +1019,19 @@ impl KhaosApp {
         self.toasts.retain(|t| t.until > now);
         if !self.toasts.is_empty() {
             let mut undo = false;
-            egui::Area::new(egui::Id::unique("toasts"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    for t in &self.toasts {
+            let m = theme::motion(ctx);
+            let n = self.toasts.len();
+            for (k, t) in self.toasts.iter().enumerate() {
+                // springs in from past the right edge, slides back out at the end
+                let (age, left) = ((now - t.born) as f32, (t.until - now) as f32);
+                let enter = if m == 0.0 { 1.0 } else { theme::spring_out(age * m) };
+                let exit = if m == 0.0 || left > 0.3 { 0.0 } else { 1.0 - theme::expo_out(left / 0.3) };
+                let dx = (1.0 - enter + exit) * 380.0;
+                let dy = -16.0 - (n - 1 - k) as f32 * 46.0;
+                egui::Area::new(egui::Id::unique(("toast", t.born.to_bits(), k)))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0 + dx, dy))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
                         egui::Frame::new()
                             .fill(theme::RAISED)
                             .stroke(egui::Stroke::new(1.0, if t.kind == ToastKind::Error { theme::RED } else { theme::LINE }))
@@ -1036,9 +1046,11 @@ impl KhaosApp {
                                     }
                                 });
                             });
-                        ui.add_space(6.0);
-                    }
-                });
+                    });
+            }
+            if self.toasts.iter().any(|t| now - t.born < 0.6 || t.until - now < 0.35) {
+                ctx.request_repaint();
+            }
             if undo {
                 self.actions.push(Action::Undo);
                 self.toasts.retain(|t| !t.undo);
@@ -1048,32 +1060,57 @@ impl KhaosApp {
     }
 }
 
-const INTRO: f64 = 0.9;
+/// Intro length at speed 1: the mark springs in (0..INTRO_SWEEP), then a blue sweep wipes it off
+/// and Home is there behind it.
+const INTRO: f64 = 1.3;
+const INTRO_SWEEP: f32 = 0.9;
 
 pub fn ease_out(t: f32) -> f32 {
     theme::expo_out(t)
 }
 
-/// Short intro: the K mark settles in, a thin bar fills, then it hands over to Home.
-fn intro_screen(ui: &mut egui::Ui, logo: &egui::TextureHandle, t: f32) {
-    let rect = ui.max_rect();
-    let p = ui.painter();
+/// The K mark springs in, "Khaos Motion" rises letter by letter, a thin bar fills. `secs` from the start.
+fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle, secs: f32) {
     p.rect_filled(rect, 0.0, theme::BG);
-    let appear = ease_out(t / 0.35);
-    let leave = 1.0 - ease_out(((t - 0.75) / 0.25).max(0.0));
-    let a = appear * leave;
-    let size = 72.0 * (0.55 + 0.45 * theme::expo_out(t / 0.45)); // grows in on the expo curve
     let c = rect.center() - egui::vec2(0.0, 24.0);
+    let pop = theme::spring_out(secs);
+    let size = 72.0 * (0.4 + 0.6 * pop);
+    let a = ease_out(secs / 0.25);
     let tint = Color32::from_white_alpha((a * 255.0) as u8);
     p.image(logo.id(), egui::Rect::from_center_size(c, egui::vec2(size, size)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
-    let rise = (1.0 - appear) * 8.0;
-    p.text(c + egui::vec2(0.0, 58.0 + rise), egui::Align2::CENTER_CENTER, "Khaos Motion", theme::medium(18.0), theme::TEXT.gamma_multiply(a));
+    // letters rise one after another on the spring
+    let font = theme::medium(18.0);
+    let glyphs: Vec<_> = "Khaos Motion".chars().map(|ch| p.layout_no_wrap(ch.to_string(), font.clone(), theme::TEXT)).collect();
+    let total: f32 = glyphs.iter().map(|g| g.size().x).sum();
+    let mut x = c.x - total / 2.0;
+    for (i, g) in glyphs.into_iter().enumerate() {
+        let local = secs - 0.12 - i as f32 * 0.025;
+        let k = theme::spring_out(local);
+        let y = c.y + 58.0 + (1.0 - k) * 14.0 - g.size().y / 2.0;
+        let w = g.size().x;
+        p.galley_with_override_text_color(egui::pos2(x, y), g, theme::TEXT.gamma_multiply(ease_out(local / 0.2).clamp(0.0, 1.0)));
+        x += w;
+    }
     let bar = egui::Rect::from_center_size(c + egui::vec2(0.0, 90.0), egui::vec2(160.0, 2.0));
     p.rect_filled(bar, 1.0, Color32::from_white_alpha((a * 20.0) as u8));
-    let fill = ease_out((t / 0.8).min(1.0));
-    p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, 2.0)), 1.0, theme::BRAND_LINE.gamma_multiply(a));
+    let fill = ease_out(secs / 0.8);
+    p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, 2.0)), 1.0, theme::BRAND_LINE);
 }
 
+/// The wipe at the end of the intro: a slanted blue band crosses left to right; behind it the app is
+/// already there, ahead of it the intro still shows. `k` 0..1.
+fn intro_sweep(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle, k: f32) {
+    let band = 140.0;
+    let slant = rect.height() * 0.25;
+    let edge = rect.min.x - band - slant + (rect.width() + 2.0 * band + slant) * ease_out(k);
+    let ahead = egui::Rect::from_min_max(egui::pos2(edge + band, rect.min.y), rect.max);
+    if ahead.width() > 0.0 {
+        intro_screen(&p.with_clip_rect(ahead), rect, logo, INTRO_SWEEP);
+    }
+    let (t, b) = (rect.min.y, rect.max.y);
+    let quad = |x0: f32, x1: f32| vec![egui::pos2(x0 + slant, t), egui::pos2(x1 + slant, t), egui::pos2(x1, b), egui::pos2(x0, b)];
+    p.add(egui::Shape::convex_polygon(quad(edge, edge + band), theme::BRAND_LINE, egui::Stroke::NONE));
+}
 /// The app's only title bar: logo, editor menus, the file name, and window buttons.
 /// The window has no Windows decorations, so dragging, double-click maximize and edge resizing live here.
 fn title_bar(ui: &mut egui::Ui, app: &mut KhaosApp) {
@@ -1426,9 +1463,15 @@ impl eframe::App for KhaosApp {
         let speed = self.settings.appearance.animation_speed as f64;
         let intro = if anim == UiAnimation::On { INTRO / speed } else { 0.0 };
         if now - started < intro {
-            intro_screen(ui, &self.logo, ((now - started) / intro) as f32);
+            let secs = ((now - started) * speed) as f32;
             ctx.request_repaint();
-            return;
+            if secs < INTRO_SWEEP {
+                intro_screen(ui.painter(), ui.max_rect(), &self.logo, secs);
+                return;
+            }
+            // the app draws below as usual; the sweep wipes the intro off on top of it
+            let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("intro_sweep")));
+            intro_sweep(&top, ui.max_rect(), &self.logo, (secs - INTRO_SWEEP) / (INTRO as f32 - INTRO_SWEEP));
         }
         if self.shown_screen != Some(self.screen) {
             self.shown_screen = Some(self.screen);
