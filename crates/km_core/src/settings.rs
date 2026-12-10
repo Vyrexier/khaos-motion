@@ -76,16 +76,16 @@ pub struct Appearance {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MotionTempo {
-    #[default]
     Default,
+    #[default]
     Quick,
 }
 
 /// How far springs go past where they land before settling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MotionBounce {
-    None,
     #[default]
+    None,
     Subtle,
     Lively,
 }
@@ -144,8 +144,8 @@ impl Default for Appearance {
             ui_scale: 1.0,
             animation: UiAnimation::On,
             animation_speed: 1.0,
-            motion_tempo: MotionTempo::Default,
-            motion_bounce: MotionBounce::Subtle,
+            motion_tempo: MotionTempo::Quick,
+            motion_bounce: MotionBounce::None,
             motion_buttons: true,
             motion_menus: true,
             motion_dialogs: true,

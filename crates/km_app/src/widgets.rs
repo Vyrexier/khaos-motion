@@ -647,10 +647,11 @@ pub fn modal(ctx: &egui::Context, id: egui::Id, dim: u8) -> egui::Modal {
     egui::Modal::new(id).backdrop_color(Color32::TRANSPARENT)
 }
 
-/// Menus, dropdowns, pickers and dialogs open with an expo ease-out: fast at first, then they
-/// settle without bouncing. A menu grows out of the point it was opened from (the click or its
-/// button); a dialog grows a little from its own middle. Full-screen layers (a dialog's dim
-/// backdrop) never move. `opened` remembers when each layer appeared and where it grows from.
+/// Menus, dropdowns, pickers and dialogs slide into place, no scaling and no bounce: a menu is
+/// uncovered from the side it opened from (a dropdown rolls down out of its button, a menu above
+/// its button rolls up) while its content slides along; a dialog rises a little into place.
+/// Full-screen layers (a dialog's dim backdrop) never move. `opened` remembers when each layer
+/// appeared and the point it opened from.
 pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMap<egui::LayerId, (f64, Pos2)>, anim: km_core::settings::UiAnimation, speed: f32) {
     use km_core::settings::UiAnimation;
     let now = ctx.input(|i| i.time);
@@ -661,36 +662,47 @@ pub fn animate_popups(ctx: &egui::Context, opened: &mut std::collections::HashMa
     }
     let screen = ctx.content_rect();
     let pointer = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
-    let dur = if anim == UiAnimation::Reduced { 0.12 } else { 0.28 / speed.max(0.1) as f64 };
+    let dur = 0.12 / speed.max(0.1);
     let mut moving = false;
     for l in layers {
         let Some(rect) = ctx.memory(|m| m.area_rect(l.id)) else { continue };
-        // a dialog's layer covers the screen (its dim backdrop is drawn apart by `modal`): it grows from the middle
+        // a dialog's layer covers the screen (its dim backdrop is drawn apart by `modal`)
         let dialog = rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9;
-        let (since, anchor) = *opened.entry(l).or_insert_with(|| {
-            // grow from the click when it's at the edge of the popup (menus, dropdowns), else the middle (dialogs)
-            let from = if dialog { rect.center() } else { pointer.filter(|p| rect.expand(48.0).contains(*p) && !rect.shrink(24.0).contains(*p)).map(|p| rect.clamp(p)).unwrap_or(rect.center()) };
-            (now, from)
-        });
-        let from_middle = anchor == rect.center();
+        let (since, from) = *opened.entry(l).or_insert_with(|| (now, if dialog { rect.center() } else { pointer.unwrap_or(rect.center()) }));
         let age = (now - since) as f32;
-        // On: springs from Liquid Glass (a menu pours out of its button, a dialog rises from 92%
-        // past its size and settles); Reduced: a short expo fade-in of the size
-        let (start, e, done) = if anim == UiAnimation::Reduced {
-            let k = (age as f64 / dur).min(1.0) as f32;
-            (0.98, 1.0 - 2f32.powf(-10.0 * k), k >= 1.0)
-        } else {
-            let (part, spring, start) = if dialog || from_middle { (theme::Part::Dialogs, theme::DIALOG, 0.92) } else { (theme::Part::Menus, theme::MENU, 0.55) };
-            let p = theme::arrive(ctx, part, spring, age);
-            (start, p, !theme::moves(ctx, part) || age > 1.2)
-        };
-        if done {
+        let part = if dialog { theme::Part::Dialogs } else { theme::Part::Menus };
+        let p = if anim == UiAnimation::Reduced { theme::expo_out(age / dur) } else { theme::arrive(ctx, part, if dialog { theme::DIALOG } else { theme::MENU }, age) };
+        if p >= 0.999 || (anim == UiAnimation::On && !theme::moves(ctx, part)) {
             continue;
         }
         moving = true;
-        let scale = start + (1.0 - start) * e;
-        let a = anchor.to_vec2();
-        ctx.transform_layer_shapes(l, egui::emath::TSTransform { scaling: scale, translation: a * (1.0 - scale) });
+        if dialog {
+            ctx.transform_layer_shapes(l, egui::emath::TSTransform::from_translation(egui::vec2(0.0, (1.0 - p) * 18.0)));
+            continue;
+        }
+        // which way it rolls out: away from where it was opened (its button or the click)
+        let travel = |len: f32| (1.0 - p) * len.min(28.0);
+        let (shift, reveal) = if from.y <= rect.min.y + 6.0 {
+            (egui::vec2(0.0, -travel(rect.height())), rect.with_max_y(rect.min.y + rect.height() * p))
+        } else if from.y >= rect.max.y - 6.0 {
+            (egui::vec2(0.0, travel(rect.height())), rect.with_min_y(rect.max.y - rect.height() * p))
+        } else if from.x <= rect.min.x + 6.0 {
+            (egui::vec2(-travel(rect.width()), 0.0), rect.with_max_x(rect.min.x + rect.width() * p))
+        } else if from.x >= rect.max.x - 6.0 {
+            (egui::vec2(travel(rect.width()), 0.0), rect.with_min_x(rect.max.x - rect.width() * p))
+        } else {
+            (egui::vec2(0.0, -travel(rect.height())), rect.with_max_y(rect.min.y + rect.height() * p))
+        };
+        ctx.transform_layer_shapes(l, egui::emath::TSTransform::from_translation(shift));
+        // uncover it: everything on the layer is clipped to the part rolled out so far
+        let reveal = reveal.expand(1.0);
+        ctx.graphics_mut(|g| {
+            if let Some(list) = g.get_mut(l) {
+                for i in 0..list.next_idx().0 {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |cs| cs.clip_rect = cs.clip_rect.intersect(reveal));
+                }
+            }
+        });
     }
     if moving {
         ctx.request_repaint();

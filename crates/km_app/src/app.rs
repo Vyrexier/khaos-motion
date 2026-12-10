@@ -1022,12 +1022,11 @@ impl KhaosApp {
             let n = self.toasts.len();
             let moves = theme::moves(ctx, theme::Part::Toasts);
             for (k, t) in self.toasts.iter().enumerate() {
-                // springs in from past the right edge, growing from 80% (Liquid Glass toast), and
-                // slides back out at the end
+                // slides in from past the right edge and back out at the end
                 let (age, left) = ((now - t.born) as f32, (t.until - now) as f32);
                 let enter = theme::arrive(ctx, theme::Part::Toasts, theme::TOAST, age);
                 let exit = if !moves || left > 0.3 { 0.0 } else { 1.0 - theme::expo_out(left / 0.3) };
-                let dx = ((1.0 - enter) * 0.6 + exit) * 440.0;
+                let dx = (1.0 - enter + exit) * 440.0;
                 let dy = -16.0 - (n - 1 - k) as f32 * 46.0;
                 let id = egui::Id::unique(("toast", t.born.to_bits(), k));
                 // Tooltip order: above menus, and out of `animate_popups`' reach (it has its own motion)
@@ -1050,11 +1049,6 @@ impl KhaosApp {
                                 });
                             });
                     });
-                if moves && let Some(r) = ctx.memory(|mm| mm.area_rect(id)) {
-                    let s = 0.8 + 0.2 * enter;
-                    let pivot = r.right_center().to_vec2();
-                    ctx.transform_layer_shapes(egui::LayerId::new(egui::Order::Tooltip, id), egui::emath::TSTransform { scaling: s, translation: pivot * (1.0 - s) });
-                }
             }            if self.toasts.iter().any(|t| now - t.born < 1.0 || t.until - now < 0.35) {
                 ctx.request_repaint();
             }
@@ -1080,8 +1074,10 @@ pub fn ease_out(t: f32) -> f32 {
 fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle, secs: f32) {
     p.rect_filled(rect, 0.0, theme::BG);
     let c = rect.center() - egui::vec2(0.0, 24.0);
-    let pop = theme::spring_at(secs, theme::Spring { omega: 14.0, zeta: 0.45 });
-    let size = 72.0 * (0.4 + 0.6 * pop);
+    // the mark slides up into place as it fades in (no scaling, no bounce)
+    let rise = 1.0 - theme::spring_at(secs, theme::Spring { omega: 16.0, zeta: 1.0 });
+    let c = c + egui::vec2(0.0, rise * 18.0);
+    let size = 72.0;
     let a = ease_out(secs / 0.25);
     let tint = Color32::from_white_alpha((a * 255.0) as u8);
     p.image(logo.id(), egui::Rect::from_center_size(c, egui::vec2(size, size)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
@@ -1092,7 +1088,7 @@ fn intro_screen(p: &egui::Painter, rect: egui::Rect, logo: &egui::TextureHandle,
     let mut x = c.x - total / 2.0;
     for (i, g) in glyphs.into_iter().enumerate() {
         let local = secs - 0.12 - i as f32 * 0.025;
-        let k = theme::spring_at(local, theme::ROWS);
+        let k = theme::spring_at(local, theme::Spring { omega: 22.0, zeta: 1.0 });
         let y = c.y + 58.0 + (1.0 - k) * 14.0 - g.size().y / 2.0;
         let w = g.size().x;
         p.galley_with_override_text_color(egui::pos2(x, y), g, theme::TEXT.gamma_multiply(ease_out(local / 0.2).clamp(0.0, 1.0)));

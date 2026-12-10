@@ -233,13 +233,13 @@ pub const HOVER_X: Spring = Spring { omega: 17.0, zeta: 0.42 };
 pub const HOVER_Y: Spring = Spring { omega: 12.0, zeta: 0.34 };
 /// A highlight sliding to a new choice (tabs, segments).
 pub const SLIDE: Spring = Spring { omega: 14.0, zeta: 0.75 };
-/// A dialog rising from 92% (stiffness 256, damping 19.2), and a toast from 80%.
+/// A dialog rising into place, and a toast arriving (Liquid Glass: stiffness 256, damping 19.2).
 pub const DIALOG: Spring = Spring { omega: 16.0, zeta: 0.6 };
 pub const TOAST: Spring = DIALOG;
 /// Rows opening like the accordion tiles: stiffness 300, damping 20 (~10% past, then settles).
 pub const ROWS: Spring = Spring { omega: 17.32, zeta: 0.577 };
-/// A menu growing out of its button: period 0.94 s, bounce 0.18.
-pub const MENU: Spring = Spring { omega: std::f32::consts::TAU / 0.94, zeta: 0.82 };
+/// A menu rolling out of its button: quicker than Liquid Glass' period 0.94 s, in place by ~0.25 s.
+pub const MENU: Spring = Spring { omega: 24.0, zeta: 0.82 };
 
 /// Which kinds of motion Settings › Appearance has turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

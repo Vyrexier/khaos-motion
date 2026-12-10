@@ -2948,16 +2948,53 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     // the rest of the rows, grouped into AE-like sections
     let rows: Vec<(usize, Extra)> = extras(layer, sound).into_iter().enumerate().map(|(i, e)| (GROUPS.len() + i, e)).collect();
     let section = |ui: &mut egui::Ui, layer: &mut Layer, keep: &dyn Fn(Extra) -> bool, jump: &mut Option<f64>, graph_sel: &mut usize| {
-        for (g, e) in rows.iter().copied() {
-            if !keep(e) || row_hidden(ui, layer, sound, g) {
+        let kept: Vec<(usize, Extra)> = rows.iter().copied().filter(|(_, e)| keep(*e)).collect();
+        // an effect's or a mask's params, under its twirl: (slide key, open)
+        let owner = |layer: &Layer, e: Extra| match e {
+            Extra::EffectParam(i, _) => layer.effects.get(i).map(|fx| (egui::Id::unique(("fx_slide_props", fx.id)), ("fx_open", fx.id))),
+            Extra::MaskParam(i, _) => layer.masks.get(i).map(|mk| (egui::Id::unique(("mask_slide_props", mk.id)), ("mask_open", mk.id))),
+            _ => None,
+        };
+        let mut j = 0;
+        while j < kept.len() {
+            let Some((key, open_id)) = owner(layer, kept[j].1) else {
+                let g = kept[j].0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(tj) = group_row(ui, layer, sound, g, t, easy, graph_sel, 96.0) {
+                        *jump = Some(tj);
+                    }
+                });
+                j += 1;
+                continue;
+            };
+            let run: Vec<usize> = kept[j..].iter().take_while(|(_, e)| owner(layer, *e).is_some_and(|(k, _)| k == key)).map(|(g, _)| *g).collect();
+            j += run.len();
+            // twirled open or shut: the params slide down from under the header (or back up), clipped to the room opened so far
+            let open = ui.data(|d| d.get_temp::<bool>(egui::Id::unique(open_id))).unwrap_or(true);
+            let k = theme::spring_to(ui.ctx(), theme::Part::Rows, key, if open { 1.0 } else { 0.0 }, theme::ROWS).clamp(0.0, 1.0);
+            if k <= 0.0 {
                 continue;
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(tj) = group_row(ui, layer, sound, g, t, easy, graph_sel, 96.0) {
-                    *jump = Some(tj);
-                }
-            });
+            let h_id = key.with("h");
+            let full_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(run.len() as f32 * (ROW + 4.0));
+            let (room, _) = ui.allocate_exact_size(vec2(ui.available_width(), full_h * k), Sense::hover());
+            let inner = Rect::from_min_size(room.min - vec2(0.0, (1.0 - k) * full_h), vec2(room.width(), full_h.max(1.0) + 400.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(room.intersect(ui.clip_rect()));
+            for g in run {
+                child.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some(tj) = group_row(ui, layer, sound, g, t, easy, graph_sel, 96.0) {
+                        *jump = Some(tj);
+                    }
+                });
+            }
+            let h = child.min_rect().height();
+            if (h - full_h).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(h_id, h));
+                ui.ctx().request_repaint();
+            }
         }
     };
     if !layer.masks.is_empty() {
@@ -4356,43 +4393,107 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         }
         false
     };
-    for layer in &comp.layers {
-        if hidden_by_group(layer.id) {
-            continue;
-        }
-        rows.push((layer.id, RowKind::Layer));
-        let tid = twirl_id(layer.id);
-        let sound = has_sound(layer, &doc.project.media);
-        let any_animated = || (0..row_count(layer, sound)).any(|g| group_props_ref(layer, sound, g).iter().any(|p| p.animated()));
-        if doc.revealed.contains(&layer.id) && any_animated() {
-            // U: what is animated, plus what was added to the layer: effects, masks, sliders, time remap
+    // Twirling a layer, an effect or a mask open slides its rows down from under its header like a
+    // card, and the rows below move with them; shut, they slide back under. `row_y` is each row's top
+    // in the list, `row_clip` the line it is hidden above (its header's bottom) while it slides.
+    let mut row_y: Vec<f32> = Vec::new();
+    let mut row_clip: Vec<f32> = Vec::new();
+    let mut y_end = 0.0f32;
+    let mut slides = false;
+    {
+        let ctx = ui.ctx().clone();
+        let mut slide = |key: egui::Id, open: bool| {
+            let k = theme::spring_to(&ctx, theme::Part::Rows, key, if open { 1.0 } else { 0.0 }, theme::ROWS).clamp(0.0, 1.0);
+            slides |= k > 0.0 && k < 1.0;
+            k
+        };
+        let open_of = |id: (&str, Uuid)| ui.data(|d| d.get_temp::<bool>(egui::Id::unique(id))).unwrap_or(true);
+        for layer in &comp.layers {
+            if hidden_by_group(layer.id) {
+                continue;
+            }
+            rows.push((layer.id, RowKind::Layer));
+            row_y.push(y_end);
+            row_clip.push(f32::NEG_INFINITY);
+            y_end += ROW;
+            let tid = twirl_id(layer.id);
+            let sound = has_sound(layer, &doc.project.media);
+            let any_animated = || (0..row_count(layer, sound)).any(|g| group_props_ref(layer, sound, g).iter().any(|p| p.animated()));
+            let u_mode = doc.revealed.contains(&layer.id) && any_animated();
+            let open = doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
+            let kl = if u_mode { 1.0 } else { slide(egui::Id::unique(("twirl_anim", layer.id)), open) };
+            if kl <= 0.0 {
+                continue;
+            }
+            // the layer's rows, each with how far open its effect or mask is (params slide under their header)
+            let mut block: Vec<(usize, Option<(egui::Id, f32)>)> = Vec::new();
             for g in 0..row_count(layer, sound) {
-                let animated = group_props_ref(layer, sound, g).iter().any(|p| p.animated());
-                let added = matches!(extra_at(layer, sound, g), Some(Extra::EffectHeader(_) | Extra::EffectParam(..) | Extra::MaskHeader(_) | Extra::MaskParam(..) | Extra::Slider(_) | Extra::Remap));
-                if (animated || added) && !row_hidden(ui, layer, sound, g) {
-                    rows.push((layer.id, RowKind::Group(g)));
+                let section = match extra_at(layer, sound, g) {
+                    Some(Extra::EffectParam(e, _)) => layer.effects.get(e).map(|fx| (egui::Id::unique(("fx_slide", fx.id)), open_of(("fx_open", fx.id)))),
+                    Some(Extra::MaskParam(m, _)) => layer.masks.get(m).map(|mk| (egui::Id::unique(("mask_slide", mk.id)), open_of(("mask_open", mk.id)))),
+                    _ => None,
+                };
+                if u_mode {
+                    // U: what is animated, plus what was added to the layer: effects, masks, sliders, time remap
+                    let animated = group_props_ref(layer, sound, g).iter().any(|p| p.animated());
+                    let added = matches!(extra_at(layer, sound, g), Some(Extra::EffectHeader(_) | Extra::EffectParam(..) | Extra::MaskHeader(_) | Extra::MaskParam(..) | Extra::Slider(_) | Extra::Remap));
+                    if !(animated || added) {
+                        continue;
+                    }
+                }
+                let sec = section.map(|(key, o)| (key, slide(key, o)));
+                if sec.is_some_and(|(_, k)| k <= 0.0) {
+                    continue;
+                }
+                block.push((g, sec));
+            }
+            // lay the block out: a section's rows sit under its header, pulled up by what is still shut
+            let mut local: Vec<(f32, f32)> = Vec::new(); // (top, hidden above) within the block
+            let mut by = 0.0f32;
+            let mut j = 0;
+            while j < block.len() {
+                match block[j].1 {
+                    Some((key, k)) => {
+                        let n = block[j..].iter().take_while(|b| b.1.is_some_and(|(kk, _)| kk == key)).count();
+                        let pull = (1.0 - k) * n as f32 * ROW;
+                        for q in 0..n {
+                            local.push((by + q as f32 * ROW - pull, by));
+                        }
+                        by += k * n as f32 * ROW;
+                        j += n;
+                    }
+                    None => {
+                        local.push((by, f32::NEG_INFINITY));
+                        by += ROW;
+                        j += 1;
+                    }
                 }
             }
-        } else {
-            // twirling open or shut unrolls the rows one after another (glides, so it can be interrupted)
-            let open = doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
-            let k = theme::spring_to(ui.ctx(), theme::Part::Rows, egui::Id::unique(("twirl_anim", layer.id)), if open { 1.0 } else { 0.0 }, theme::ROWS).clamp(0.0, 1.0);
-            let shown: Vec<usize> = (0..row_count(layer, sound)).filter(|&g| !row_hidden(ui, layer, sound, g)).collect();
-            let n = (k * shown.len() as f32).ceil() as usize;
-            rows.extend(shown.into_iter().take(n).map(|g| (layer.id, RowKind::Group(g))));
+            let (head_bottom, pull) = (y_end, (1.0 - kl) * by);
+            for ((g, _), (top, clip)) in block.iter().zip(local) {
+                rows.push((layer.id, RowKind::Group(*g)));
+                row_y.push(head_bottom + top - pull);
+                row_clip.push((head_bottom + clip - pull).max(head_bottom));
+            }
+            y_end += kl * by;
         }
+    }
+    if slides {
+        ui.ctx().request_repaint();
     }
     let body_top = colhead.max.y;
     // vertical scroll: plain wheel over the layer list or the lanes (Shift+wheel pans time, Ctrl+wheel zooms)
     let scroll_id = ui.make_persistent_id("tl_scroll");
-    let max_scroll = (rows.len() as f32 * ROW + ROW - (full.max.y - body_top)).max(0.0);
+    let max_scroll = (y_end + ROW - (full.max.y - body_top)).max(0.0);
     let mut scroll = ui.data(|d| d.get_temp::<f32>(scroll_id)).unwrap_or(0.0);
     if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y > body_top && (cols.contains(p) || lanes.contains(p))) {
         scroll -= ui.input(|i| if i.modifiers.command || i.modifiers.shift { 0.0 } else { i.smooth_scroll_delta().y });
     }
     let scroll = scroll.clamp(0.0, max_scroll);
     ui.data_mut(|d| d.insert_temp(scroll_id, scroll));
-    let row_top = |i: usize| body_top - scroll + i as f32 * ROW;
+    let row_top = |i: usize| body_top - scroll + row_y[i];
+    // a sliding row shows only below its header
+    let row_shown = |i: usize, r: Rect| r.with_min_y(r.min.y.max(body_top - scroll + row_clip[i]));
     let cols_body = cols.with_min_y(body_top);
     let mut jump = None;
     let mut graph_sel = doc.graph_prop;
@@ -4417,9 +4518,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
         let selected = doc.is_selected(*id);
         let li = label_idx(*id);
         let Some(layer) = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == *id) else { continue };
+        let vis = row_shown(i, r).intersect(cols_body);
+        if vis.height() <= 0.0 {
+            continue;
+        }
         let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row_ui.spacing_mut().item_spacing.x = 4.0;
-        row_ui.set_clip_rect(r.intersect(cols_body));
+        row_ui.set_clip_rect(vis);
         match kind {
             RowKind::Layer => {
                 if selected {
@@ -4851,9 +4956,13 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
             if r.max.y <= body.min.y || r.min.y > body.max.y {
                 continue;
             }
-            // a row half under the ruler must not catch the ruler's clicks
-            let shown = r.intersect(body);
-            let lp = &bp;
+            // a row half under the ruler must not catch the ruler's clicks; a sliding one shows below its header
+            let shown = row_shown(i, r).intersect(body);
+            if shown.height() <= 0.0 {
+                continue;
+            }
+            let row_painter = bp.with_clip_rect(shown);
+            let lp = &row_painter;
             let Some(layer) = comp.layers.iter().find(|l| l.id == *id) else { continue };
             match kind {
                 RowKind::Layer => {
