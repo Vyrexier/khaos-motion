@@ -1,0 +1,276 @@
+//! Graph editor (value graph, like the desktop's): the picked layer's keyframed property as a
+//! curve over time. Drag a key to move it in time and value; tap a key for its bezier handles
+//! (drag them to shape the curve) and ease presets. Two fingers zoom (sideways = time, up-down =
+//! values) and move; one finger on empty space moves; double-tap fits. Chips choose the property.
+use super::Ctx;
+use crate::ui;
+use egui::{Align2, Color32, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
+use km_core::anim::{Ease, Prop};
+use km_core::project::Layer;
+use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
+
+const PROPS: [&str; 6] = ["Position X", "Position Y", "Scale", "Rotation", "Opacity", "Time remap"];
+static EMPTY: Prop = Prop { v: 0.0, keys: Vec::new(), expr: None };
+
+fn prop(l: &Layer, k: usize) -> &Prop {
+    let t = &l.transform;
+    match k {
+        0 => &t.x,
+        1 => &t.y,
+        2 => &t.scale,
+        3 => &t.rotation,
+        4 => &t.opacity,
+        _ => l.time_remap.as_ref().unwrap_or(&EMPTY),
+    }
+}
+
+fn prop_mut(l: &mut Layer, k: usize) -> Option<&mut Prop> {
+    let t = &mut l.transform;
+    Some(match k {
+        0 => &mut t.x,
+        1 => &mut t.y,
+        2 => &mut t.scale,
+        3 => &mut t.rotation,
+        4 => &mut t.opacity,
+        _ => return l.time_remap.as_mut(),
+    })
+}
+
+pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
+    ui.painter().rect_filled(r, 0.0, theme::BG);
+    let Some(id) = c.st.selected else {
+        hint(ui, r, "Pick a layer to see its curves");
+        return;
+    };
+    let comp = c.project.comp().clone();
+    let Some(layer) = comp.layers.iter().find(|l| l.id == id) else { return };
+    let animated: Vec<usize> = (0..PROPS.len()).filter(|k| prop(layer, *k).animated()).collect();
+    if animated.is_empty() {
+        hint(ui, r, "This layer has no keyframes yet: add one with the diamond in Properties or the timeline");
+        return;
+    }
+    if !animated.contains(&c.st.graph_prop) {
+        c.st.graph_prop = animated[0];
+    }
+    // property chips
+    let chips = Rect::from_min_size(r.min, vec2(r.width(), 44.0));
+    let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(chips.shrink2(vec2(10.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    cu.spacing_mut().item_spacing.x = 6.0;
+    for &k in &animated {
+        if ui::chip(&mut cu, PROPS[k], c.st.graph_prop == k).clicked() {
+            c.st.graph_prop = k;
+            c.st.graph_key = None;
+            c.st.graph_view = None;
+        }
+    }
+    // ease presets for the picked key
+    let eases = Rect::from_min_max(pos2(r.min.x, r.max.y - 44.0), r.max);
+    let area = Rect::from_min_max(pos2(r.min.x + 44.0, chips.max.y + 8.0), pos2(r.max.x - 12.0, eases.min.y - 14.0));
+    if area.height() < 40.0 {
+        return;
+    }
+    let pk = c.st.graph_prop;
+    let pr = prop(layer, pk).clone();
+    let ctx = ui.ctx().clone();
+    // the curve's own range (fit), unless zoomed / moved: (t0, t1, lo, hi)
+    let fit = {
+        let (t0, t1) = (0.0, comp.duration.max(0.1));
+        let (mut lo, mut hi) = (0..=160).map(|i| pr.value_at(t0 + (t1 - t0) * i as f64 / 160.0)).fold((f64::MAX, f64::MIN), |a, v| (a.0.min(v), a.1.max(v)));
+        for k in &pr.keys {
+            lo = lo.min(k.v);
+            hi = hi.max(k.v);
+        }
+        if (hi - lo).abs() < 1e-6 {
+            lo -= 1.0;
+            hi += 1.0;
+        }
+        let pad = (hi - lo) * 0.12;
+        (t0, t1, lo - pad, hi + pad)
+    };
+    let (t0, t1, lo, hi) = c.st.graph_view.unwrap_or(fit);
+    let to_screen = |tt: f64, v: f64| pos2(area.min.x + ((tt - t0) / (t1 - t0)) as f32 * area.width(), area.max.y - ((v - lo) / (hi - lo)) as f32 * area.height());
+    let to_tv = |q: egui::Pos2| (t0 + ((q.x - area.min.x) / area.width()) as f64 * (t1 - t0), lo + ((area.max.y - q.y) / area.height()) as f64 * (hi - lo));
+    let p = ui.painter().with_clip_rect(r);
+    let pa = ui.painter().with_clip_rect(area.expand(8.0));
+    // grid: value lines with labels, seconds along the bottom
+    for i in 0..=4 {
+        let v = lo + (hi - lo) * i as f64 / 4.0;
+        let y = to_screen(t0, v).y;
+        pa.hline(area.x_range(), y, Stroke::new(1.0, Color32::from_white_alpha(10)));
+        p.text(pos2(r.min.x + 6.0, y), Align2::LEFT_CENTER, if (hi - lo) < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") }, theme::mono(9.0), MUTED);
+    }
+    let span = t1 - t0;
+    let step = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0].into_iter().find(|s| span / s <= 8.0).unwrap_or(60.0);
+    let mut s = (t0 / step).ceil() * step;
+    while s <= t1 + 1e-9 {
+        let x = to_screen(s, lo).x;
+        pa.vline(x, area.y_range(), Stroke::new(1.0, Color32::from_white_alpha(6)));
+        p.text(pos2(x, area.max.y + 7.0), Align2::CENTER_CENTER, format!("{}s", (s * 100.0).round() / 100.0), theme::mono(9.0), MUTED);
+        s += step;
+    }
+    let samples: Vec<egui::Pos2> = (0..=240).map(|i| {
+        let tt = t0 + span * i as f64 / 240.0;
+        to_screen(tt, pr.value_at(tt))
+    }).collect();
+    pa.add(Shape::line(samples, Stroke::new(2.0, BRAND_TEXT)));
+    pa.vline(to_screen(c.t, lo).x, area.y_range(), Stroke::new(1.0, BRAND));
+
+    // the picked key's handles (bezier, like the desktop): its in-handle on the curve that
+    // arrives, its out-handle on the curve that leaves; each in that curve's own 0..1 box
+    let picked = c.st.graph_key.filter(|i| *i < pr.keys.len());
+    let mut handles: Vec<(bool, usize, egui::Pos2)> = Vec::new(); // (out?, segment start key, spot)
+    if let Some(i) = picked {
+        if i > 0 && !pr.keys[i - 1].hold {
+            let (a, b) = (&pr.keys[i - 1], &pr.keys[i]);
+            handles.push((false, i - 1, to_screen(a.t + b.i.x * (b.t - a.t), a.v + b.i.y * (b.v - a.v))));
+        }
+        if i + 1 < pr.keys.len() && !pr.keys[i].hold {
+            let (a, b) = (&pr.keys[i], &pr.keys[i + 1]);
+            handles.push((true, i, to_screen(a.t + a.o.x * (b.t - a.t), a.v + a.o.y * (b.v - a.v))));
+        }
+    }
+
+    let resp = ui.interact(area.expand(10.0), ui.scope_id().with("graph"), Sense::click_and_drag());
+    let near_key = |q: egui::Pos2| pr.keys.iter().enumerate().map(|(i, k)| (i, (to_screen(k.t, k.v) - q).length())).filter(|(_, d)| *d < 22.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+    let near_handle = |q: egui::Pos2| handles.iter().enumerate().map(|(j, h)| (j, (h.2 - q).length())).filter(|(_, d)| *d < 22.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(j, _)| j);
+    let pinch = ctx.input(|i| i.multi_touch()).filter(|m| area.contains(m.center_pos));
+    if resp.drag_started()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        c.st.graph_grab = match (near_handle(q), near_key(q)) {
+            (Some(j), _) => Some(GraphGrab::Handle(j)),
+            (None, Some(i)) => {
+                c.st.graph_key = Some(i);
+                *c.time = pr.keys[i].t;
+                *c.playing = false;
+                Some(GraphGrab::Key(i))
+            }
+            _ => Some(GraphGrab::Pan),
+        };
+    }
+    if resp.clicked()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        c.st.graph_key = near_key(q);
+        if let Some(i) = c.st.graph_key {
+            *c.time = pr.keys[i].t;
+            *c.playing = false;
+        }
+    }
+    if resp.double_clicked() {
+        c.st.graph_view = None;
+    }
+    if let Some(m) = pinch {
+        // two fingers: sideways zooms time, up-down zooms values, moving pans
+        let (ct, cv) = to_tv(m.center_pos);
+        let (zx, zy) = (m.zoom_delta_2d.x.max(0.01) as f64, m.zoom_delta_2d.y.max(0.01) as f64);
+        let (dt_, dv_) = (-(m.translation_delta.x / area.width()) as f64 * span, (m.translation_delta.y / area.height()) as f64 * (hi - lo));
+        c.st.graph_view = Some((ct + (t0 - ct) / zx + dt_, ct + (t1 - ct) / zx + dt_, cv + (lo - cv) / zy + dv_, cv + (hi - cv) / zy + dv_));
+        c.st.graph_grab = None;
+    } else if resp.dragged()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        match c.st.graph_grab {
+            Some(GraphGrab::Pan) => {
+                let d = resp.drag_delta();
+                let (dt_, dv_) = (-(d.x / area.width()) as f64 * span, (d.y / area.height()) as f64 * (hi - lo));
+                c.st.graph_view = Some((t0 + dt_, t1 + dt_, lo + dv_, hi + dv_));
+            }
+            Some(GraphGrab::Key(i)) => {
+                if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+                    && let Some(pr) = prop_mut(l, pk)
+                    && i < pr.keys.len()
+                {
+                    let (tt, v) = to_tv(q);
+                    let keys = &mut pr.keys;
+                    // a key can't pass its neighbours; time snaps to frames
+                    let before = if i > 0 { keys[i - 1].t + 1.0 / comp.fps } else { 0.0 };
+                    let after = if i + 1 < keys.len() { keys[i + 1].t - 1.0 / comp.fps } else { comp.duration };
+                    keys[i].t = comp.snap(tt).clamp(before, after.max(before));
+                    keys[i].v = v;
+                    *c.time = keys[i].t;
+                }
+            }
+            Some(GraphGrab::Handle(j)) => {
+                if let Some(&(out, a_i, _)) = handles.get(j)
+                    && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+                    && let Some(pr) = prop_mut(l, pk)
+                    && a_i + 1 < pr.keys.len()
+                {
+                    let (tt, v) = to_tv(q);
+                    let (at, av, bt, bv) = (pr.keys[a_i].t, pr.keys[a_i].v, pr.keys[a_i + 1].t, pr.keys[a_i + 1].v);
+                    let hx = ((tt - at) / (bt - at).max(1e-9)).clamp(0.0, 1.0);
+                    let dv = bv - av;
+                    let h = if out { &mut pr.keys[a_i].o } else { &mut pr.keys[a_i + 1].i };
+                    h.x = hx;
+                    // a flat curve has no value range to shape: only its timing moves
+                    if dv.abs() > 1e-9 {
+                        h.y = ((v - av) / dv).clamp(-4.0, 5.0);
+                    }
+                    pr.keys[a_i].hold = false;
+                }
+            }
+            None => {}
+        }
+    }
+    if resp.drag_stopped() {
+        c.st.graph_grab = None;
+    }
+    // draw the handles, then the keys over them
+    for (out, _, spot) in &handles {
+        let i = picked.unwrap_or(0);
+        let k = &pr.keys[i];
+        let base = to_screen(k.t, k.v);
+        pa.line_segment([base, *spot], Stroke::new(1.2, Color32::from_rgb(0xC8, 0xC8, 0xCC)));
+        let held = matches!(c.st.graph_grab, Some(GraphGrab::Handle(_)));
+        pa.circle(*spot, if held { 7.0 } else { 5.5 }, theme::DEEP, Stroke::new(1.5, if *out { TEXT } else { TEXT2 }));
+    }
+    for (i, k) in pr.keys.iter().enumerate() {
+        let at = to_screen(k.t, k.v);
+        let on = picked == Some(i);
+        let rr = if on { 7.0 } else { 5.0 };
+        pa.add(Shape::convex_polygon(vec![at + vec2(0.0, -rr), at + vec2(rr, 0.0), at + vec2(0.0, rr), at + vec2(-rr, 0.0)], if on { BRAND_TEXT } else { TEXT }, Stroke::new(1.0, theme::DEEP)));
+    }
+    if let Some(i) = picked {
+        let k = &pr.keys[i];
+        pa.text(to_screen(k.t, k.v) + vec2(0.0, -18.0), Align2::CENTER_CENTER, format!("{:.1} @ {}", k.v, crate::timecode(k.t, comp.fps)), theme::mono(10.0), TEXT2);
+    }
+    if c.st.graph_view.is_some() {
+        p.text(pos2(area.max.x - 4.0, area.min.y + 8.0), Align2::RIGHT_CENTER, "Double-tap: fit", theme::body(10.0), MUTED);
+    }
+
+    ui.painter().hline(eases.x_range(), eases.min.y, Stroke::new(1.0, LINE));
+    let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(eases.shrink2(vec2(10.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    eu.spacing_mut().item_spacing.x = 6.0;
+    if picked.is_none() {
+        eu.label(RichText::new("Tap a key to shape it: drag its handles, or pick an ease").font(theme::body(12.0)).color(MUTED));
+        return;
+    }
+    egui::ScrollArea::horizontal().id_salt("eases").show(&mut eu, |eu| {
+        eu.horizontal(|eu| {
+            for (name, e) in [("Linear", Ease::Linear), ("Easy", Ease::Easy), ("Ease in", Ease::EaseIn), ("Ease out", Ease::EaseOut), ("Hold", Ease::Hold)] {
+                if ui::chip(eu, name, false).clicked()
+                    && let Some(i) = picked
+                    && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+                    && let Some(k) = prop_mut(l, pk).and_then(|p| p.keys.get_mut(i))
+                {
+                    e.apply(k);
+                }
+            }
+        });
+    });
+}
+
+/// What a drag in the graph moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GraphGrab {
+    Key(usize),
+    /// one of the picked key's handles (index into that frame's handle list)
+    Handle(usize),
+    Pan,
+}
+
+fn hint(ui: &mut Ui, r: Rect, text: &str) {
+    let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 16.0))));
+    hu.add(egui::Label::new(RichText::new(text).font(theme::body(13.0)).color(MUTED)).wrap());
+}

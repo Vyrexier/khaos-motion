@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 km_core = { path = "../km_core" }
 km_engine = { path = "../km_engine" }
 egui = "0.38"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 log = "0.4"
 uuid = "1"
 serde_json = "1"
@@ -23,6 +23,8 @@ serde_json = "1"
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "android-native-activity"] }
 winit = "0.30"
 android_logger = "0.15"
+jni = "0.21"
+ndk-context = "0.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = "0.38"
@@ -31,15 +33,32 @@ eframe = "0.38"
 package = "com.khaosclip.khaosmotion"
 apk_name = "khaos-motion"
 build_targets = ["x86_64-linux-android", "aarch64-linux-android"]
+# icon, launch screen and theme (pictures from scripts/android_icons.py)
+resources = "res"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
 target_sdk_version = 35
 
+# photos and videos for the in-app gallery (Android 13+ split them; 12 and older use storage)
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_IMAGES"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_VIDEO"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 32
+
 [package.metadata.android.application]
 label = "Khaos Motion"
-# dark window from the first moment (no white flash before the GPU draws)
-theme = "@android:style/Theme.Black.NoTitleBar"
+icon = "@mipmap/ic_launcher"
+# dark window with the K from the first moment (no white flash before the GPU draws)
+theme = "@style/KhaosTheme"
 
 [package.metadata.android.application.activity]
 orientation = "unspecified"

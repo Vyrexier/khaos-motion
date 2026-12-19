@@ -2,7 +2,9 @@
 //! encoder for export. FFmpeg runs as a child process with raw RGBA over pipes, so the app needs
 //! no FFmpeg headers or bindgen, and a crash in a decoder can't take the editor down.
 use km_core::project::{MediaInfo, MediaKind};
-use std::io::{Read, Write};
+use std::io::Write;
+#[cfg(not(target_os = "android"))]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -61,6 +63,8 @@ pub fn probe(path: &Path, kind: MediaKind) -> Result<MediaInfo, String> {
             let (w, h) = image::image_dimensions(path).map_err(|e| e.to_string())?;
             Ok(MediaInfo { width: w, height: h, fps: 0.0, duration: 0.0, has_audio: false })
         }
+        #[cfg(target_os = "android")]
+        MediaKind::Video => crate::media_android::probe(path),
         MediaKind::Video | MediaKind::Audio => {
             let out = tool("ffprobe")
                 .ok_or("FFmpeg not found")?
@@ -98,7 +102,8 @@ pub fn probe(path: &Path, kind: MediaKind) -> Result<MediaInfo, String> {
 
 /// One running decoder: frames from `start` onward, scaled to `size`, in order.
 pub struct VideoStream {
-    child: Child,
+    /// the FFmpeg process (none on Android, where a thread decodes)
+    child: Option<Child>,
     frames: Receiver<Vec<u8>>,
     fps: f64,
     start: f64,
@@ -117,6 +122,23 @@ const HISTORY_FRAMES: usize = 64;
 const HISTORY_BYTES: usize = 192 << 20;
 
 impl VideoStream {
+    #[cfg(target_os = "android")]
+    pub fn open(path: &Path, start: f64, size: [u32; 2], fps: f64) -> Result<Self, String> {
+        let frame_len = (size[0] * size[1] * 4) as usize;
+        let (tx, frames) = sync_channel::<Vec<u8>>(4);
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name("km-video".into())
+            .spawn(move || {
+                if let Err(e) = crate::media_android::decode(&path, start, size, fps, tx) {
+                    log::warn!("video decode {}: {e}", path.display());
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(VideoStream { child: None, frames, fps, start, next: 0, current: None, history: Default::default(), frame_len })
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn open(path: &Path, start: f64, size: [u32; 2], fps: f64) -> Result<Self, String> {
         let mut child = tool("ffmpeg")
             .ok_or("FFmpeg not found")?
@@ -147,7 +169,7 @@ impl VideoStream {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(VideoStream { child, frames, fps, start, next: 0, current: None, history: Default::default(), frame_len })
+        Ok(VideoStream { child: Some(child), frames, fps, start, next: 0, current: None, history: Default::default(), frame_len })
     }
 
     fn time_of(&self, n: u64) -> f64 {
@@ -212,8 +234,10 @@ impl VideoStream {
 
 impl Drop for VideoStream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 

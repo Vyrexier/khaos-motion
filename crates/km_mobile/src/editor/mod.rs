@@ -1,0 +1,855 @@
+//! The phone editor (Vault: 75 - Mobile (Android), design v3), in the desktop's order:
+//! top bar → viewer + viewer bar → tools → panels → panel tabs.
+//! - Panels: Timeline, Properties, Effects, Project, Audio. One at a time, or two stacked
+//!   (long-press a tab). The bar between two panels resizes them; a panel's grip resizes the
+//!   viewer (drag it up past the viewer to give the panels the whole screen) or swaps the panels.
+//! - Desktop mode (Settings), phone sideways: the PC layout, with the same panels.
+mod effects;
+mod graph;
+mod menu;
+mod misc;
+mod props;
+mod timeline;
+mod viewer;
+
+use crate::ui::{self, Icon, R, TOUCH};
+use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use km_core::project::{Layer, LayerKind, Project};
+use km_engine::render::Renderer;
+use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
+use uuid::Uuid;
+
+/// Label colors, the same as the desktop timeline.
+const LABELS: [Color32; 6] = [
+    Color32::from_rgb(0xA8, 0x4B, 0x4B),
+    Color32::from_rgb(0xA8, 0x8E, 0x45),
+    Color32::from_rgb(0x4A, 0x6E, 0xB8),
+    Color32::from_rgb(0x4E, 0x91, 0x6B),
+    Color32::from_rgb(0x84, 0x5E, 0xA8),
+    Color32::from_rgb(0x4E, 0x8E, 0x9A),
+];
+
+pub fn label_color(l: &Layer) -> Color32 {
+    LABELS[l.label_index() % LABELS.len()]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Panel {
+    Timeline,
+    Properties,
+    Effects,
+    Graph,
+    Project,
+    Audio,
+    /// the panels that don't fit in the bottom bar, as a page of tiles
+    More,
+}
+
+impl Panel {
+    /// the bottom bar; the rest live under More
+    const TABS: [Panel; 5] = [Panel::Timeline, Panel::Properties, Panel::Effects, Panel::Graph, Panel::More];
+    const MORE: [Panel; 2] = [Panel::Project, Panel::Audio];
+
+    fn name(self) -> &'static str {
+        match self {
+            Panel::Timeline => "Timeline",
+            Panel::Properties => "Properties",
+            Panel::Effects => "Effects",
+            Panel::Project => "Project",
+            Panel::Audio => "Audio",
+            Panel::Graph => "Graph",
+            Panel::More => "More",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Panel::Timeline => Icon::Timeline,
+            Panel::Properties => Icon::Sliders,
+            Panel::Effects => Icon::Sparkle,
+            Panel::Project => Icon::Folder,
+            Panel::Audio => Icon::Music,
+            Panel::Graph => Icon::Graph,
+            Panel::More => Icon::More,
+        }
+    }
+}
+
+pub struct EditState {
+    pub selected: Option<Uuid>,
+    /// timeline: points per second (0 = fit on the next frame), first second shown, rows scrolled
+    pps: f32,
+    lanes_w: f32,
+    view_t0: f64,
+    row_off: f32,
+    /// a timeline drag goes one way only, decided when it starts (true = sideways)
+    drag_axis: Option<bool>,
+    /// layers whose keyframed properties show under them (double-tap the row; the desktop's U)
+    expanded: Vec<Uuid>,
+    /// a keyframe or layer being dragged in the timeline
+    grab: Option<timeline::Grab>,
+    /// snapping: layers to the comp's middle and edges in the viewer, times to the playhead
+    pub snap: bool,
+    /// viewer zoom (1 = fit) and pan in points, and the unsnapped spot of a layer being dragged
+    vzoom: f32,
+    vpan: egui::Vec2,
+    drag_raw: Option<(f64, f64)>,
+    /// a handle of the picked layer's box being dragged; who two fingers move (true = the layer)
+    handle: Option<viewer::HandleGrab>,
+    pinch_layer: Option<bool>,
+    /// a layer's long-press menu
+    menu: Option<menu::LayerMenu>,
+    /// an effect or preset being carried to a layer, and the layer under the finger this frame
+    dnd: Option<Drag>,
+    /// the layer whose box last popped in
+    sel_pop: Option<Uuid>,
+    /// preview sound off (export is not affected)
+    pub muted: bool,
+    /// the open panels (one or two, top first), which one tabs replace, and how they share room
+    panels: Vec<Panel>,
+    active: usize,
+    split: f32,
+    hidden: [bool; 2],
+    /// panels take the whole screen (viewer and tools hidden)
+    maximized: bool,
+    viewer_h: Option<f32>,
+    /// Desktop mode: the panel on the left and on the right
+    desk_left: Panel,
+    desk_right: Panel,
+    fx_search: String,
+    /// Graph editor: which property (index into its list) and which key is picked
+    graph_prop: usize,
+    graph_key: Option<usize>,
+    /// graph zoom (time from, to, value from, to); None = fit the curve. And what a drag moves.
+    graph_view: Option<(f64, f64, f64, f64)>,
+    graph_grab: Option<graph::GraphGrab>,
+    /// closed sections in Properties / Effects, by name
+    closed: Vec<String>,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    /// the project as it was when the current touch began (one undo step per gesture)
+    pending: Option<Project>,
+}
+
+impl Default for EditState {
+    fn default() -> Self {
+        EditState {
+            selected: None,
+            pps: 0.0,
+            lanes_w: 0.0,
+            view_t0: 0.0,
+            row_off: 0.0,
+            drag_axis: None,
+            expanded: Vec::new(),
+            grab: None,
+            snap: true,
+            vzoom: 1.0,
+            vpan: egui::Vec2::ZERO,
+            drag_raw: None,
+            handle: None,
+            pinch_layer: None,
+            menu: None,
+            dnd: None,
+            sel_pop: None,
+            muted: false,
+            panels: vec![Panel::Timeline],
+            active: 0,
+            split: 0.5,
+            hidden: [false; 2],
+            maximized: false,
+            viewer_h: None,
+            desk_left: Panel::Project,
+            desk_right: Panel::Properties,
+            fx_search: String::new(),
+            graph_prop: 0,
+            graph_key: None,
+            graph_view: None,
+            graph_grab: None,
+            closed: vec!["Motion".into(), "Distort".into(), "Blur & Sharpen".into(), "Color".into(), "Stylize".into(), "Generate".into(), "Keying".into(), "Channel".into(), "Transition".into(), "Text".into(), "Audio".into()],
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pending: None,
+        }
+    }
+}
+
+impl EditState {
+    fn is_open(&self, name: &str) -> bool {
+        !self.closed.iter().any(|c| c == name)
+    }
+
+    fn flip(&mut self, name: &str) {
+        match self.closed.iter().position(|c| c == name) {
+            Some(i) => {
+                self.closed.remove(i);
+            }
+            None => self.closed.push(name.to_owned()),
+        }
+    }
+}
+
+pub struct Env<'a> {
+    pub renderer: Option<&'a mut Renderer>,
+    pub rs: Option<&'a eframe::egui_wgpu::RenderState>,
+    pub quality: usize,
+    pub desktop: bool,
+}
+
+pub enum Out {
+    None,
+    Back,
+    Export,
+    /// open the gallery to add a photo or video layer
+    AddMedia,
+    Toast(String),
+}
+
+/// What every panel gets.
+pub struct Ctx<'a> {
+    pub project: &'a mut Project,
+    pub st: &'a mut EditState,
+    pub t: f64,
+    pub time: &'a mut f64,
+    pub playing: &'a mut bool,
+    pub out: &'a mut Out,
+    pub compact: bool,
+}
+
+pub fn show(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, env: Env, time: &mut f64, playing: &mut bool) -> Out {
+    let mut out = Out::None;
+    let before = project.clone();
+    let touching = ui.ctx().input(|i| i.pointer.any_down());
+    let comp = project.comp();
+    let frame = 1.0 / comp.fps;
+    let t = comp.snap(*time).min(comp.duration - frame).max(0.0);
+    if st.selected.is_some_and(|id| !comp.layers.iter().any(|l| l.id == id)) {
+        st.selected = None;
+    }
+    let desktop = env.desktop;
+    if let Some(d) = &mut st.dnd {
+        d.target = None;
+    }
+    if desktop {
+        desktop_layout(ui, area, project, st, env, t, time, playing, &mut out);
+    } else {
+        phone_layout(ui, area, project, st, env, t, time, playing, &mut out);
+    }
+    {
+        let mut c = Ctx { project, st, t, time, playing, out: &mut out, compact: desktop };
+        drag_frame(ui, area, &mut c);
+        menu::show(ui, area, &mut c);
+    }
+    // one undo step per change, or per whole gesture while a finger is down
+    if *project != before {
+        st.pending.get_or_insert(before);
+    }
+    if !touching && let Some(b) = st.pending.take() {
+        st.undo.push(b);
+        if st.undo.len() > 200 {
+            st.undo.remove(0);
+        }
+        st.redo.clear();
+    }
+    out
+}
+
+fn undo(project: &mut Project, st: &mut EditState) {
+    if let Some(prev) = st.undo.pop() {
+        st.redo.push(std::mem::replace(project, prev));
+    }
+}
+
+fn redo(project: &mut Project, st: &mut EditState) {
+    if let Some(next) = st.redo.pop() {
+        st.undo.push(std::mem::replace(project, next));
+    }
+}
+
+/// Top bar: back, name and size, undo, redo, Export.
+fn top_bar(ui: &mut Ui, r: Rect, project: &mut Project, st: &mut EditState, out: &mut Out) {
+    ui.painter().rect_filled(r, 0.0, PANEL);
+    ui.painter().hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
+    let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    tui.spacing_mut().item_spacing.x = 0.0;
+    if ui::icon_button_sized(&mut tui, Icon::Back, TEXT2, vec2(40.0, TOUCH), 20.0).clicked() {
+        *out = Out::Back;
+    }
+    let comp = project.comp();
+    let name_w = (tui.available_width() - 80.0 - 92.0).max(40.0);
+    // tap the name: the comp's settings (size, fps, length) in Properties
+    let (nr, nresp) = tui.allocate_exact_size(vec2(name_w, r.height()), Sense::click());
+    ui::text_fit(tui.painter(), pos2(nr.min.x, nr.center().y - 8.0), &project.name, theme::medium(15.0), TEXT, name_w);
+    let meta = format!("{} · {}×{} · {} fps", comp.name, comp.width, comp.height, comp.fps);
+    let mw = tui.painter().layout_no_wrap(meta.clone(), theme::mono(10.0), MUTED).size().x.min(name_w - 16.0);
+    ui::text_fit(tui.painter(), pos2(nr.min.x, nr.center().y + 10.0), &meta, theme::mono(10.0), MUTED, name_w - 16.0);
+    ui::icon(tui.painter(), Rect::from_center_size(pos2(nr.min.x + mw + 9.0, nr.center().y + 10.0), vec2(12.0, 12.0)), Icon::Chevron, MUTED);
+    if nresp.clicked() {
+        st.selected = None;
+        open_panel(st, Panel::Properties);
+    }
+    let (cu, cr) = (!st.undo.is_empty(), !st.redo.is_empty());
+    if ui::icon_button_sized(&mut tui, Icon::Undo, if cu { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(40.0, TOUCH), 20.0).clicked() {
+        undo(project, st);
+    }
+    if ui::icon_button_sized(&mut tui, Icon::Redo, if cr { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(40.0, TOUCH), 20.0).clicked() {
+        redo(project, st);
+    }
+    tui.add_space(6.0);
+    if ui::button(&mut tui, "Export", true, vec2(80.0, 34.0), None).clicked() {
+        *out = Out::Export;
+    }
+}
+
+/// Height of the tools row (icon over its name).
+pub const TOOLS_H: f32 = 58.0;
+
+/// The tools row, every tool named: pick, add text / shape / media, split, duplicate, delete,
+/// fit or stretch to the comp, snapping. Slides sideways when the screen is narrow.
+fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
+    ui.painter().hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
+    let sel = c.st.selected;
+    let items: [(Icon, &str, bool); 10] = [
+        (Icon::Select, "Select", true),
+        (Icon::Text, "Text", true),
+        (Icon::Shape, "Shape", true),
+        (Icon::Image, "Media", true),
+        (Icon::Scissors, "Split", sel.is_some()),
+        (Icon::Copy, "Copy", sel.is_some()),
+        (Icon::Trash, "Delete", sel.is_some()),
+        (Icon::Fit, "Fit", sel.is_some()),
+        (Icon::Stretch, "Stretch", sel.is_some()),
+        (Icon::Magnet, "Snap", true),
+    ];
+    // Desktop mode's top bar has no room for names: icons only (names on hover)
+    let named = !c.compact;
+    let cell_w = if named { (r.width() / items.len() as f32).max(58.0) } else { r.width() / items.len() as f32 };
+    let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(r));
+    tu.set_clip_rect(r.intersect(ui.clip_rect()));
+    let mut hit = None;
+    egui::ScrollArea::horizontal().id_salt("tools").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut tu, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            for (k, (ic, label, ok)) in items.iter().enumerate() {
+                let (cell, resp) = ui.allocate_exact_size(vec2(cell_w, r.height()), Sense::click());
+                let on = (k == 0 && sel.is_none()) || (k == 9 && c.st.snap);
+                let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on() && *ok);
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(theme::scaled(cell.shrink2(vec2(5.0, 5.0)), press), R, theme::SELECTED);
+                }
+                let color = if !ok { MUTED.gamma_multiply(0.45) } else if on { BRAND_TEXT } else { TEXT2 };
+                let iy = if named { cell.min.y + 22.0 } else { cell.center().y };
+                let ir = theme::scaled(Rect::from_center_size(pos2(cell.center().x, iy), vec2(20.0, 20.0)), press);
+                ui::icon(p, ir, *ic, color);
+                if named {
+                    p.text(pos2(cell.center().x, cell.min.y + 43.0), Align2::CENTER_CENTER, *label, theme::body(11.0), color);
+                }
+                let resp = if named { resp } else { resp.on_hover_text(*label) };
+                if resp.clicked() && *ok {
+                    hit = Some(k);
+                }
+            }
+        });
+    });
+    let Some(k) = hit else { return };
+    let t = c.t;
+    let cp = c.project.comp_mut();
+    match k {
+        0 => c.st.selected = None,
+        1 => {
+            let size = (cp.height.min(cp.width) as f32 * 0.12).max(24.0);
+            c.st.selected = Some(cp.add_layer(LayerKind::Text { text: "Text".into(), size, color: [255, 255, 255] }, "Text"));
+            open_panel(c.st, Panel::Properties);
+        }
+        2 => {
+            let side = (cp.width.min(cp.height) as f32 * 0.4) as u32;
+            let n = cp.layers.iter().filter(|l| l.name.starts_with("Shape")).count() + 1;
+            c.st.selected = Some(cp.add_layer(LayerKind::Solid { color: [0x1C, 0x4F, 0xFD], width: side, height: side }, &format!("Shape {n}")));
+        }
+        3 => *c.out = Out::AddMedia,
+        4 => match sel.and_then(|id| cp.split_layer(id, t)) {
+            Some(nid) => c.st.selected = Some(nid),
+            None => *c.out = Out::Toast("Move the playhead inside the layer to split it".into()),
+        },
+        5 => c.st.selected = sel.and_then(|id| cp.duplicate_layer(id)).or(sel),
+        6 => {
+            if let Some(id) = sel {
+                cp.layers.retain(|l| l.id != id);
+            }
+            c.st.selected = None;
+        }
+        7 | 8 => {
+            if let Some(id) = sel
+                && !fit_layer(c.project, id, t, k == 8)
+            {
+                *c.out = Out::Toast("This layer has no size to fit".into());
+            }
+        }
+        _ => {
+            c.st.snap = !c.st.snap;
+            *c.out = Out::Toast(if c.st.snap { "Snap on: layers stick to the middle and the edges".into() } else { "Snap off".into() });
+        }
+    }
+}
+
+/// What is being carried.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragItem {
+    Effect(km_core::fx::EffectKind),
+    Preset(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct Drag {
+    item: DragItem,
+    label: String,
+    /// the layer the finger is over (set by the viewer and the timeline each frame)
+    target: Option<(Uuid, String)>,
+    /// the panels before the drag swapped Effects for the Timeline (put back after)
+    restore: Option<Vec<Panel>>,
+}
+
+/// Held still on it for a moment (touch or mouse): the start of a drag-out.
+pub fn held(ui: &Ui, resp: &egui::Response) -> bool {
+    resp.is_pointer_button_down_on()
+        && ui.ctx().input(|i| {
+            let long = i.pointer.press_start_time().is_some_and(|s| i.time - s > 0.32);
+            let still = match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                (Some(o), Some(q)) => (q - o).length() < 8.0,
+                _ => false,
+            };
+            long && still
+        })
+}
+
+/// Lift an effect or preset out of the list. The Timeline takes the Effects panel's place so the
+/// layers are there to drop on (the viewer works too); Effects comes back after.
+pub fn start_drag(st: &mut EditState, item: DragItem, label: &str, ctx: &egui::Context) {
+    let restore = (!st.panels.contains(&Panel::Timeline)).then(|| st.panels.clone());
+    if restore.is_some() {
+        open_panel(st, Panel::Timeline);
+    }
+    st.dnd = Some(Drag { item, label: label.to_owned(), target: None, restore });
+    crate::motion::kick(ctx, egui::Id::unique("dnd_lift"), 0.0, 0.0);
+    crate::motion::kick(ctx, egui::Id::unique("dnd_bin"), 0.0, 0.0);
+}
+
+/// The carried card under the finger, the bin to drop it in to cancel, and the drop itself.
+fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
+    let Some(d) = c.st.dnd.clone() else { return };
+    let ctx = ui.ctx().clone();
+    let (pos, down) = ctx.input(|i| (i.pointer.latest_pos().unwrap_or(area.center()), i.pointer.any_down()));
+    let bin = pos2(area.center().x, area.max.y - 118.0);
+    let over_bin = (pos - bin).length() < 46.0;
+    let target = if over_bin { None } else { d.target.clone() };
+    let show = crate::motion::spring(&ctx, egui::Id::unique("dnd_bin"), 1.0, crate::motion::POP);
+    let lift = crate::motion::spring(&ctx, egui::Id::unique("dnd_lift"), 1.0, crate::motion::POP);
+    let grow = crate::motion::spring(&ctx, egui::Id::unique("dnd_bin_grow"), if over_bin { 1.0 } else { 0.0 }, crate::motion::POP);
+    // the card trails the finger a touch, like something picked up
+    let at = crate::motion::spring2(&ctx, egui::Id::unique("dnd_pos"), pos.to_vec2(), crate::motion::SNAPPY).to_pos2();
+    egui::Area::new(egui::Id::unique("dnd_layer")).order(egui::Order::Tooltip).fixed_pos(area.min).interactable(false).show(&ctx, |ui| {
+        let p = ui.painter();
+        // bin
+        let br = 28.0 + grow * 8.0;
+        let bc = bin + vec2(0.0, (1.0 - show) * 80.0);
+        p.circle(bc, br, if over_bin { Color32::from_rgb(0xD9, 0x3B, 0x3B) } else { theme::RAISED2 }, Stroke::new(1.0, LINE));
+        ui::icon(p, Rect::from_center_size(bc, vec2(20.0 + grow * 4.0, 20.0 + grow * 4.0)), Icon::Close, TEXT);
+        p.text(bc + vec2(0.0, br + 14.0), Align2::CENTER_CENTER, if over_bin { "Let go to cancel" } else { "Drop here to cancel" }, theme::body(12.0), TEXT2.gamma_multiply(show.clamp(0.0, 1.0)));
+        // card
+        let label = match &target {
+            Some((_, n)) => format!("{} → {}", d.label, n),
+            None => d.label.clone(),
+        };
+        let g = p.layout_no_wrap(label, theme::medium(14.0), TEXT);
+        let size = vec2(g.size().x + 54.0, 44.0) * (0.9 + 0.12 * lift) * (1.0 - grow * 0.25);
+        let card = Rect::from_center_size(at + vec2(0.0, -46.0), size);
+        p.rect_filled(card.translate(vec2(0.0, 8.0)).expand(3.0), 14.0, Color32::from_black_alpha(90));
+        p.rect(card, 12.0, if target.is_some() { BRAND } else { theme::RAISED2 }, Stroke::new(1.0, if target.is_some() { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+        ui::icon(p, Rect::from_center_size(pos2(card.min.x + 22.0, card.center().y), vec2(18.0, 18.0)), Icon::Sparkle, TEXT);
+        p.galley(pos2(card.min.x + 40.0, card.center().y - g.size().y / 2.0), g, TEXT);
+    });
+    ctx.request_repaint();
+    if down {
+        return;
+    }
+    // let go
+    let t = c.t;
+    if let Some((id, name)) = target
+        && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+    {
+        match d.item {
+            DragItem::Effect(k) => {
+                l.effects.push(km_core::fx::Effect::new(k));
+                let key = format!("fx.{}", l.effects.last().map(|e| e.id).unwrap_or_default());
+                if !c.st.is_open(&key) {
+                    c.st.flip(&key);
+                }
+                *c.out = Out::Toast(format!("{} added to {name}", k.name()));
+            }
+            DragItem::Preset(k) => {
+                effects::apply_preset(l, k, t);
+                *c.out = Out::Toast(format!("{} on {name}", effects::PRESETS[k]));
+            }
+        }
+        c.st.selected = Some(id);
+        c.st.sel_pop = None; // its box pops again: it took the effect
+    }
+    if let Some(r) = d.restore {
+        c.st.panels = r;
+        c.st.active = c.st.active.min(c.st.panels.len() - 1);
+    }
+    c.st.dnd = None;
+}
+
+/// Fit a layer inside the comp (or stretch it to fill it), centered. False if it has no size.
+pub fn fit_layer(project: &mut Project, id: Uuid, t: f64, stretch: bool) -> bool {
+    let media = project.media.clone();
+    let cp = project.comp_mut();
+    let (cw, ch) = (cp.width as f64, cp.height as f64);
+    let Some(l) = cp.layers.iter_mut().find(|l| l.id == id && !l.locked) else { return true };
+    let b = km_engine::render::layer_box(l, None, &media);
+    let (bw, bh) = (b.x as f64, b.y as f64);
+    if bw <= 0.0 || bh <= 0.0 {
+        return false;
+    }
+    l.transform.x.set_at(t, cw / 2.0);
+    l.transform.y.set_at(t, ch / 2.0);
+    if stretch {
+        l.transform.scale.set_at(t, cw / bw * 100.0);
+        l.transform.scale_y.get_or_insert_with(|| km_core::anim::Prop::new(100.0)).set_at(t, ch / bh * 100.0);
+    } else {
+        l.transform.scale.set_at(t, (cw / bw).min(ch / bh) * 100.0);
+        l.transform.scale_y = None;
+    }
+    true
+}
+
+/// Show `p` in the panel the tabs act on (used when an action needs a panel, like Add text).
+fn open_panel(st: &mut EditState, p: Panel) {
+    if let Some(k) = st.panels.iter().position(|x| *x == p) {
+        st.active = k;
+        st.hidden[k] = false;
+    } else {
+        let a = st.active.min(st.panels.len() - 1);
+        st.panels[a] = p;
+    }
+}
+
+fn panel_body(ui: &mut Ui, r: Rect, kind: Panel, c: &mut Ctx) {
+    // a panel that just appeared fades up into place (it was not drawn last frame)
+    let ctx = ui.ctx().clone();
+    let seen_id = egui::Id::unique(("panel_seen", kind.name()));
+    let pass = ctx.cumulative_pass_nr();
+    let last = ctx.data(|d| d.get_temp::<u64>(seen_id));
+    ctx.data_mut(|d| d.insert_temp(seen_id, pass));
+    let in_id = egui::Id::unique(("panel_in", kind.name()));
+    if last.is_none_or(|l| l + 1 < pass) {
+        crate::motion::kick(&ctx, in_id, 0.0, 0.0);
+    }
+    let k = crate::motion::spring(&ctx, in_id, 1.0, crate::motion::SMOOTH);
+    let mut pu = ui.new_child(egui::UiBuilder::new().max_rect(r.translate(vec2(0.0, (1.0 - k) * 14.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+    pu.set_clip_rect(r.intersect(ui.clip_rect()));
+    pu.multiply_opacity(k.clamp(0.0, 1.0));
+    match kind {
+        Panel::Timeline => timeline::show(&mut pu, r, c),
+        Panel::Properties => props::show(&mut pu, r, c),
+        Panel::Effects => effects::show(&mut pu, r, c),
+        Panel::Project => misc::project(&mut pu, r, c),
+        Panel::Audio => misc::audio(&mut pu, r, c),
+        Panel::Graph => graph::show(&mut pu, r, c),
+        Panel::More => more(&mut pu, r, c),
+    }
+}
+
+/// More: the other panels as big tiles; a tap shows that panel here.
+fn more(ui: &mut Ui, r: Rect, c: &mut Ctx) {
+    ui.painter().rect_filled(r, 0.0, theme::BG);
+    let pad = 12.0;
+    let w = (r.width() - pad * 3.0) / 2.0;
+    for (k, kind) in Panel::MORE.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(r.min.x + pad + (k % 2) as f32 * (w + pad), r.min.y + pad + (k / 2) as f32 * 92.0), vec2(w, 80.0));
+        let resp = ui.interact(cell, ui.scope_id().with(("more", k)), Sense::click());
+        let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let cr = theme::scaled(cell, press);
+        let p = ui.painter();
+        p.rect(cr, R, theme::RAISED, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        ui::icon(p, Rect::from_center_size(pos2(cr.min.x + 26.0, cr.min.y + 26.0), vec2(22.0, 22.0)), kind.icon(), TEXT2);
+        p.text(pos2(cr.min.x + 14.0, cr.max.y - 18.0), Align2::LEFT_CENTER, kind.name(), theme::medium(14.0), TEXT);
+        if resp.clicked() {
+            open_panel(c.st, *kind);
+        }
+    }
+}
+
+/// A panel's header in split view: grip, name, hide, fill screen, close.
+/// Returns how far the grip was dragged up or down this frame.
+fn panel_header(ui: &mut Ui, r: Rect, k: usize, st: &mut EditState, active: bool) -> f32 {
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, PANEL);
+    p.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
+    let kind = st.panels[k];
+    let grip = Rect::from_min_size(r.min, vec2(36.0, r.height()));
+    let gresp = ui.interact(grip.union(Rect::from_min_size(r.min, vec2(r.width() - 3.0 * 36.0, r.height()))), ui.scope_id().with(("grip", k)), Sense::click_and_drag());
+    ui::icon(p, Rect::from_center_size(grip.center(), vec2(18.0, 18.0)), Icon::Grip, Color32::from_rgb(0x5B, 0x5B, 0x60));
+    ui::icon(p, Rect::from_center_size(pos2(grip.max.x + 6.0, r.center().y), vec2(16.0, 16.0)), kind.icon(), if active { BRAND_TEXT } else { TEXT2 });
+    p.text(pos2(grip.max.x + 20.0, r.center().y), Align2::LEFT_CENTER, kind.name(), theme::medium(13.0), TEXT);
+    let two = st.panels.len() == 2;
+    let buttons: Vec<(Icon, u8)> = if two { vec![(Icon::Chevron, 0), (Icon::Maximize, 1), (Icon::Close, 2)] } else { vec![(Icon::Maximize, 1)] };
+    for (j, (ic, what)) in buttons.iter().rev().enumerate() {
+        let b = Rect::from_min_size(pos2(r.max.x - (j as f32 + 1.0) * 36.0, r.min.y), vec2(36.0, r.height()));
+        let resp = ui.interact(b, ui.scope_id().with(("phb", k, *what)), Sense::click());
+        let on = (*what == 0 && st.hidden[k]) || (*what == 1 && st.maximized);
+        let ic = if *what == 0 && st.hidden[k] { Icon::ChevronRight } else { *ic };
+        ui::icon(ui.painter(), Rect::from_center_size(b.center(), vec2(16.0, 16.0)), ic, if on { BRAND_TEXT } else { MUTED });
+        if resp.clicked() {
+            match what {
+                0 => st.hidden[k] = !st.hidden[k],
+                1 => st.maximized = !st.maximized,
+                _ => {
+                    st.panels.remove(k);
+                    st.active = 0;
+                    st.hidden = [false; 2];
+                }
+            }
+        }
+    }
+    if gresp.clicked() {
+        st.active = k;
+        st.hidden[k] = false;
+    }
+    if gresp.dragged() { gresp.drag_delta().y } else { 0.0 }
+}
+
+/// Bottom tabs: tap = show it in the active panel, long-press = open it as a second panel.
+fn panel_tabs(ui: &mut Ui, r: Rect, st: &mut EditState) {
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, PANEL);
+    p.hline(r.x_range(), r.min.y, Stroke::new(1.0, LINE));
+    let w = r.width() / Panel::TABS.len() as f32;
+    // the pill under the panel the tabs act on slides over (spring)
+    let tab_of = |p: Panel| Panel::TABS.iter().position(|t| *t == p || (*t == Panel::More && Panel::MORE.contains(&p)));
+    if let Some(cur) = st.panels.get(st.active.min(st.panels.len().saturating_sub(1))).and_then(|p| tab_of(*p)) {
+        let px = crate::motion::spring(ui.ctx(), ui.scope_id().with("tab_pill"), r.min.x + (cur as f32 + 0.5) * w, crate::motion::POP);
+        ui.painter().rect_filled(Rect::from_center_size(pos2(px, r.min.y + 21.0), vec2(52.0, 28.0)), 14.0, theme::SELECTED);
+    }
+    for (k, kind) in Panel::TABS.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(r.min.x + k as f32 * w, r.min.y), vec2(w, r.height()));
+        let resp = ui.interact(cell, ui.scope_id().with(("ptab", k)), Sense::click());
+        let open = st.panels.contains(kind) || (*kind == Panel::More && st.panels.iter().any(|p| Panel::MORE.contains(p)));
+        let c = if open { BRAND_TEXT } else { MUTED };
+        let bid = ui.scope_id().with(("tab_bounce", k));
+        if resp.clicked() || resp.long_touched() {
+            crate::motion::kick(ui.ctx(), bid, 0.7, 0.0);
+        }
+        let b = crate::motion::spring(ui.ctx(), bid, 1.0, crate::motion::POP);
+        ui::icon(ui.painter(), Rect::from_center_size(pos2(cell.center().x, cell.min.y + 21.0), vec2(22.0, 22.0) * b), kind.icon(), c);
+        ui.painter().text(pos2(cell.center().x, cell.min.y + 43.0), Align2::CENTER_CENTER, kind.name(), theme::body(11.0), c);
+        if resp.long_touched() || resp.secondary_clicked() {
+            if !open {
+                if st.panels.len() < 2 {
+                    st.panels.push(*kind);
+                    st.split = 0.5;
+                } else {
+                    let other = 1 - st.active.min(1);
+                    st.panels[other] = *kind;
+                }
+                st.hidden = [false; 2];
+            }
+        } else if resp.clicked() {
+            open_panel(st, *kind);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phone_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, env: Env, t: f64, time: &mut f64, playing: &mut bool, out: &mut Out) {
+    let top = Rect::from_min_size(area.min, vec2(area.width(), 52.0));
+    top_bar(ui, top, project, st, out);
+    let tabs = Rect::from_min_max(pos2(area.min.x, area.max.y - 60.0), area.max);
+    let below = Rect::from_min_max(pos2(area.min.x, top.max.y), pos2(area.max.x, tabs.min.y));
+    let vh_default = (below.height() * 0.42).clamp(160.0, 420.0);
+    let want_h = if st.maximized { 0.0 } else { st.viewer_h.unwrap_or(vh_default).clamp(120.0, below.height() - 200.0) };
+    // with a finger on it, it follows exactly; let go (maximize, a fold), it springs there
+    let vh_id = ui.scope_id().with("viewer_h_anim");
+    let finger = ui.ctx().input(|i| i.pointer.any_down());
+    if finger {
+        crate::motion::kick(ui.ctx(), vh_id, want_h, 0.0);
+    }
+    let viewer_h = crate::motion::spring(ui.ctx(), vh_id, want_h, crate::motion::SMOOTH).max(0.0);
+    let mut y = below.min.y;
+    {
+        let mut c = Ctx { project, st, t, time, playing, out, compact: false };
+        if viewer_h > 8.0 {
+            let vr = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), viewer_h + 36.0));
+            viewer::show(ui, vr, &mut c, env);
+            y = vr.max.y;
+            let tr = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), TOOLS_H));
+            tools(ui, tr, &mut c);
+            y = tr.max.y;
+        }
+    }
+    let panels_r = Rect::from_min_max(pos2(area.min.x, y), pos2(area.max.x, tabs.min.y));
+    let head = 32.0;
+    let n = st.panels.len();
+    let divider = if n == 2 { 18.0 } else { 0.0 };
+    let room = (panels_r.height() - head * n as f32 - divider).max(0.0);
+    let shares: Vec<f32> = if n == 1 {
+        vec![room]
+    } else {
+        let want = match st.hidden {
+            [true, false] => 0.0,
+            [false, true] => 1.0,
+            [true, true] => 0.0,
+            _ => st.split,
+        };
+        let sid = ui.scope_id().with("split_anim");
+        if finger {
+            crate::motion::kick(ui.ctx(), sid, want, 0.0);
+        }
+        let k = crate::motion::spring(ui.ctx(), sid, want, crate::motion::SMOOTH).clamp(0.0, 1.0);
+        if st.hidden == [true, true] { vec![0.0, 0.0] } else { vec![room * k, room * (1.0 - k)] }
+    };
+    let mut py = panels_r.min.y;
+    let mut grip_drag = [0.0f32; 2];
+    for k in 0..n {
+        let hr = Rect::from_min_size(pos2(area.min.x, py), vec2(area.width(), head));
+        grip_drag[k] = panel_header(ui, hr, k, st, k == st.active && n == 2);
+        if k >= st.panels.len() {
+            break; // closed just now
+        }
+        let br = Rect::from_min_size(pos2(area.min.x, hr.max.y), vec2(area.width(), shares[k]));
+        if br.height() > 8.0 {
+            let kind = st.panels[k];
+            let mut c = Ctx { project, st, t, time, playing, out, compact: false };
+            panel_body(ui, br, kind, &mut c);
+        }
+        py = br.max.y;
+        if k == 0 && n == 2 {
+            let dr = Rect::from_min_size(pos2(area.min.x, py), vec2(area.width(), divider));
+            let resp = ui.interact(dr, ui.scope_id().with("divider"), Sense::drag());
+            let p = ui.painter();
+            p.rect_filled(dr, 0.0, theme::DEEP);
+            p.rect_filled(Rect::from_center_size(dr.center(), vec2(40.0, 4.0)), 2.0, if resp.dragged() { BRAND } else { BRAND_LINE });
+            if resp.dragged() && room > 0.0 {
+                st.hidden = [false; 2];
+                st.split = (st.split + resp.drag_delta().y / room).clamp(0.0, 1.0);
+                // dragged all the way: that panel folds to its header
+                if st.split < 0.04 {
+                    st.hidden[0] = true;
+                    st.split = 0.5;
+                } else if st.split > 0.96 {
+                    st.hidden[1] = true;
+                    st.split = 0.5;
+                }
+            }
+            py = dr.max.y;
+        }
+    }
+    // the top panel's grip resizes the viewer; past its smallest the panels fill the screen
+    if grip_drag[0] != 0.0 {
+        if st.maximized {
+            if grip_drag[0] > 6.0 {
+                st.maximized = false;
+                st.viewer_h = Some(130.0);
+            }
+        } else {
+            let nh = viewer_h + grip_drag[0];
+            if nh < 100.0 {
+                st.maximized = true;
+            } else {
+                st.viewer_h = Some(nh);
+            }
+        }
+    }
+    // the second panel's grip, dragged well up, swaps the two
+    if st.panels.len() == 2 {
+        let acc_id = ui.scope_id().with("swap_acc");
+        let mut acc = ui.ctx().data(|d| d.get_temp::<f32>(acc_id)).unwrap_or(0.0) + grip_drag[1];
+        if grip_drag[1] == 0.0 && !ui.ctx().input(|i| i.pointer.any_down()) {
+            acc = 0.0;
+        }
+        if acc < -60.0 {
+            st.panels.swap(0, 1);
+            st.hidden.swap(0, 1);
+            st.active = 1 - st.active.min(1);
+            acc = 0.0;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(acc_id, acc));
+    }
+    panel_tabs(ui, tabs, st);
+}
+
+/// Desktop mode: Project / Audio on the left, the viewer in the middle, Properties / Effects on
+/// the right and the timeline below, like the PC.
+#[allow(clippy::too_many_arguments)]
+fn desktop_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, env: Env, t: f64, time: &mut f64, playing: &mut bool, out: &mut Out) {
+    // top bar: back, name, badge, tools, time, play, sound, Export
+    let top = Rect::from_min_size(area.min, vec2(area.width(), 44.0));
+    ui.painter().rect_filled(top, 0.0, PANEL);
+    ui.painter().hline(top.x_range(), top.max.y - 0.5, Stroke::new(1.0, LINE));
+    let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(top.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    tui.spacing_mut().item_spacing.x = 4.0;
+    if ui::icon_button_sized(&mut tui, Icon::Back, TEXT2, vec2(36.0, 40.0), 18.0).clicked() {
+        *out = Out::Back;
+    }
+    tui.label(RichText::new(&project.name).font(theme::medium(13.0)).color(TEXT));
+    egui::Frame::new().fill(theme::SELECTED).corner_radius(5).inner_margin(egui::Margin::symmetric(7, 3)).show(&mut tui, |ui| {
+        ui.label(RichText::new("Desktop mode").font(theme::body(11.0)).color(BRAND_TEXT));
+    });
+    let (cu, cr) = (!st.undo.is_empty(), !st.redo.is_empty());
+    if ui::icon_button_sized(&mut tui, Icon::Undo, if cu { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(36.0, 40.0), 18.0).clicked() {
+        undo(project, st);
+    }
+    if ui::icon_button_sized(&mut tui, Icon::Redo, if cr { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(36.0, 40.0), 18.0).clicked() {
+        redo(project, st);
+    }
+    let tools_w = 10.0 * 38.0;
+    let (tr, _) = tui.allocate_exact_size(vec2(tools_w, 40.0), Sense::hover());
+    {
+        let mut c = Ctx { project, st, t, time, playing, out, compact: true };
+        tools(ui, tr, &mut c);
+    }
+    // Export and the time sit at the right end, outside the left-to-right row
+    let ex = Rect::from_min_size(pos2(top.max.x - 84.0, top.center().y - 15.0), vec2(76.0, 30.0));
+    let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(ex).id_salt("desk_export"));
+    if ui::button(&mut eu, "Export", true, ex.size(), None).clicked() {
+        *out = Out::Export;
+    }
+    ui.painter().text(pos2(ex.min.x - 10.0, top.center().y), Align2::RIGHT_CENTER, crate::timecode_long(t, project.comp().fps), theme::mono(13.0), BRAND_TEXT);
+
+    let tl_h = ((area.height() - top.height()) * 0.42).max(130.0);
+    let mid = Rect::from_min_max(pos2(area.min.x, top.max.y), pos2(area.max.x, area.max.y - tl_h));
+    let left = Rect::from_min_size(mid.min, vec2((area.width() * 0.22).clamp(170.0, 260.0), mid.height()));
+    let right = Rect::from_min_max(pos2(mid.max.x - (area.width() * 0.27).clamp(210.0, 320.0), mid.min.y), mid.max);
+    let center = Rect::from_min_max(pos2(left.max.x, mid.min.y), pos2(right.min.x, mid.max.y));
+    let bottom = Rect::from_min_max(pos2(area.min.x, mid.max.y), area.max);
+    let mut c = Ctx { project, st, t, time, playing, out, compact: true };
+    viewer::show(ui, center, &mut c, env);
+    for (r, which) in [(left, 0), (right, 1)] {
+        let p = ui.painter();
+        p.rect_filled(r, 0.0, PANEL);
+        p.vline(if which == 0 { r.max.x } else { r.min.x }, r.y_range(), Stroke::new(1.0, LINE));
+        let opts: &[Panel] = if which == 0 { &[Panel::Project, Panel::Audio] } else { &[Panel::Properties, Panel::Effects, Panel::Graph] };
+        let cur = if which == 0 { c.st.desk_left } else { c.st.desk_right };
+        let head = Rect::from_min_size(r.min, vec2(r.width(), 30.0));
+        p.hline(head.x_range(), head.max.y - 0.5, Stroke::new(1.0, LINE));
+        let mut x = head.min.x + 10.0;
+        for &o in opts {
+            let g = ui.painter().layout_no_wrap(o.name().to_owned(), theme::body(12.0), TEXT);
+            let cell = Rect::from_min_size(pos2(x - 6.0, head.min.y), vec2(g.size().x + 12.0, head.height()));
+            if ui.interact(cell, ui.scope_id().with(("dtab", which, o.name())), Sense::click()).clicked() {
+                if which == 0 {
+                    c.st.desk_left = o;
+                } else {
+                    c.st.desk_right = o;
+                }
+            }
+            ui.painter().galley(pos2(x, head.center().y - g.size().y / 2.0), g, if o == cur { TEXT } else { MUTED });
+            x += cell.width() + 6.0;
+        }
+        panel_body(ui, Rect::from_min_max(pos2(r.min.x, head.max.y), r.max), cur, &mut c);
+    }
+    ui.painter().rect_filled(bottom, 0.0, theme::BG);
+    ui.painter().hline(bottom.x_range(), bottom.min.y, Stroke::new(1.0, LINE));
+    panel_body(ui, bottom, Panel::Timeline, &mut c);
+}

@@ -1,12 +1,16 @@
 //! Touch widgets for the phone UI: same colors, fonts and motion as the desktop app
 //! (`km_engine::theme`), sized for fingers (44 pt targets), icons drawn as strokes (no emoji).
+//! Look: the "Khaos Motion mobile screens" design (Vault: 75 - Mobile (Android), v3).
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, PANEL, RAISED, RAISED2, TEXT, TEXT2, glide};
+use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, PANEL, RAISED, RAISED2, TEXT, TEXT2};
 
 pub const TOUCH: f32 = 44.0;
-pub const R: u8 = 4; // corner radius: small and square-ish, like the desktop cards
+/// corner radius of buttons, fields and cards
+pub const R: u8 = 8;
+/// the off state of switches and empty slider tracks
+pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3E);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Home,
     Projects,
@@ -17,135 +21,117 @@ pub enum Icon {
     Back,
     Play,
     Pause,
-    Pencil,
-    Export,
     Text,
     Shape,
     Image,
-    Move,
-    Scale,
-    Rotate,
-    Opacity,
-    Color,
+    Select,
     Undo,
     Redo,
     Key,
+    KeyOutline,
     Eye,
     EyeOff,
-    ToStart,
-    ToEnd,
-    Marker,
-    Fit,
-    Gear,
-    Ease,
     More,
+    Search,
+    Folder,
+    Speaker,
+    Mute,
+    Grip,
+    Maximize,
+    Chevron,
+    ChevronRight,
+    Timeline,
+    Sliders,
+    Sparkle,
+    Music,
+    Link,
+    Scissors,
+    Copy,
+    Trash,
+    Stopwatch,
+    PrevKey,
+    NextKey,
+    Fit,
+    Stretch,
+    Magnet,
+    Graph,
+    Gear,
 }
 
 /// Draw `icon` inside `r` with stroke color `c`.
 pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
-    let s = Stroke::new(1.8, c);
-    let r = r.shrink(r.width() * 0.18);
+    let s = Stroke::new(1.7, c);
+    let r = r.shrink(r.width() * 0.16);
     let (cx, cy) = (r.center().x, r.center().y);
+    let (w, h) = (r.width(), r.height());
+    let at = |fx: f32, fy: f32| pos2(r.min.x + fx * w, r.min.y + fy * h);
     match icon {
         Icon::Home => {
-            let roof = vec![pos2(r.min.x, cy - 1.0), pos2(cx, r.min.y), pos2(r.max.x, cy - 1.0)];
-            p.add(Shape::line(roof, s));
-            p.rect_stroke(Rect::from_min_max(pos2(r.min.x + r.width() * 0.16, cy - 2.0), pos2(r.max.x - r.width() * 0.16, r.max.y)), 1.0, s, StrokeKind::Middle);
+            p.add(Shape::closed_line(vec![at(0.0, 0.42), at(0.5, 0.0), at(1.0, 0.42), at(1.0, 1.0), at(0.0, 1.0)], s));
         }
         Icon::Projects => {
-            let h = r.width() * 0.44;
+            let q = w * 0.42;
             for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                let min = pos2(r.min.x + dx * (r.width() - h), r.min.y + dy * (r.height() - h));
-                p.rect_stroke(Rect::from_min_size(min, vec2(h, h)), 1.5, s, StrokeKind::Middle);
+                let min = pos2(r.min.x + dx * (w - q), r.min.y + dy * (h - q));
+                p.rect_stroke(Rect::from_min_size(min, vec2(q, q)), 1.5, s, StrokeKind::Middle);
             }
         }
         Icon::Templates => {
-            p.rect_stroke(r, 2.0, s, StrokeKind::Middle);
-            p.hline(r.x_range(), r.min.y + r.height() * 0.32, s);
-            p.vline(r.min.x + r.width() * 0.38, r.min.y + r.height() * 0.32..=r.max.y, s);
+            p.rect_stroke(r.shrink2(vec2(w * 0.08, 0.0)), 2.0, s, StrokeKind::Middle);
+            for (k, f) in [0.3f32, 0.5, 0.7].iter().enumerate() {
+                p.hline(r.min.x + w * 0.28..=r.max.x - w * if k == 2 { 0.4 } else { 0.28 }, r.min.y + h * f, s);
+            }
         }
         Icon::Settings => {
-            // three sliders
-            for (k, f) in [0.25f32, 0.5, 0.75].iter().enumerate() {
-                let y = r.min.y + r.height() * f;
-                p.hline(r.x_range(), y, s);
-                let kx = r.min.x + r.width() * [0.7, 0.3, 0.55][k];
-                p.circle(pos2(kx, y), 2.6, PANEL, s);
+            p.circle_stroke(r.center(), w * 0.17, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([r.center() + d * w * 0.32, r.center() + d * w * 0.48], s);
             }
         }
         Icon::Plus => {
-            p.hline(r.x_range(), cy, Stroke::new(2.4, c));
-            p.vline(cx, r.y_range(), Stroke::new(2.4, c));
+            p.hline(r.x_range(), cy, Stroke::new(2.0, c));
+            p.vline(cx, r.y_range(), Stroke::new(2.0, c));
         }
         Icon::Close => {
+            let r = r.shrink(w * 0.08);
             p.line_segment([r.left_top(), r.right_bottom()], s);
             p.line_segment([r.right_top(), r.left_bottom()], s);
         }
         Icon::Back => {
-            p.add(Shape::line(vec![pos2(cx + 3.0, r.min.y), pos2(cx - 5.0, cy), pos2(cx + 3.0, r.max.y)], s));
+            p.add(Shape::line(vec![at(0.62, 0.08), at(0.28, 0.5), at(0.62, 0.92)], s));
         }
         Icon::Play => {
-            p.add(Shape::convex_polygon(vec![pos2(r.min.x + 3.0, r.min.y), pos2(r.max.x, cy), pos2(r.min.x + 3.0, r.max.y)], c, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![at(0.18, 0.04), at(0.95, 0.5), at(0.18, 0.96)], c, Stroke::NONE));
         }
         Icon::Pause => {
-            let w = r.width() * 0.28;
-            p.rect_filled(Rect::from_min_size(r.min + vec2(r.width() * 0.12, 0.0), vec2(w, r.height())), 1.0, c);
-            p.rect_filled(Rect::from_min_size(pos2(r.max.x - r.width() * 0.12 - w, r.min.y), vec2(w, r.height())), 1.0, c);
-        }
-        Icon::Pencil => {
-            p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(2.2, c));
-            p.line_segment([r.left_bottom(), r.left_bottom() + vec2(5.0, 0.0)], s);
+            let bw = w * 0.26;
+            p.rect_filled(Rect::from_min_size(at(0.14, 0.04), vec2(bw, h * 0.92)), 1.0, c);
+            p.rect_filled(Rect::from_min_size(pos2(r.max.x - w * 0.14 - bw, r.min.y + h * 0.04), vec2(bw, h * 0.92)), 1.0, c);
         }
         Icon::Text => {
-            p.hline(r.x_range(), r.min.y + 1.0, Stroke::new(2.2, c));
-            p.vline(cx, r.min.y..=r.max.y, Stroke::new(2.2, c));
+            p.hline(at(0.1, 0.0).x..=at(0.9, 0.0).x, r.min.y + 1.0, s);
+            p.vline(cx, r.min.y..=r.max.y, s);
         }
         Icon::Shape => {
-            p.rect_stroke(r.shrink(1.0), 1.0, s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.15), at(1.0, 0.85)), 1.0, s, StrokeKind::Middle);
         }
         Icon::Image => {
-            p.rect_stroke(r, 1.5, s, StrokeKind::Middle);
-            p.add(Shape::line(vec![pos2(r.min.x + 2.0, r.max.y - 3.0), pos2(cx - 2.0, cy), pos2(cx + 3.0, cy + 4.0), pos2(r.max.x - 2.0, cy - 2.0)], s));
-            p.circle_stroke(pos2(r.min.x + r.width() * 0.3, r.min.y + r.height() * 0.3), 2.0, s);
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.1), at(1.0, 0.9)), 1.5, s, StrokeKind::Middle);
+            p.add(Shape::line(vec![at(0.0, 0.72), at(0.3, 0.45), at(0.55, 0.68), at(0.72, 0.52), at(1.0, 0.8)], s));
         }
-        Icon::Move => {
-            p.hline(r.x_range(), cy, s);
-            p.vline(cx, r.y_range(), s);
-            for (a, b, d) in [(r.left_center(), vec2(4.0, 4.0), vec2(4.0, -4.0)), (r.right_center(), vec2(-4.0, 4.0), vec2(-4.0, -4.0)), (r.center_top(), vec2(4.0, 4.0), vec2(-4.0, 4.0)), (r.center_bottom(), vec2(4.0, -4.0), vec2(-4.0, -4.0))] {
-                p.add(Shape::line(vec![a + b, a, a + d], s));
-            }
-        }
-        Icon::Scale => {
-            p.rect_stroke(Rect::from_min_size(r.min, r.size() * 0.55), 1.0, s, StrokeKind::Middle);
-            p.line_segment([r.center(), r.right_bottom()], s);
-            p.add(Shape::line(vec![r.right_bottom() + vec2(-6.0, 0.0), r.right_bottom(), r.right_bottom() + vec2(0.0, -6.0)], s));
-        }
-        Icon::Rotate => {
-            let pts: Vec<Pos2> = (0..=20).map(|i| {
-                let a = 0.6 + i as f32 / 20.0 * 4.6;
-                r.center() + vec2(a.cos(), a.sin()) * r.width() * 0.45
-            }).collect();
-            let end = *pts.last().expect("points");
-            p.add(Shape::line(pts, s));
-            p.add(Shape::line(vec![end + vec2(-5.0, -1.0), end, end + vec2(0.0, 5.0)], s));
-        }
-        Icon::Opacity => {
-            p.circle_stroke(r.center(), r.width() * 0.45, s);
-            let pts: Vec<Pos2> = (0..=16).map(|i| {
-                let a = -std::f32::consts::FRAC_PI_2 + i as f32 / 16.0 * std::f32::consts::PI;
-                r.center() + vec2(a.cos(), a.sin()) * r.width() * 0.45
-            }).collect();
-            p.add(Shape::convex_polygon(pts, c, Stroke::NONE));
-        }
-        Icon::Color => {
-            p.rect_filled(r.shrink(2.0), 2.0, c);
+        Icon::Select => {
+            p.add(Shape::closed_line(vec![at(0.12, 0.0), at(0.9, 0.48), at(0.52, 0.58), at(0.4, 0.96)], s));
         }
         Icon::Undo | Icon::Redo => {
             let flip = if icon == Icon::Redo { -1.0 } else { 1.0 };
-            let pts: Vec<Pos2> = (0..=14).map(|i| {
-                let a = std::f32::consts::PI * (1.0 + i as f32 / 14.0);
-                pos2(cx + flip * a.cos() * r.width() * 0.38, cy + 3.0 + a.sin() * r.height() * 0.38)
-            }).collect();
+            let pts: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 14.0);
+                    pos2(cx + flip * a.cos() * w * 0.38, cy + 3.0 + a.sin() * h * 0.38)
+                })
+                .collect();
             let start = pts[0];
             p.add(Shape::line(pts, s));
             p.add(Shape::line(vec![start + vec2(-4.0 * flip, -5.0), start, start + vec2(5.0 * flip, -3.0)], s));
@@ -153,186 +139,365 @@ pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Key => {
             p.add(Shape::convex_polygon(vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()], c, Stroke::NONE));
         }
+        Icon::KeyOutline => {
+            p.add(Shape::closed_line(vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()], s));
+        }
         Icon::Eye | Icon::EyeOff => {
-            let (w, h) = (r.width() * 0.5, r.height() * 0.32);
-            let lid = |sign: f32| -> Vec<Pos2> { (0..=12).map(|i| { let f = i as f32 / 12.0 * 2.0 - 1.0; pos2(cx + f * w, cy + sign * h * (1.0 - f * f)) }).collect() };
+            let (ew, eh) = (w * 0.5, h * 0.3);
+            let lid = |sign: f32| -> Vec<Pos2> {
+                (0..=12)
+                    .map(|i| {
+                        let f = i as f32 / 12.0 * 2.0 - 1.0;
+                        pos2(cx + f * ew, cy + sign * eh * (1.0 - f * f))
+                    })
+                    .collect()
+            };
             p.add(Shape::line(lid(-1.0), s));
             p.add(Shape::line(lid(1.0), s));
-            p.circle_filled(r.center(), h * 0.6, c);
+            p.circle_stroke(r.center(), eh * 0.62, s);
             if icon == Icon::EyeOff {
-                p.line_segment([r.left_top() + vec2(2.0, 2.0), r.right_bottom() - vec2(2.0, 2.0)], Stroke::new(2.0, c));
+                p.line_segment([at(0.1, 0.1), at(0.9, 0.9)], s);
             }
-        }
-        Icon::ToStart | Icon::ToEnd => {
-            let f = if icon == Icon::ToEnd { -1.0 } else { 1.0 };
-            let bar_x = cx - f * r.width() * 0.42;
-            p.vline(bar_x, r.y_range(), s);
-            p.hline(bar_x.min(cx + f * r.width() * 0.42)..=bar_x.max(cx + f * r.width() * 0.42), cy, s);
-            let tip = pos2(bar_x + f * 2.0, cy);
-            p.add(Shape::line(vec![tip + vec2(f * 6.0, -6.0), tip, tip + vec2(f * 6.0, 6.0)], s));
-        }
-        Icon::Marker => {
-            p.add(Shape::convex_polygon(vec![r.left_top(), r.right_top(), pos2(r.max.x, cy), pos2(cx, r.max.y), pos2(r.min.x, cy)], Color32::TRANSPARENT, s));
-        }
-        Icon::Fit => {
-            for (corner, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
-                p.add(Shape::line(vec![corner + vec2(dx * 7.0, 0.0), corner, corner + vec2(0.0, dy * 7.0)], s));
-            }
-        }
-        Icon::Gear => {
-            p.circle_stroke(r.center(), r.width() * 0.2, s);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::TAU / 8.0;
-                let d = vec2(a.cos(), a.sin());
-                p.line_segment([r.center() + d * r.width() * 0.32, r.center() + d * r.width() * 0.48], Stroke::new(2.4, c));
-            }
-        }
-        Icon::Ease => {
-            p.rect_stroke(r, 1.0, Stroke::new(1.0, c.gamma_multiply(0.5)), StrokeKind::Middle);
-            let pts: Vec<Pos2> = (0..=16).map(|i| { let t = i as f32 / 16.0; let e = t * t * (3.0 - 2.0 * t); pos2(r.min.x + t * r.width(), r.max.y - e * r.height()) }).collect();
-            p.add(Shape::line(pts, s));
         }
         Icon::More => {
             for k in -1..=1 {
-                p.circle_filled(pos2(cx + k as f32 * r.width() * 0.32, cy), 2.4, c);
+                p.circle_filled(pos2(cx, cy + k as f32 * h * 0.34), 1.8, c);
             }
         }
-        Icon::Export => {
-            p.vline(cx, r.min.y..=cy + 3.0, s);
-            p.add(Shape::line(vec![pos2(cx - 5.0, r.min.y + 5.0), pos2(cx, r.min.y), pos2(cx + 5.0, r.min.y + 5.0)], s));
-            p.add(Shape::line(vec![pos2(r.min.x, cy), pos2(r.min.x, r.max.y), pos2(r.max.x, r.max.y), pos2(r.max.x, cy)], s));
+        Icon::Search => {
+            p.circle_stroke(at(0.42, 0.42), w * 0.32, s);
+            p.line_segment([at(0.66, 0.66), at(0.98, 0.98)], s);
+        }
+        Icon::Folder => {
+            p.add(Shape::closed_line(vec![at(0.0, 0.15), at(0.38, 0.15), at(0.48, 0.3), at(1.0, 0.3), at(1.0, 0.9), at(0.0, 0.9)], s));
+        }
+        Icon::Speaker | Icon::Mute => {
+            p.add(Shape::closed_line(vec![at(0.0, 0.36), at(0.22, 0.36), at(0.5, 0.1), at(0.5, 0.9), at(0.22, 0.64), at(0.0, 0.64)], s));
+            if icon == Icon::Speaker {
+                let arc = |rad: f32| -> Vec<Pos2> {
+                    (0..=8)
+                        .map(|i| {
+                            let a = -0.8 + i as f32 / 8.0 * 1.6;
+                            pos2(r.min.x + w * 0.5 + a.cos() * rad, cy + a.sin() * rad)
+                        })
+                        .collect()
+                };
+                p.add(Shape::line(arc(w * 0.22), s));
+                p.add(Shape::line(arc(w * 0.42), s));
+            } else {
+                p.line_segment([at(0.66, 0.34), at(0.98, 0.66)], s);
+                p.line_segment([at(0.98, 0.34), at(0.66, 0.66)], s);
+            }
+        }
+        Icon::Grip => {
+            for (fx, fy) in [(0.36, 0.2), (0.64, 0.2), (0.36, 0.5), (0.64, 0.5), (0.36, 0.8), (0.64, 0.8)] {
+                p.circle_filled(at(fx, fy), 1.6, c);
+            }
+        }
+        Icon::Maximize => {
+            for (corner, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                p.add(Shape::line(vec![corner + vec2(dx * w * 0.3, 0.0), corner, corner + vec2(0.0, dy * h * 0.3)], s));
+            }
+        }
+        Icon::Chevron => {
+            p.add(Shape::line(vec![at(0.18, 0.36), at(0.5, 0.68), at(0.82, 0.36)], s));
+        }
+        Icon::ChevronRight => {
+            p.add(Shape::line(vec![at(0.36, 0.18), at(0.68, 0.5), at(0.36, 0.82)], s));
+        }
+        Icon::Timeline => {
+            p.hline(at(0.0, 0.0).x..=at(1.0, 0.0).x, at(0.0, 0.2).y, s);
+            p.hline(at(0.0, 0.0).x..=at(0.66, 0.0).x, cy, s);
+            p.hline(at(0.0, 0.0).x..=at(0.36, 0.0).x, at(0.0, 0.8).y, s);
+        }
+        Icon::Sliders => {
+            for (k, f) in [0.2f32, 0.5, 0.8].iter().enumerate() {
+                let y = r.min.y + h * f;
+                p.hline(r.x_range(), y, s);
+                p.circle(pos2(r.min.x + w * [0.7, 0.3, 0.55][k], y), 2.6, PANEL, s);
+            }
+        }
+        Icon::Sparkle => {
+            p.add(Shape::closed_line(vec![at(0.5, 0.0), at(0.6, 0.4), at(1.0, 0.5), at(0.6, 0.6), at(0.5, 1.0), at(0.4, 0.6), at(0.0, 0.5), at(0.4, 0.4)], s));
+        }
+        Icon::Music => {
+            p.circle_stroke(at(0.22, 0.8), w * 0.16, s);
+            p.circle_stroke(at(0.78, 0.7), w * 0.16, s);
+            p.add(Shape::line(vec![at(0.38, 0.8), at(0.38, 0.12), at(0.94, 0.0), at(0.94, 0.7)], s));
+        }
+        Icon::Link => {
+            p.rect_stroke(Rect::from_center_size(at(0.34, 0.62), vec2(w * 0.5, h * 0.3)), 6.0, s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(at(0.66, 0.38), vec2(w * 0.5, h * 0.3)), 6.0, s, StrokeKind::Middle);
+        }
+        Icon::Scissors => {
+            p.circle_stroke(at(0.2, 0.78), w * 0.16, s);
+            p.circle_stroke(at(0.8, 0.78), w * 0.16, s);
+            p.line_segment([at(0.3, 0.66), at(0.82, 0.0)], s);
+            p.line_segment([at(0.7, 0.66), at(0.18, 0.0)], s);
+        }
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_min_max(at(0.3, 0.3), at(1.0, 1.0)), 1.5, s, StrokeKind::Middle);
+            p.add(Shape::line(vec![at(0.7, 0.14), at(0.7, 0.0), at(0.0, 0.0), at(0.0, 0.7), at(0.14, 0.7)], s));
+        }
+        Icon::Trash => {
+            p.hline(r.x_range(), at(0.0, 0.18).y, s);
+            p.add(Shape::line(vec![at(0.36, 0.18), at(0.4, 0.0), at(0.6, 0.0), at(0.64, 0.18)], s));
+            p.add(Shape::line(vec![at(0.12, 0.18), at(0.2, 1.0), at(0.8, 1.0), at(0.88, 0.18)], s));
+        }
+        Icon::Stopwatch => {
+            p.circle_stroke(at(0.5, 0.58), w * 0.4, s);
+            p.line_segment([at(0.5, 0.58), at(0.5, 0.36)], s);
+            p.hline(at(0.38, 0.0).x..=at(0.62, 0.0).x, r.min.y + 1.0, s);
+        }
+        Icon::Fit => {
+            p.rect_stroke(r, 1.5, s, StrokeKind::Middle);
+            p.rect_stroke(Rect::from_center_size(r.center(), vec2(w * 0.5, h * 0.5)), 1.0, s, StrokeKind::Middle);
+        }
+        Icon::Stretch => {
+            p.rect_stroke(r, 1.5, s, StrokeKind::Middle);
+            for (a, b) in [(at(0.2, 0.5), at(0.8, 0.5)), (at(0.5, 0.2), at(0.5, 0.8))] {
+                p.line_segment([a, b], s);
+            }
+            for (tip, dx, dy) in [(at(0.2, 0.5), 1.0, 0.0), (at(0.8, 0.5), -1.0, 0.0), (at(0.5, 0.2), 0.0, 1.0), (at(0.5, 0.8), 0.0, -1.0)] {
+                let k = w * 0.12;
+                p.add(Shape::line(vec![tip + vec2(dx * k - dy * k, dy * k - dx * k), tip, tip + vec2(dx * k + dy * k, dy * k + dx * k)], s));
+            }
+        }
+        Icon::Magnet => {
+            p.add(Shape::line(vec![at(0.1, 0.0), at(0.1, 0.55), at(0.2, 0.85), at(0.5, 1.0), at(0.8, 0.85), at(0.9, 0.55), at(0.9, 0.0)], s));
+            p.add(Shape::line(vec![at(0.38, 0.0), at(0.38, 0.55), at(0.5, 0.68), at(0.62, 0.55), at(0.62, 0.0)], s));
+            p.hline(at(0.1, 0.0).x..=at(0.38, 0.0).x, at(0.0, 0.22).y, s);
+            p.hline(at(0.62, 0.0).x..=at(0.9, 0.0).x, at(0.0, 0.22).y, s);
+        }
+        Icon::Graph => {
+            p.add(Shape::line(vec![at(0.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)], s));
+            let pts: Vec<_> = (0..=12).map(|i| {
+                let f = i as f32 / 12.0;
+                let e = 1.0 - (1.0 - f).powi(3);
+                at(0.1 + f * 0.85, 0.9 - e * 0.8)
+            }).collect();
+            p.add(Shape::line(pts, s));
+        }
+        Icon::Gear => {
+            p.circle_stroke(r.center(), w * 0.2, s);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([r.center() + d * w * 0.32, r.center() + d * w * 0.48], Stroke::new(2.4, c));
+            }
+            p.circle_stroke(r.center(), w * 0.34, s);
+        }
+        Icon::PrevKey | Icon::NextKey => {
+            let f = if icon == Icon::NextKey { 1.0 } else { -1.0 };
+            p.add(Shape::convex_polygon(vec![pos2(cx - f * w * 0.3, r.min.y + h * 0.15), pos2(cx + f * w * 0.3, cy), pos2(cx - f * w * 0.3, r.max.y - h * 0.15)], c, Stroke::NONE));
         }
     }
 }
 
 /// Square touch target with an icon; squashes a little while pressed.
 pub fn icon_button(ui: &mut Ui, ic: Icon, color: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(TOUCH, TOUCH), Sense::click());
-    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.86 } else { 1.0 });
+    icon_button_sized(ui, ic, color, vec2(TOUCH, TOUCH), 22.0)
+}
+
+pub fn icon_button_sized(ui: &mut Ui, ic: Icon, color: Color32, size: egui::Vec2, icon_size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let k = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
     if resp.is_pointer_button_down_on() {
-        ui.painter().rect_filled(theme::scaled(rect.shrink(4.0), k), R, RAISED);
+        ui.painter().rect_filled(theme::scaled(rect.shrink(3.0), k), R, RAISED);
     }
-    icon(ui.painter(), theme::scaled(Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), k), ic, color);
+    icon(ui.painter(), theme::scaled(Rect::from_center_size(rect.center(), vec2(icon_size, icon_size)), k), ic, color);
     resp
 }
 
-/// Full-width or fixed-width button: primary is brand blue, secondary is a raised outline.
-pub fn button(ui: &mut Ui, label: &str, primary: bool, width: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, TOUCH + 4.0), Sense::click());
-    let k = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 });
+/// Primary is brand blue, secondary is raised grey. Optional icon before the label.
+pub fn button(ui: &mut Ui, label: &str, primary: bool, size: egui::Vec2, ic: Option<Icon>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let k = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
     let r = theme::scaled(rect, k);
     let p = ui.painter();
-    if primary {
-        p.rect_filled(r, R, if resp.is_pointer_button_down_on() { Color32::from_rgb(0x3A, 0x66, 0xFF) } else { BRAND });
-        p.text(r.center(), Align2::CENTER_CENTER, label, theme::medium(16.0), Color32::WHITE);
-    } else {
-        p.rect(r, R, if resp.is_pointer_button_down_on() { RAISED2 } else { RAISED }, Stroke::new(1.0, Color32::from_white_alpha(22)), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, label, theme::medium(15.0), TEXT);
-    }
-    resp
-}
-
-/// A choice chip (frame rate, background): blue when picked.
-pub fn chip(ui: &mut Ui, label: &str, on: bool, width: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
-    let fill = if on { theme::SELECTED } else { RAISED };
-    let stroke = if on { Stroke::new(1.5, BRAND_TEXT) } else { Stroke::new(1.0, LINE) };
-    ui.painter().rect(rect, R, fill, stroke, StrokeKind::Inside);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, theme::mono(14.0), if on { TEXT } else { TEXT2 });
-    resp
-}
-
-/// Aspect ratio picker tile: the frame drawn in its own shape.
-pub fn aspect_tile(ui: &mut Ui, label: &str, ratio: Option<f32>, on: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(54.0, 64.0), Sense::click());
-    let k = glide(ui.ctx(), resp.id.with("pick"), if on { 1.0 } else { 0.0 });
-    let p = ui.painter();
-    let box_area = Rect::from_min_size(rect.min, vec2(rect.width(), 46.0)).shrink(4.0);
-    // every shape fits the same square, so 1:1 isn't drawn bigger than 16:9
-    let side = box_area.width().min(box_area.height());
-    let frame = match ratio {
-        Some(a) if a >= 1.0 => Rect::from_center_size(box_area.center(), vec2(side, side / a)),
-        Some(a) => Rect::from_center_size(box_area.center(), vec2(side * a, side)),
-        None => Rect::from_center_size(box_area.center(), vec2(side * 0.8, side * 0.8)),
+    let down = resp.is_pointer_button_down_on();
+    let fill = match (primary, down) {
+        (true, true) => Color32::from_rgb(0x3A, 0x66, 0xFF),
+        (true, false) => BRAND,
+        (false, true) => RAISED2,
+        (false, false) => RAISED,
     };
-    let fill = Color32::from_rgb(0x1C, 0x4F, 0xFD).gamma_multiply(0.15 + 0.85 * k);
-    p.rect(frame, 2.0, if on { fill } else { Color32::TRANSPARENT }, Stroke::new(1.5, if on { BRAND_TEXT } else { TEXT2 }), StrokeKind::Inside);
-    if ratio.is_none() {
-        icon(p, frame.shrink(5.0), Icon::Pencil, if on { TEXT } else { TEXT2 });
+    p.rect_filled(r, R, fill);
+    let font = theme::medium(if size.y >= 52.0 { 17.0 } else { 15.0 });
+    let galley = p.layout_no_wrap(label.to_owned(), font, TEXT);
+    let icon_w = if ic.is_some() { 26.0 } else { 0.0 };
+    let x0 = r.center().x - (galley.size().x + icon_w) / 2.0;
+    if let Some(ic) = ic {
+        icon(p, Rect::from_center_size(pos2(x0 + 10.0, r.center().y), vec2(20.0, 20.0)), ic, if primary { TEXT } else { TEXT2 });
     }
-    p.text(pos2(rect.center().x, rect.max.y - 7.0), Align2::CENTER_CENTER, label, theme::mono(11.0), if on { TEXT } else { MUTED });
+    p.galley(pos2(x0 + icon_w, r.center().y - galley.size().y / 2.0), galley, TEXT);
     resp
 }
 
-/// Section title in the feed.
-pub fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(18.0);
-    ui.label(egui::RichText::new(title).font(theme::medium(15.0)).color(TEXT2));
-    ui.add_space(6.0);
+/// Segmented control: one of `items`, the picked one raised. Returns true when it changed.
+/// `enabled` greys out choices that can't be used yet.
+pub fn seg(ui: &mut Ui, items: &[&str], sel: &mut usize, width: f32, enabled: &dyn Fn(usize) -> bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, TOUCH), Sense::hover());
+    ui.painter().rect_filled(rect, R, RAISED);
+    let inner = rect.shrink(3.0);
+    let cw = (inner.width() - 3.0 * (items.len() as f32 - 1.0)) / items.len() as f32;
+    let mut changed = false;
+    for (k, label) in items.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(inner.min.x + k as f32 * (cw + 3.0), inner.min.y), vec2(cw, inner.height()));
+        let resp = ui.interact(cell, ui.scope_id().with(("seg", rect.min.x as i32, rect.min.y as i32, k)), Sense::click());
+        let on = *sel == k;
+        let ok = enabled(k);
+        if on {
+            ui.painter().rect_filled(cell, R - 2, OFF);
+        }
+        let c = if !ok { MUTED.gamma_multiply(0.5) } else if on { TEXT } else { TEXT2 };
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, *label, theme::body(14.0), c);
+        if resp.clicked() && ok && !on {
+            *sel = k;
+            changed = true;
+        }
+    }
+    changed
 }
 
-/// A card that rises into place when its screen appears (staggered by `index`), and squashes on press.
-pub fn card_motion(ui: &Ui, id: egui::Id, index: usize, age: f64) -> (f32, f32) {
-    let shown = age > 0.05 + index as f64 * 0.07;
-    let y = glide(ui.ctx(), id.with("rise"), if shown { 0.0 } else { 28.0 });
-    let a = glide(ui.ctx(), id.with("fade"), if shown { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
-    (y, a)
+/// On/off switch. Returns true when flipped.
+pub fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, TOUCH), Sense::click());
+    // iOS switch: the knob springs across (a touch past), and widens while the finger is on it
+    let k = crate::motion::spring(ui.ctx(), resp.id.with("on"), if *on { 1.0 } else { 0.0 }, crate::motion::SNAPPY);
+    let held = crate::motion::spring(ui.ctx(), resp.id.with("held"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, crate::motion::SNAPPY);
+    let track = Rect::from_center_size(rect.center(), vec2(42.0, 26.0));
+    let fill = lerp_color(OFF, BRAND, k.clamp(0.0, 1.0));
+    ui.painter().rect_filled(track, 13.0, fill);
+    let kw = 20.0 + held * 6.0;
+    let travel = track.width() - 6.0 - kw;
+    let x0 = track.min.x + 3.0 + k * travel;
+    let knob = Rect::from_min_size(pos2(x0, track.min.y + 3.0), vec2(kw, 20.0));
+    ui.painter().rect_filled(knob.translate(vec2(0.0, 1.0)), 10.0, Color32::from_black_alpha(40));
+    ui.painter().rect_filled(knob, 10.0, TEXT);
+    if resp.clicked() {
+        *on = !*on;
+        return true;
+    }
+    false
 }
 
-pub fn panel_rect(p: &egui::Painter, r: Rect) {
-    p.rect(r, R, PANEL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+pub fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k.clamp(0.0, 1.0)) as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-pub fn wordmark(p: &egui::Painter, at: Pos2, size: f32, align: Align2) -> Rect {
-    p.text(at, align, "KHAOS MOTION", egui::FontId::new(size, egui::FontFamily::Name("display".into())), TEXT)
+/// A small caption above a group of controls.
+pub fn caption(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).font(theme::body(13.0)).color(MUTED));
 }
 
-/// Quick-start size on Home: the frame in its own shape, a name and what it's for.
-pub fn preset_tile(ui: &mut Ui, name: &str, sub: &str, ratio: Option<f32>, width: f32, index: usize, age: f64) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 120.0), Sense::click());
-    let (y, a) = card_motion(ui, resp.id, index, age);
-    let press = glide(ui.ctx(), resp.id.with("press"), if resp.is_pointer_button_down_on() { 0.94 } else { 1.0 });
-    let r = theme::scaled(rect.translate(vec2(0.0, y)), press);
+/// A rounded card of rows (settings, export): `rows` adds them with [`row`].
+pub fn group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        caption(ui, title);
+    });
+    egui::Frame::new().fill(PANEL).corner_radius(12).inner_margin(egui::Margin::symmetric(14, 2)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        rows(ui);
+    });
+    ui.add_space(10.0);
+}
+
+/// One row in a group: label (and a muted line under it) on the left, `right` on the right.
+pub fn row(ui: &mut Ui, label: &str, sub: Option<&str>, first: bool, right: impl FnOnce(&mut Ui)) {
+    let h = if sub.is_some() { 56.0 } else { 48.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    if !first {
+        ui.painter().hline(rect.x_range(), rect.min.y, Stroke::new(1.0, LINE));
+    }
     let p = ui.painter();
-    panel_rect(p, r);
-    let area = Rect::from_min_size(r.min + vec2(0.0, 10.0), vec2(r.width(), 56.0)).shrink2(vec2(14.0, 4.0));
-    let side = area.width().min(area.height());
-    let f = match ratio {
-        Some(k) if k >= 1.0 => vec2(side, side / k),
-        Some(k) => vec2(side * k, side),
-        None => vec2(side, side),
-    };
-    let fr = Rect::from_center_size(area.center(), f);
-    p.rect(fr, 2.0, BRAND.gamma_multiply(0.18 * a), Stroke::new(1.5, BRAND_TEXT.gamma_multiply(a)), StrokeKind::Inside);
-    p.text(pos2(r.center().x, r.max.y - 38.0), Align2::CENTER_CENTER, name, theme::medium(14.0), TEXT.gamma_multiply(a));
-    p.text(pos2(r.center().x, r.max.y - 18.0), Align2::CENTER_CENTER, sub, theme::mono(11.0), MUTED.gamma_multiply(a));
+    match sub {
+        Some(s) => {
+            p.text(pos2(rect.min.x, rect.center().y - 9.0), Align2::LEFT_CENTER, label, theme::body(15.0), TEXT);
+            p.text(pos2(rect.min.x, rect.center().y + 11.0), Align2::LEFT_CENTER, s, theme::body(12.0), MUTED);
+        }
+        None => {
+            p.text(pos2(rect.min.x, rect.center().y), Align2::LEFT_CENTER, label, theme::body(15.0), TEXT);
+        }
+    }
+    let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    right(&mut rui);
+}
+
+/// A search box with the magnifier in front.
+pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, height: f32) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter().rect_filled(rect, R, RAISED);
+    icon(ui.painter(), Rect::from_center_size(pos2(rect.min.x + 22.0, rect.center().y), vec2(18.0, 18.0)), Icon::Search, MUTED);
+    let field = Rect::from_min_max(pos2(rect.min.x + 40.0, rect.min.y), pos2(rect.max.x - 8.0, rect.max.y));
+    field_text(ui, field, text, hint, theme::body(15.0))
+}
+
+/// Text typed on the middle line of `rect` (the caller draws the box). A plain TextEdit is touch
+/// height (44): in a shorter box it hangs out of it, over what is below.
+pub fn field_text(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, font: egui::FontId) -> Response {
+    let line = Rect::from_min_max(pos2(rect.min.x, rect.center().y - 11.0), pos2(rect.max.x, rect.center().y + 11.0));
+    let mut fu = ui.new_child(egui::UiBuilder::new().max_rect(line));
+    fu.set_clip_rect(rect.intersect(ui.clip_rect()));
+    fu.spacing_mut().interact_size.y = line.height();
+    fu.put(line, egui::TextEdit::singleline(text).hint_text(egui::RichText::new(hint).color(MUTED)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(font).desired_width(line.width()))
+}
+
+/// A choice chip in a row of filters: blue when picked.
+pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let font = theme::body(14.0);
+    let w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), TEXT).size().x + 28.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+    ui.painter().rect_filled(rect, R, if on { theme::SELECTED } else { RAISED });
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, if on { BRAND_TEXT } else { TEXT2 });
     resp
 }
 
-/// A project in a sideways row: its frame on its background color, name and size.
-pub fn project_tile(ui: &mut Ui, p: &km_core::project::Project, width: f32, index: usize, age: f64, salt: usize) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, width * 1.25 + 48.0), Sense::click());
-    let id = resp.id.with(salt);
-    let (y, a) = card_motion(ui, id, index, age);
-    let press = glide(ui.ctx(), id.with("press"), if resp.is_pointer_button_down_on() { 0.95 } else { 1.0 });
-    let r = theme::scaled(rect.translate(vec2(0.0, y)), press);
-    let pa = ui.painter();
-    panel_rect(pa, r);
-    let comp = p.comp();
-    let thumb = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(r.width() - 16.0, r.width() * 1.25 - 16.0));
-    pa.rect_filled(thumb, 2.0, theme::DEEP);
-    let k = comp.width as f32 / comp.height as f32;
-    let f = if k >= thumb.width() / thumb.height() { vec2(thumb.width(), thumb.width() / k) } else { vec2(thumb.height() * k, thumb.height()) };
-    let [cr, cg, cb] = comp.background;
-    pa.rect_filled(Rect::from_center_size(thumb.center(), f * 0.92), 1.0, Color32::from_rgb(cr, cg, cb).gamma_multiply(a));
-    let n = comp.layers.len();
-    pa.text(thumb.center(), Align2::CENTER_CENTER, if n == 0 { "empty".to_owned() } else { format!("{n} layers") }, theme::mono(11.0), Color32::from_white_alpha(110).gamma_multiply(a));
-    text_fit(pa, pos2(r.min.x + 10.0, thumb.max.y + 16.0), &p.name, theme::medium(13.0), TEXT.gamma_multiply(a), r.width() - 20.0);
-    pa.text(pos2(r.min.x + 10.0, thumb.max.y + 34.0), Align2::LEFT_CENTER, format!("{}×{}", comp.width, comp.height), theme::mono(11.0), MUTED.gamma_multiply(a));
-    resp
+/// A card that rises into place when its screen appears (staggered by `index`).
+/// 45 ms apart, 400 ms each, ease-out expo, at most ~0.8 s for the whole group (motion-skills);
+/// worked out from the screen's age, so coming back to a screen never replays it half-way.
+pub fn card_motion(ui: &Ui, _id: egui::Id, index: usize, age: f64) -> (f32, f32) {
+    if theme::motion(ui.ctx()) == 0.0 {
+        return (0.0, 1.0);
+    }
+    let delay = (index.min(8) as f64) * 0.045;
+    let k = theme::expo_out((((age - delay) / 0.4).clamp(0.0, 1.0)) as f32);
+    if k < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    ((1.0 - k) * 16.0, k)
 }
 
-/// One line of text cut to `max_w` with "…" (names longer than their card).
+/// The Khaos logo (the K with the eye patch, the same picture as the desktop app and the
+/// launcher icon) as a rounded tile.
+pub fn logo_tile(p: &egui::Painter, r: Rect) {
+    const ICO: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/khaos-k.ico"));
+    let ctx = p.ctx();
+    let id = egui::Id::unique("khaos_logo_tex");
+    let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).or_else(|| {
+        // the .ico's biggest picture (256 px)
+        let img = image::load_from_memory_with_format(ICO, image::ImageFormat::Ico).ok()?.to_rgba8();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+        let t = ctx.load_texture("khaos_logo", ci, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+        Some(t)
+    });
+    match tex {
+        Some(t) => {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.add(egui::epaint::RectShape::filled(r, (r.width() * 0.2) as u8, Color32::WHITE).with_texture(t.id(), uv));
+        }
+        None => {
+            p.rect_filled(r, (r.width() * 0.2) as u8, BRAND);
+        }
+    }
+}
+
+/// One line of text cut to `max_w` with "…" (names longer than their row).
 pub fn text_fit(p: &egui::Painter, at: Pos2, text: &str, font: egui::FontId, color: Color32, max_w: f32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(8.0));
@@ -340,56 +505,188 @@ pub fn text_fit(p: &egui::Painter, at: Pos2, text: &str, font: egui::FontId, col
     p.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
 }
 
-/// Big horizontal value slider for fingers: drag anywhere on it; returns the new value if it moved.
-pub fn big_slider(ui: &mut Ui, value: f64, lo: f64, hi: f64) -> Option<f64> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click_and_drag());
-    let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 24.0, 4.0));
-    let f = ((value - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-    let x = track.min.x + f * track.width();
-    let p = ui.painter();
-    p.rect_filled(track, 2.0, RAISED);
-    p.rect_filled(track.with_max_x(x), 2.0, BRAND);
-    let active = resp.is_pointer_button_down_on();
-    p.circle(pos2(x, track.center().y), if active { 13.0 } else { 11.0 }, TEXT, Stroke::NONE);
-    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
-    let nf = ((pos.x - track.min.x) / track.width()).clamp(0.0, 1.0) as f64;
-    Some(lo + nf * (hi - lo))
+/// A project's picture for lists: its background, its frame shape, the length on it.
+pub fn thumb(p: &egui::Painter, r: Rect, project: &km_core::project::Project, badge: bool) {
+    let comp = project.comp();
+    p.rect_filled(r, R, theme::DEEP);
+    let k = comp.width as f32 / comp.height as f32;
+    let fit = r.shrink(r.height() * 0.12);
+    let f = if k >= fit.width() / fit.height() { vec2(fit.width(), fit.width() / k) } else { vec2(fit.height() * k, fit.height()) };
+    let [cr, cg, cb] = comp.background;
+    let frame = Rect::from_center_size(fit.center(), f);
+    p.rect_filled(frame, 2.0, Color32::from_rgb(cr, cg, cb));
+    // a hint of what is inside: one bar per layer in its label color
+    for (i, l) in comp.layers.iter().take(4).enumerate() {
+        let y = frame.min.y + frame.height() * (0.25 + 0.15 * i as f32);
+        let c = crate::editor::label_color(l);
+        p.rect_filled(Rect::from_min_size(pos2(frame.min.x + frame.width() * 0.15, y), vec2(frame.width() * (0.7 - 0.12 * i as f32), (frame.height() * 0.08).max(2.0))), 1.0, c);
+    }
+    if badge {
+        let len = crate::timecode(comp.duration, comp.fps);
+        let g = p.layout_no_wrap(len, theme::mono(11.0), TEXT);
+        let b = Rect::from_min_size(pos2(r.min.x + 6.0, r.max.y - 6.0 - 18.0), vec2(g.size().x + 10.0, 18.0));
+        p.rect_filled(b, 4.0, Color32::from_rgba_unmultiplied(15, 15, 16, 210));
+        p.galley(pos2(b.min.x + 5.0, b.center().y - g.size().y / 2.0), g, TEXT);
+    }
 }
 
-/// A ring you turn with a finger (rotation, scale, opacity): returns how many degrees it was turned
-/// this frame. The value and its unit go in the middle.
-pub fn dial(ui: &mut Ui, size: f32, value_text: &str, sub: &str) -> f32 {
-    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::drag());
-    let c = rect.center();
-    let rad = size * 0.42;
-    let p = ui.painter();
-    p.circle_stroke(c, rad, Stroke::new(6.0, BRAND));
-    let id = resp.id.with("angle");
-    let mut turned = 0.0;
-    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
-        let a = (pos - c).angle();
-        let prev = ui.ctx().data(|d| d.get_temp::<f32>(id));
-        if let Some(prev) = prev {
-            let mut d = a - prev;
-            if d > std::f32::consts::PI {
-                d -= std::f32::consts::TAU;
-            } else if d < -std::f32::consts::PI {
-                d += std::f32::consts::TAU;
-            }
-            turned = d.to_degrees();
-        }
-        ui.ctx().data_mut(|dd| dd.insert_temp(id, a));
-    } else {
-        ui.ctx().data_mut(|dd| dd.remove::<f32>(id));
+/// A number you drag sideways to change (the desktop's hot text). Tap to type.
+pub fn drag_number(ui: &mut Ui, v: &mut f64, speed: f64, decimals: usize, unit: &str, range: Option<(f64, f64)>) -> Response {
+    let mut dv = egui::DragValue::new(v).speed(speed).max_decimals(decimals).min_decimals(decimals.min(1)).suffix(unit);
+    if let Some((lo, hi)) = range {
+        dv = dv.range(lo..=hi);
     }
-    // the knob sits where the finger is (or where it last was)
-    let knob_id = resp.id.with("knob");
-    let ka = resp.interact_pointer_pos().filter(|_| resp.dragged()).map(|pos| (pos - c).angle()).unwrap_or_else(|| ui.ctx().data(|d| d.get_temp::<f32>(knob_id)).unwrap_or(0.8));
-    ui.ctx().data_mut(|d| d.insert_temp(knob_id, ka));
-    p.circle(c + vec2(ka.cos(), ka.sin()) * rad, 15.0, TEXT, Stroke::new(1.0, theme::DEEP));
-    let box_r = Rect::from_center_size(c + vec2(0.0, 8.0), vec2(size * 0.52, 44.0));
-    p.rect_filled(box_r, R, RAISED);
-    p.text(box_r.center(), Align2::CENTER_CENTER, value_text, theme::mono(22.0), BRAND_TEXT);
-    p.text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, sub, theme::mono(12.0), MUTED);
-    turned
+    ui.scope(|ui| {
+        let vis = ui.visuals_mut();
+        vis.override_text_color = Some(BRAND_TEXT);
+        vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        vis.widgets.inactive.bg_stroke = Stroke::NONE;
+        vis.widgets.hovered.weak_bg_fill = RAISED;
+        ui.style_mut().override_font_id = Some(theme::mono(13.0));
+        ui.add_sized(vec2(84.0, 36.0), dv)
+    })
+    .inner
+}
+
+/// A dropdown that fits the rows around it (36 pt, like the chips): tap it and its list pops
+/// out of it with a spring (below, or above when there is no room); a tap outside closes it
+/// without reaching what is underneath. Returns the picked index.
+pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &[String], selected: Option<usize>) -> Option<usize> {
+    let ctx = ui.ctx().clone();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let open_id = id.with("open");
+    let mut open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    if resp.clicked() {
+        open = !open;
+    }
+    let k = crate::motion::press(&ctx, resp.id, resp.is_pointer_button_down_on());
+    let r = theme::scaled(rect, k);
+    let p = ui.painter();
+    p.rect(r, R, if open { RAISED2 } else { RAISED }, Stroke::new(1.0, if open { theme::BRAND_LINE } else { LINE }), StrokeKind::Inside);
+    text_fit(p, pos2(r.min.x + 12.0, r.center().y), current, theme::body(14.0), TEXT, r.width() - 40.0);
+    let turn = crate::motion::spring(&ctx, id.with("chev"), if open { 1.0 } else { 0.0 }, crate::motion::SNAPPY);
+    let c = pos2(r.max.x - 18.0, r.center().y);
+    let d = 4.5 * (1.0 - 2.0 * turn.clamp(0.0, 1.0));
+    p.add(Shape::line(vec![c + vec2(-5.0, -d * 0.6), c + vec2(0.0, d * 0.6), c + vec2(5.0, -d * 0.6)], Stroke::new(1.7, TEXT2)));
+    let t = crate::motion::spring(&ctx, id.with("pop"), if open { 1.0 } else { 0.0 }, crate::motion::POP);
+    let mut picked = None;
+    if t > 0.01 {
+        let screen = ctx.content_rect();
+        let font = theme::body(15.0);
+        let widest = options.iter().map(|o| p.layout_no_wrap(o.clone(), font.clone(), TEXT).size().x).fold(0.0f32, f32::max);
+        let w = width.max(widest + 52.0).min(screen.width() - 20.0);
+        let rows = options.len().clamp(1, 7);
+        let h = rows as f32 * 44.0 + 8.0;
+        let below = rect.max.y + 6.0 + h < screen.max.y - 12.0;
+        let x = (rect.max.x - w).clamp(screen.min.x + 10.0, screen.max.x - 10.0 - w);
+        let pr = Rect::from_min_size(pos2(x, if below { rect.max.y + 6.0 } else { rect.min.y - 6.0 - h }), vec2(w, h));
+        // the list grows out of the button's edge
+        let anchor = if below { pos2(rect.center().x.clamp(pr.min.x, pr.max.x), pr.min.y) } else { pos2(rect.center().x.clamp(pr.min.x, pr.max.x), pr.max.y) };
+        let s = 0.85 + 0.15 * t;
+        let sr = Rect::from_min_max(anchor + (pr.min - anchor) * s, anchor + (pr.max - anchor) * s);
+        // tap catcher over everything else
+        egui::Area::new(id.with("catch")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
+            let (cr, cresp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(cr, 0.0, Color32::from_black_alpha((50.0 * t.clamp(0.0, 1.0)) as u8));
+            if cresp.clicked() && !rect.contains(cresp.interact_pointer_pos().unwrap_or(rect.center())) {
+                open = false;
+            }
+        });
+        egui::Area::new(id.with("list")).order(egui::Order::Tooltip).fixed_pos(sr.min).show(&ctx, |ui| {
+            ui.multiply_opacity(t.clamp(0.0, 1.0));
+            let p = ui.painter();
+            p.rect_filled(sr.translate(vec2(0.0, 6.0)).expand(2.0), 12.0, Color32::from_black_alpha(70));
+            p.rect(sr, 12.0, RAISED2, Stroke::new(1.0, LINE), StrokeKind::Inside);
+            let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(sr.shrink(4.0)));
+            lu.set_clip_rect(sr.shrink(2.0));
+            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(sr.height() - 8.0).show(&mut lu, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, o) in options.iter().enumerate() {
+                    let (row, rresp) = ui.allocate_exact_size(vec2(sr.width() - 8.0, 44.0 * s), Sense::click());
+                    let on = selected == Some(i);
+                    if rresp.is_pointer_button_down_on() || on {
+                        ui.painter().rect_filled(row, 8.0, if on { theme::SELECTED } else { RAISED });
+                    }
+                    ui.painter().text(pos2(row.min.x + 12.0, row.center().y), Align2::LEFT_CENTER, o, font.clone(), if on { BRAND_TEXT } else { TEXT });
+                    if on {
+                        let c = pos2(row.max.x - 18.0, row.center().y);
+                        ui.painter().add(Shape::line(vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)], Stroke::new(1.8, BRAND_TEXT)));
+                    }
+                    if rresp.clicked() {
+                        picked = Some(i);
+                        open = false;
+                    }
+                }
+            });
+        });
+    }
+    ctx.data_mut(|d| d.insert_temp(open_id, open));
+    picked
+}
+
+/// The small turning arrow drawn in the rotate knob.
+/// An open circle going clockwise (from the upper right, round, to the top), its head at the top
+/// pointing the way it turns.
+pub fn icon_turn(p: &egui::Painter, c: Pos2, color: Color32) {
+    let (a0, a1, r) = (-0.5f32, std::f32::consts::PI * 1.5, 4.2);
+    let pts: Vec<Pos2> = (0..=12).map(|i| {
+        let a = a0 + (a1 - a0) * i as f32 / 12.0;
+        c + vec2(a.cos(), a.sin()) * r
+    }).collect();
+    let tip = c + vec2(a1.cos(), a1.sin()) * r;
+    // along the turn at the tip (y is down, so a growing angle turns clockwise), and across it
+    let d = vec2(-a1.sin(), a1.cos());
+    let n = vec2(-d.y, d.x);
+    p.add(Shape::line(pts, Stroke::new(1.3, color)));
+    p.add(Shape::line(vec![tip - d * 2.6 + n * 2.2, tip + d * 0.6, tip - d * 2.6 - n * 2.2], Stroke::new(1.3, color)));
+}
+
+/// Donate: a blue card with a heart that beats now and then and a sheen that crosses it (like the
+/// desktop Home), so it reads as something to do, not one more row. True when tapped.
+pub fn donate_card(ui: &mut Ui, w: f32) -> bool {
+    let (slot, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click());
+    let ctx = ui.ctx().clone();
+    let press = crate::motion::press(&ctx, resp.id, resp.is_pointer_button_down_on());
+    let rect = theme::scaled(slot, press);
+    let t = ctx.input(|i| i.time) as f32;
+    let moving = theme::motion(&ctx) > 0.0;
+    let p = ui.painter().with_clip_rect(rect);
+    // brand blue fading to a deeper blue, rounded like the other cards
+    p.rect_filled(rect, 14, Color32::from_rgb(0x12, 0x33, 0xB8));
+    p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y + 6.0)), egui::CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }, BRAND);
+    let mut mesh = egui::Mesh::default();
+    let (y0, y1) = (rect.center().y - 10.0, rect.center().y + 6.0);
+    for (q, c) in [(pos2(rect.min.x, y0), BRAND), (pos2(rect.max.x, y0), BRAND), (pos2(rect.max.x, y1), Color32::from_rgb(0x12, 0x33, 0xB8)), (pos2(rect.min.x, y1), Color32::from_rgb(0x12, 0x33, 0xB8))] {
+        mesh.colored_vertex(q, c);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(mesh));
+    if moving {
+        let phase = (t / 3.2).fract();
+        if phase < 0.35 {
+            let x = rect.min.x - 60.0 + (rect.width() + 120.0) * theme::expo_out(phase / 0.35);
+            p.add(Shape::convex_polygon(vec![pos2(x, rect.min.y), pos2(x + 30.0, rect.min.y), pos2(x + 8.0, rect.max.y), pos2(x - 22.0, rect.max.y)], Color32::from_white_alpha(40), Stroke::NONE));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(if phase < 0.4 { 16 } else { 200 }));
+    }
+    p.rect_stroke(rect, 14, Stroke::new(1.0, Color32::from_white_alpha(40)), StrokeKind::Inside);
+    // heart in a soft circle: beats twice, then rests
+    let hc = pos2(rect.min.x + 32.0, rect.center().y);
+    p.circle_filled(hc, 18.0, Color32::from_white_alpha(36));
+    let beat = if moving {
+        let b = (t / 2.4).fract();
+        1.0 + 0.2 * (b * 2.0 * std::f32::consts::TAU).sin().max(0.0) * (b < 0.5) as u8 as f32
+    } else {
+        1.0
+    };
+    let s = 7.0 * beat;
+    for dx in [-0.5, 0.5] {
+        p.circle_filled(hc + vec2(dx * s, -0.35 * s), s * 0.55, Color32::WHITE);
+    }
+    p.add(Shape::convex_polygon(vec![hc + vec2(-s * 1.02, -0.15 * s), hc + vec2(s * 1.02, -0.15 * s), hc + vec2(0.0, s * 1.05)], Color32::WHITE, Stroke::NONE));
+    p.text(pos2(rect.min.x + 62.0, rect.center().y - 9.0), Align2::LEFT_CENTER, "Donate to Khaos Motion", theme::medium(16.0), Color32::WHITE);
+    p.text(pos2(rect.min.x + 62.0, rect.center().y + 11.0), Align2::LEFT_CENTER, "Free and open source, kept alive by you", theme::body(12.0), Color32::from_white_alpha(210));
+    icon(&p, Rect::from_center_size(pos2(rect.max.x - 22.0, rect.center().y), vec2(18.0, 18.0)), Icon::ChevronRight, Color32::WHITE);
+    resp.clicked()
 }
