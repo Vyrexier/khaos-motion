@@ -150,10 +150,10 @@ summary:hover { color: var(--t1) }
 .faq .a { padding: 0 24px 20px; color: var(--t2); font-size: 15px; max-width: 64ch }
 .faq .a p + p { margin-top: 8px }
 .credits { margin-top: 0 }
-#notes { padding: 0 24px 20px; color: var(--t2); font-size: 15px }
-#notes h4 { font-weight: 500; color: var(--t1); font-size: 15px; margin: 16px 0 6px }
-#notes ul { padding-left: 18px }
-#notes p { margin: 8px 0 }
+#notes, #notes-android { padding: 0 24px 20px; color: var(--t2); font-size: 15px }
+#notes h4, #notes-android h4 { font-weight: 500; color: var(--t1); font-size: 15px; margin: 16px 0 6px }
+#notes ul, #notes-android ul { padding-left: 18px }
+#notes p, #notes-android p { margin: 8px 0 }
 
 /* language switch */
 .lang { display: flex; padding: 3px; border: 1px solid var(--line2); border-radius: 6px; gap: 2px }
@@ -419,7 +419,7 @@ footer a:hover { color: var(--t1) }
           <a class="btn btn-ghost" id="dl-zip" href="https://github.com/Vyrexier/khaos-motion/releases/download/v0.4.0/khaos-motion-0.4.0-windows-x64.zip">.zip</a>
         </div>
         <div class="file">
-          <h3>Android <span class="mono" id="size-apk">beta · 42.4 MB</span></h3>
+          <h3>Android <span class="mono" id="size-apk">beta · 45.1 MB</span></h3>
           <p data-th="แอปมือถือสำหรับ Android 8 ขึ้นไป ตอนติดตั้งให้อนุญาต &lt;b&gt;ติดตั้งแอปที่ไม่รู้จัก&lt;/b&gt; สำหรับเบราว์เซอร์ที่ใช้โหลด">The phone app, for Android 8 and newer. When you install it, allow <b>Install unknown apps</b> for the browser you downloaded it with</p>
           <a class="btn btn-ghost" id="dl-apk" href="https://github.com/Vyrexier/khaos-motion/releases/download/android-beta/khaos-motion.apk">khaos-motion.apk</a>
         </div>
@@ -428,6 +428,20 @@ footer a:hover { color: var(--t1) }
       <details>
         <summary><span data-th="มีอะไรใหม่ใน &lt;span class=&quot;mono rel-tag&quot;&gt;v0.4.0&lt;/span&gt;">What's new in <span class="mono rel-tag">v0.4.0</span></span></summary>
         <div id="notes"><p>See the <a href="https://github.com/Vyrexier/khaos-motion/releases" style="color:var(--blue-ink)">release page</a> for the change log</p></div>
+      </details>
+      <details open>
+        <summary><span><span data-th="มีอะไรใหม่ใน &lt;span class=&quot;mono&quot;&gt;Android beta&lt;/span&gt;">What's new in <span class="mono">Android beta</span></span> <span class="mono" id="apk-date" style="color:var(--t3)"></span></span></summary>
+        <div id="notes-android" data-th="&lt;h4&gt;อัปเดตล่าสุดบนมือถือ&lt;/h4&gt;&lt;ul&gt;&lt;li&gt;เลื่อนและหด/ยืดแถบ Layer บน Timeline ได้โดยตรง, โหมดเลือกหลาย Layer (Multi-select), Group/Ungroup และ Pre-compose&lt;/li&gt;&lt;li&gt;เพิ่ม Layer ใหม่: Null, Adjustment, Particles, Camera, Light และ 3D Cube&lt;/li&gt;&lt;li&gt;ลาก Effect ไปวางบน Layer หรือหน้า Preview ได้โดยตรง, Adjustment Layer เรนเดอร์ผ่านการ์ดจอ (รองรับ Shake &amp;amp; Wiggle)&lt;/li&gt;&lt;li&gt;Shape Mask, Mask Pen, เส้นทาง Motion Path บน Preview, ตัวเขียน Luau Expression และ Graph Editor ครบทุกค่า&lt;/li&gt;&lt;li&gt;แยกเสียง (Separate Audio), วิเคราะห์จังหวะเพลงพร้อมมาร์กเกอร์บีต, Audio-to-Keyframes, 12 Animation Presets และ 10 Templates&lt;/li&gt;&lt;li&gt;หัวอ่าน Timeline ทรง Liquid Glass แบบใหม่ เลื่อนลื่นขึ้น, ช่องพิมพ์สี HEX / RGB, ปกโปรเจกต์อัตโนมัติ และตั้งค่า RAM / Disk Cache แบบกำหนดเองพร้อมบันทึกอัตโนมัติ&lt;/li&gt;&lt;/ul&gt;">
+          <h4>Latest mobile update</h4>
+          <ul>
+            <li>Direct layer bar sliding &amp; trimming on the timeline, Multi-select mode, Group / Ungroup, and Pre-compose</li>
+            <li>New layer types: Null, Adjustment, Particles, Camera, Light, and 3D Cube</li>
+            <li>Drag-and-drop effects directly onto layers or the preview, GPU Adjustment Layers (including Shake &amp; Wiggle)</li>
+            <li>Shape Masks, Mask Pen, interactive Motion Paths, Luau Expression editor, and full Graph Editor</li>
+            <li>Separate Audio, Beat Analysis with beat markers, Audio-to-Keyframes, 12 animation presets, and 10 templates</li>
+            <li>Seamless Liquid-Glass playhead, smoother scrubbing, HEX &amp; RGB color inputs, project covers, and custom RAM / Disk cache with auto-saved settings</li>
+          </ul>
+        </div>
       </details>
     </div>
   </div>
@@ -538,17 +552,28 @@ let saved = null; try { saved = localStorage.getItem("lang") } catch (e) {}
 if ((saved || (navigator.language || "").slice(0, 2)) === "th") setLang("th");
 
 // Latest release: version, sizes, zip link and change log. Static fallbacks stay if the API is unreachable.
+const mb = b => (b / 1e6).toFixed(1) + " MB";
 fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases/latest").then(r => r.ok ? r.json() : Promise.reject()).then(rel => {
   relInfo.tag = rel.tag_name;
   document.querySelectorAll(".rel-tag").forEach(e => e.textContent = rel.tag_name);
   document.getElementById("rel-date").textContent = new Date(rel.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-  const mb = b => (b / 1e6).toFixed(1) + " MB";
   for (const a of rel.assets) {
     if (a.name === "khaos-motion-setup.exe") document.getElementById("size-setup").textContent = mb(a.size);
     if (a.name === "khaos-motion.apk") document.getElementById("size-apk").textContent = "beta · " + mb(a.size);
     if (a.name.endsWith("-windows-x64.zip")) { const z = document.getElementById("dl-zip"); z.href = a.browser_download_url; document.getElementById("size-zip").textContent = mb(a.size); }
   }
   renderNotes(rel.body || "");
+}).catch(() => {});
+
+// Android beta release: live APK size and update date.
+fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases/tags/android-beta").then(r => r.ok ? r.json() : Promise.reject()).then(rel => {
+  const apk = (rel.assets || []).find(a => a.name === "khaos-motion.apk");
+  if (apk) document.getElementById("size-apk").textContent = "beta · " + mb(apk.size);
+  const dt = (apk && apk.updated_at) || rel.published_at;
+  if (dt) {
+    const label = "· " + new Date(dt).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+    document.querySelectorAll("#apk-date").forEach(e => e.textContent = label);
+  }
 }).catch(() => {});
 
 // Tiny Markdown subset (## headings, - items, **bold**), built with textContent so release text can't inject HTML.
