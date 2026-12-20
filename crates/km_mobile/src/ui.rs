@@ -211,10 +211,17 @@ pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.hline(at(0.0, 0.0).x..=at(0.36, 0.0).x, at(0.0, 0.8).y, s);
         }
         Icon::Sliders => {
-            for (k, f) in [0.2f32, 0.5, 0.8].iter().enumerate() {
+            let rad = (h * 0.12).clamp(1.6, 2.3);
+            for (k, f) in [0.16f32, 0.5, 0.84].iter().enumerate() {
                 let y = r.min.y + h * f;
-                p.hline(r.x_range(), y, s);
-                p.circle(pos2(r.min.x + w * [0.7, 0.3, 0.55][k], y), 2.6, PANEL, s);
+                let kx = r.min.x + w * [0.72, 0.28, 0.56][k];
+                if kx - rad > r.min.x {
+                    p.hline(r.min.x..=(kx - rad), y, s);
+                }
+                if kx + rad < r.max.x {
+                    p.hline((kx + rad)..=r.max.x, y, s);
+                }
+                p.circle_stroke(pos2(kx, y), rad, s);
             }
         }
         Icon::Sparkle => {
@@ -373,7 +380,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
     let travel = track.width() - 6.0 - kw;
     let x0 = track.min.x + 3.0 + k * travel;
     let knob = Rect::from_min_size(pos2(x0, track.min.y + 3.0), vec2(kw, 20.0));
-    ui.painter().rect_filled(knob.translate(vec2(0.0, 1.0)), 10.0, Color32::from_black_alpha(40));
+    shadow(ui.painter(), knob, 10.0, 2.0, 0.7);
     ui.painter().rect_filled(knob, 10.0, TEXT);
     if resp.clicked() {
         *on = !*on;
@@ -437,14 +444,36 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, height: f32) -> 
     field_text(ui, field, text, hint, theme::body(15.0))
 }
 
-/// Text typed on the middle line of `rect` (the caller draws the box). A plain TextEdit is touch
-/// height (44): in a shorter box it hangs out of it, over what is below.
+/// Text typed pixel-centered inside `rect` (the caller draws the box), with zero extra focus box.
 pub fn field_text(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, font: egui::FontId) -> Response {
-    let line = Rect::from_min_max(pos2(rect.min.x, rect.center().y - 11.0), pos2(rect.max.x, rect.center().y + 11.0));
-    let mut fu = ui.new_child(egui::UiBuilder::new().max_rect(line));
+    let line_h = ui.fonts_mut(|f| f.row_height(&font)).clamp(14.0, rect.height().max(14.0));
+    let line = Rect::from_min_max(pos2(rect.min.x, rect.center().y - line_h * 0.5), pos2(rect.max.x, rect.center().y + line_h * 0.5));
+    let salt = (rect.min.x.to_bits(), rect.min.y.to_bits(), hint);
+    let mut fu = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(line));
     fu.set_clip_rect(rect.intersect(ui.clip_rect()));
-    fu.spacing_mut().interact_size.y = line.height();
-    fu.put(line, egui::TextEdit::singleline(text).hint_text(egui::RichText::new(hint).color(MUTED)).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(font).desired_width(line.width()))
+    fu.spacing_mut().interact_size.y = line_h;
+    let vis = fu.visuals_mut();
+    vis.extreme_bg_color = Color32::TRANSPARENT;
+    vis.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+    vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    vis.widgets.inactive.bg_stroke = Stroke::NONE;
+    vis.widgets.hovered.bg_fill = Color32::TRANSPARENT;
+    vis.widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+    vis.widgets.hovered.bg_stroke = Stroke::NONE;
+    vis.widgets.active.bg_fill = Color32::TRANSPARENT;
+    vis.widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+    vis.widgets.active.bg_stroke = Stroke::NONE;
+    vis.selection.stroke = Stroke::NONE;
+    fu.put(
+        line,
+        egui::TextEdit::singleline(text)
+            .hint_text(egui::RichText::new(hint).color(MUTED))
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .font(font)
+            .align(egui::Align2::LEFT_CENTER)
+            .desired_width(line.width()),
+    )
 }
 
 /// A choice chip in a row of filters: blue when picked.
@@ -505,21 +534,75 @@ pub fn text_fit(p: &egui::Painter, at: Pos2, text: &str, font: egui::FontId, col
     p.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
 }
 
-/// A project's picture for lists: its background, its frame shape, the length on it.
+/// A project's cover picture for Home / Projects: uses a real cover texture when available
+/// (rendered project frame or sampled gallery image), otherwise a vibrant procedural cover.
 pub fn thumb(p: &egui::Painter, r: Rect, project: &km_core::project::Project, badge: bool) {
+    thumb_cover(p, r, project, None, badge);
+}
+
+pub fn thumb_cover(p: &egui::Painter, r: Rect, project: &km_core::project::Project, cover: Option<&egui::TextureHandle>, badge: bool) {
     let comp = project.comp();
     p.rect_filled(r, R, theme::DEEP);
-    let k = comp.width as f32 / comp.height as f32;
-    let fit = r.shrink(r.height() * 0.12);
-    let f = if k >= fit.width() / fit.height() { vec2(fit.width(), fit.width() / k) } else { vec2(fit.height() * k, fit.height()) };
-    let [cr, cg, cb] = comp.background;
-    let frame = Rect::from_center_size(fit.center(), f);
-    p.rect_filled(frame, 2.0, Color32::from_rgb(cr, cg, cb));
-    // a hint of what is inside: one bar per layer in its label color
-    for (i, l) in comp.layers.iter().take(4).enumerate() {
-        let y = frame.min.y + frame.height() * (0.25 + 0.15 * i as f32);
-        let c = crate::editor::label_color(l);
-        p.rect_filled(Rect::from_min_size(pos2(frame.min.x + frame.width() * 0.15, y), vec2(frame.width() * (0.7 - 0.12 * i as f32), (frame.height() * 0.08).max(2.0))), 1.0, c);
+    if let Some(tex) = cover {
+        let sz = tex.resolution_vec2();
+        let (tw, th) = (sz.x.max(1.0), sz.y.max(1.0));
+        let (rw, rh) = (r.width().max(1.0), r.height().max(1.0));
+        let ta = tw / th;
+        let ra = rw / rh;
+        // aspect-fill (cover crop) so the image fills the entire card cleanly without distortion
+        let uv = if ta > ra {
+            let keep = ra / ta;
+            let off = (1.0 - keep) * 0.5;
+            Rect::from_min_max(pos2(off, 0.0), pos2(1.0 - off, 1.0))
+        } else {
+            let keep = ta / ra;
+            let off = (1.0 - keep) * 0.5;
+            Rect::from_min_max(pos2(0.0, off), pos2(1.0, 1.0 - off))
+        };
+        p.add(egui::epaint::RectShape::filled(r, R, Color32::WHITE).with_texture(tex.id(), uv));
+        p.rect_stroke(r, R, Stroke::new(1.0, Color32::from_white_alpha(22)), StrokeKind::Inside);
+    } else {
+        // vibrant deterministic cover art seeded by project id when no photo/frame is ready yet
+        const PALETTES: [(Color32, Color32, Color32); 6] = [
+            (Color32::from_rgb(0x18, 0x22, 0x52), Color32::from_rgb(0x1C, 0x4F, 0xFD), Color32::from_rgb(0x74, 0x9B, 0xFF)),
+            (Color32::from_rgb(0x2B, 0x16, 0x3E), Color32::from_rgb(0x9E, 0x4B, 0xF5), Color32::from_rgb(0xF5, 0x7A, 0xB8)),
+            (Color32::from_rgb(0x12, 0x33, 0x2A), Color32::from_rgb(0x28, 0xA8, 0x70), Color32::from_rgb(0x8E, 0xEB, 0xB6)),
+            (Color32::from_rgb(0x3B, 0x1D, 0x14), Color32::from_rgb(0xE8, 0x6A, 0x33), Color32::from_rgb(0xFF, 0xC8, 0x6B)),
+            (Color32::from_rgb(0x16, 0x2B, 0x3B), Color32::from_rgb(0x1E, 0x9E, 0xC9), Color32::from_rgb(0x7C, 0xE6, 0xFF)),
+            (Color32::from_rgb(0x36, 0x15, 0x24), Color32::from_rgb(0xE5, 0x48, 0x6B), Color32::from_rgb(0xFF, 0xA4, 0x94)),
+        ];
+        let seed = project.id.as_bytes();
+        let (c0, c1, c2) = PALETTES[(seed[0] as usize) % PALETTES.len()];
+        let cp = p.with_clip_rect(r);
+        cp.rect_filled(r, R, c0);
+        // smooth diagonal gradient mesh
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(r.left_top(), c0);
+        mesh.colored_vertex(r.right_top(), c1.gamma_multiply(0.85));
+        mesh.colored_vertex(r.right_bottom(), c1);
+        mesh.colored_vertex(r.left_bottom(), c0.gamma_multiply(0.8));
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        cp.add(Shape::mesh(mesh));
+        // soft glowing orbs seeded by project id
+        let fx = (seed[1] as f32 / 255.0) * 0.6 + 0.2;
+        let fy = (seed[2] as f32 / 255.0) * 0.5 + 0.2;
+        cp.circle_filled(pos2(r.min.x + r.width() * fx, r.min.y + r.height() * fy), r.height() * 0.45, c2.gamma_multiply(0.28));
+        cp.circle_filled(pos2(r.max.x - r.width() * (fx * 0.5), r.max.y - r.height() * 0.22), r.height() * 0.34, c1.gamma_multiply(0.35));
+        // mini comp frame preview in the center
+        let k = comp.width as f32 / comp.height as f32;
+        let fit = r.shrink(r.height() * 0.16);
+        let f = if k >= fit.width() / fit.height() { vec2(fit.width(), fit.width() / k) } else { vec2(fit.height() * k, fit.height()) };
+        let [cr, cg, cb] = comp.background;
+        let frame = Rect::from_center_size(fit.center(), f);
+        shadow(&cp, frame, 4.0, 6.0, 0.7);
+        cp.rect_filled(frame, 4.0, Color32::from_rgb(cr, cg, cb));
+        for (i, l) in comp.layers.iter().take(4).enumerate() {
+            let y = frame.min.y + frame.height() * (0.25 + 0.16 * i as f32);
+            let c = crate::editor::label_color(l);
+            cp.rect_filled(Rect::from_min_size(pos2(frame.min.x + frame.width() * 0.15, y), vec2(frame.width() * (0.7 - 0.12 * i as f32), (frame.height() * 0.09).max(2.0))), 1.5, c);
+        }
+        p.rect_stroke(r, R, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
     }
     if badge {
         let len = crate::timecode(comp.duration, comp.fps);
@@ -530,44 +613,78 @@ pub fn thumb(p: &egui::Painter, r: Rect, project: &km_core::project::Project, ba
     }
 }
 
-/// A number you drag sideways to change (the desktop's hot text). Tap to type.
+/// A number you drag sideways to change (the desktop's hot text). Tap to type without spawning a mismatched second box.
 pub fn drag_number(ui: &mut Ui, v: &mut f64, speed: f64, decimals: usize, unit: &str, range: Option<(f64, f64)>) -> Response {
     let mut dv = egui::DragValue::new(v).speed(speed).max_decimals(decimals).min_decimals(decimals.min(1)).suffix(unit);
     if let Some((lo, hi)) = range {
         dv = dv.range(lo..=hi);
     }
     ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 32.0;
         let vis = ui.visuals_mut();
         vis.override_text_color = Some(BRAND_TEXT);
+        vis.extreme_bg_color = RAISED;
         vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         vis.widgets.inactive.bg_stroke = Stroke::NONE;
         vis.widgets.hovered.weak_bg_fill = RAISED;
+        vis.widgets.active.weak_bg_fill = RAISED;
+        vis.selection.stroke = Stroke::new(1.0, theme::BRAND_LINE);
         ui.style_mut().override_font_id = Some(theme::mono(13.0));
-        ui.add_sized(vec2(84.0, 36.0), dv)
+        ui.add_sized(vec2(84.0, 32.0), dv)
     })
     .inner
 }
 
+/// Real GPU-blurred soft drop shadow (ambient + directional) for floating cards, menus and pills.
+pub fn shadow(p: &egui::Painter, r: Rect, rounding: f32, elevation: f32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let cr = egui::CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
+    let e = elevation.clamp(1.0, 24.0);
+    let ambient = egui::Shadow {
+        offset: [0, (e * 0.2).round() as i8],
+        blur: (e * 1.1).round().clamp(4.0, 36.0) as u8,
+        spread: 0,
+        color: Color32::from_black_alpha((52.0 * a) as u8),
+    };
+    let key = egui::Shadow {
+        offset: [0, (e * 0.65).round().clamp(2.0, 20.0) as i8],
+        blur: (e * 2.5).round().clamp(8.0, 56.0) as u8,
+        spread: 0,
+        color: Color32::from_black_alpha((125.0 * a) as u8),
+    };
+    p.add(ambient.as_shape(r, cr));
+    p.add(key.as_shape(r, cr));
+}
+
 /// A dropdown that fits the rows around it (36 pt, like the chips): tap it and its list pops
-/// out of it with a spring (below, or above when there is no room); a tap outside closes it
-/// without reaching what is underneath. Returns the picked index.
+/// out of it with a spring (below, or above when there is no room); a tap outside or on the
+/// button again closes it without reaching what is underneath. Returns the picked index.
 pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &[String], selected: Option<usize>) -> Option<usize> {
     let ctx = ui.ctx().clone();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let h = ui.available_height().clamp(26.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
     let open_id = id.with("open");
     let mut open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    if resp.clicked() {
+    let just_opened = if resp.clicked() {
         open = !open;
-    }
+        open
+    } else {
+        false
+    };
     let k = crate::motion::press(&ctx, resp.id, resp.is_pointer_button_down_on());
     let r = theme::scaled(rect, k);
     let p = ui.painter();
-    p.rect(r, R, if open { RAISED2 } else { RAISED }, Stroke::new(1.0, if open { theme::BRAND_LINE } else { LINE }), StrokeKind::Inside);
-    text_fit(p, pos2(r.min.x + 12.0, r.center().y), current, theme::body(14.0), TEXT, r.width() - 40.0);
+    let rad = if h < 32.0 { 6u8 } else { R };
+    let font_sz = if h < 32.0 { 12.5 } else { 14.0 };
+    p.rect(r, rad, if open { RAISED2 } else { RAISED }, Stroke::new(1.0, if open { theme::BRAND_LINE } else { LINE }), StrokeKind::Inside);
+    text_fit(p, pos2(r.min.x + 10.0, r.center().y), current, theme::body(font_sz), TEXT, r.width() - 32.0);
     let turn = crate::motion::spring(&ctx, id.with("chev"), if open { 1.0 } else { 0.0 }, crate::motion::SNAPPY);
-    let c = pos2(r.max.x - 18.0, r.center().y);
-    let d = 4.5 * (1.0 - 2.0 * turn.clamp(0.0, 1.0));
-    p.add(Shape::line(vec![c + vec2(-5.0, -d * 0.6), c + vec2(0.0, d * 0.6), c + vec2(5.0, -d * 0.6)], Stroke::new(1.7, TEXT2)));
+    let c = pos2(r.max.x - 15.0, r.center().y);
+    let d = 4.0 * (1.0 - 2.0 * turn.clamp(0.0, 1.0));
+    p.add(Shape::line(vec![c + vec2(-4.5, -d * 0.6), c + vec2(0.0, d * 0.6), c + vec2(4.5, -d * 0.6)], Stroke::new(1.6, TEXT2)));
     let t = crate::motion::spring(&ctx, id.with("pop"), if open { 1.0 } else { 0.0 }, crate::motion::POP);
     let mut picked = None;
     if t > 0.01 {
@@ -584,18 +701,18 @@ pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &
         let anchor = if below { pos2(rect.center().x.clamp(pr.min.x, pr.max.x), pr.min.y) } else { pos2(rect.center().x.clamp(pr.min.x, pr.max.x), pr.max.y) };
         let s = 0.85 + 0.15 * t;
         let sr = Rect::from_min_max(anchor + (pr.min - anchor) * s, anchor + (pr.max - anchor) * s);
-        // tap catcher over everything else
+        // tap catcher over everything else (including the button itself, so tapping it again closes)
         egui::Area::new(id.with("catch")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
             let (cr, cresp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(cr, 0.0, Color32::from_black_alpha((50.0 * t.clamp(0.0, 1.0)) as u8));
-            if cresp.clicked() && !rect.contains(cresp.interact_pointer_pos().unwrap_or(rect.center())) {
+            ui.painter().rect_filled(cr, 0.0, Color32::from_black_alpha((32.0 * t.clamp(0.0, 1.0)) as u8));
+            if !just_opened && cresp.clicked() {
                 open = false;
             }
         });
         egui::Area::new(id.with("list")).order(egui::Order::Tooltip).fixed_pos(sr.min).show(&ctx, |ui| {
             ui.multiply_opacity(t.clamp(0.0, 1.0));
             let p = ui.painter();
-            p.rect_filled(sr.translate(vec2(0.0, 6.0)).expand(2.0), 12.0, Color32::from_black_alpha(70));
+            shadow(p, sr, 12.0, 12.0, t);
             p.rect(sr, 12.0, RAISED2, Stroke::new(1.0, LINE), StrokeKind::Inside);
             let mut lu = ui.new_child(egui::UiBuilder::new().max_rect(sr.shrink(4.0)));
             lu.set_clip_rect(sr.shrink(2.0));

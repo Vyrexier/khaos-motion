@@ -82,6 +82,14 @@ pub struct MobileApp {
     default_fps: usize,
     /// index into QUALITY: how sharp the viewer renders
     quality: usize,
+    /// RAM & disk preview cache budgets in MB (configurable in Settings › Performance)
+    ram_limit_mb: u32,
+    disk_cache_mb: u32,
+    /// project cover thumbnails (rendered project frames or random gallery covers)
+    covers: HashMap<uuid::Uuid, egui::TextureHandle>,
+    cover_asked: std::collections::HashSet<uuid::Uuid>,
+    cover_tx: std::sync::mpsc::Sender<(uuid::Uuid, [usize; 2], Vec<u8>)>,
+    cover_rx: std::sync::mpsc::Receiver<(uuid::Uuid, [usize; 2], Vec<u8>)>,
     screen: Screen,
     /// the screen before, for the kind of transition, and screens opened so far
     from: Screen,
@@ -181,14 +189,22 @@ impl MobileApp {
         } else {
             loaded.into_iter().map(|l| (l.project, l.created, l.edited)).collect()
         };
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        let (desktop_mode, default_fps, quality, ram_limit_mb, disk_cache_mb) = Self::load_prefs(&data_dir, &mut settings);
         Self::style(&cc.egui_ctx, &settings);
+        let (cover_tx, cover_rx) = std::sync::mpsc::channel();
         let data_dir_for_mcp = data_dir.clone();
-        MobileApp {
+        let mut app = MobileApp {
             settings,
-            desktop_mode: false,
-            default_fps: 2,
-            quality: 0,
+            desktop_mode,
+            default_fps,
+            quality,
+            ram_limit_mb,
+            disk_cache_mb,
+            covers: HashMap::new(),
+            cover_asked: std::collections::HashSet::new(),
+            cover_tx,
+            cover_rx,
             screen: Screen::Intro,
             from: Screen::Intro,
             seen: Vec::new(),
@@ -224,7 +240,142 @@ impl MobileApp {
             mcp_pending: Default::default(),
             audio: None,
             store,
+        };
+        app.apply_cache_limits();
+        app
+    }
+
+    fn prefs_path(dir: &std::path::Path) -> PathBuf {
+        dir.join("mobile_settings.json")
+    }
+
+    fn load_prefs(dir: &std::path::Path, settings: &mut Settings) -> (bool, usize, usize, u32, u32) {
+        let Ok(raw) = std::fs::read_to_string(Self::prefs_path(dir)) else {
+            return (false, 2, 0, 256, 512);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return (false, 2, 0, 256, 512);
+        };
+        if let Some(a) = v["animation"].as_u64() {
+            settings.appearance.animation = match a {
+                1 => km_core::settings::UiAnimation::Reduced,
+                2 => km_core::settings::UiAnimation::Off,
+                _ => km_core::settings::UiAnimation::On,
+            };
         }
+        if let Some(sc) = v["ui_scale"].as_f64() {
+            settings.appearance.ui_scale = (sc as f32).clamp(0.85, 1.5);
+        }
+        let desktop_mode = v["desktop_mode"].as_bool().unwrap_or(false);
+        let default_fps = (v["default_fps"].as_u64().unwrap_or(2) as usize).min(FPS.len() - 1);
+        let quality = (v["quality"].as_u64().unwrap_or(0) as usize).min(QUALITY.len() - 1);
+        let ram_limit_mb = v["ram_limit_mb"].as_u64().unwrap_or(256).clamp(64, 8192) as u32;
+        let disk_cache_mb = v["disk_cache_mb"].as_u64().unwrap_or(512).min(32768) as u32;
+        (desktop_mode, default_fps, quality, ram_limit_mb, disk_cache_mb)
+    }
+
+    pub(crate) fn save_prefs(&self) {
+        let anim = match self.settings.appearance.animation {
+            km_core::settings::UiAnimation::On => 0u8,
+            km_core::settings::UiAnimation::Reduced => 1,
+            km_core::settings::UiAnimation::Off => 2,
+        };
+        let v = serde_json::json!({
+            "animation": anim,
+            "ui_scale": self.settings.appearance.ui_scale,
+            "desktop_mode": self.desktop_mode,
+            "default_fps": self.default_fps,
+            "quality": self.quality,
+            "ram_limit_mb": self.ram_limit_mb,
+            "disk_cache_mb": self.disk_cache_mb,
+        });
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let _ = std::fs::write(Self::prefs_path(&self.data_dir), serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+
+    pub(crate) fn apply_cache_limits(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            r.set_cache_budget(self.ram_limit_mb as u64 * 1024 * 1024);
+            r.set_disk_cache(self.data_dir.join("cache"), self.disk_cache_mb as u64 * 1024 * 1024);
+        }
+    }
+
+    pub(crate) fn clear_preview_cache(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            r.set_cache_budget(0);
+            r.set_disk_cache(self.data_dir.join("cache"), 0);
+        }
+        self.apply_cache_limits();
+    }
+
+    /// Ask a background thread for a real cover picture for project `i`:
+    /// 1) saved rendered frame (`thumbs/<id>.png`), 2) image media inside the project,
+    /// 3) a random photo/video thumb sampled from the phone's gallery (if permission granted).
+    pub(crate) fn ensure_cover(&mut self, i: usize) {
+        let Some(p) = self.projects.get(i) else { return };
+        let id = p.id;
+        if self.covers.contains_key(&id) || !self.cover_asked.insert(id) {
+            return;
+        }
+        let thumb_path = self.data_dir.join("thumbs").join(format!("{}.png", id.simple()));
+        let img_media: Vec<PathBuf> = p.media.iter().filter(|m| m.kind == km_core::project::MediaKind::Image).map(|m| m.path.clone()).collect();
+        let seed = id.as_bytes()[0] as usize ^ ((id.as_bytes()[1] as usize) << 4) ^ (i * 13);
+        let tx = self.cover_tx.clone();
+        std::thread::spawn(move || {
+            let load_file = |path: &std::path::Path| -> Option<([usize; 2], Vec<u8>)> {
+                let img = image::open(path).ok()?.thumbnail(360, 360).to_rgba8();
+                Some(([img.width() as usize, img.height() as usize], img.into_raw()))
+            };
+            if let Some((sz, px)) = load_file(&thumb_path) {
+                let _ = tx.send((id, sz, px));
+                return;
+            }
+            for mp in &img_media {
+                if let Some((sz, px)) = load_file(mp) {
+                    let _ = tx.send((id, sz, px));
+                    return;
+                }
+            }
+            if gallery::granted()
+                && let Ok(items) = gallery::list()
+                && !items.is_empty()
+            {
+                let start = seed % items.len();
+                for off in 0..items.len().min(8) {
+                    let it = &items[(start + off) % items.len()];
+                    if let Some((sz, px)) = gallery::thumb(&it.uri, it.video) {
+                        let _ = tx.send((id, sz, px));
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn poll_covers(&mut self, ctx: &egui::Context) {
+        while let Ok((id, sz, px)) = self.cover_rx.try_recv() {
+            let ci = egui::ColorImage::from_rgba_unmultiplied(sz, &px);
+            let tex = ctx.load_texture(format!("cover_{}", id.simple()), ci, egui::TextureOptions::LINEAR);
+            self.covers.insert(id, tex);
+            ctx.request_repaint();
+        }
+    }
+
+    fn capture_project_cover(&mut self, ctx: &egui::Context, frame: &eframe::Frame, i: usize) {
+        let (Some(r), Some(rs), Some(p)) = (self.renderer.as_mut(), frame.wgpu_render_state(), self.projects.get(i)) else {
+            return;
+        };
+        let comp = p.comp();
+        let raw = r.render_to_cpu(rs, comp, &p.comps, &p.media, self.time, false);
+        let Some(img) = image::RgbaImage::from_raw(comp.width, comp.height, raw) else { return };
+        let small = image::DynamicImage::ImageRgba8(img).thumbnail(360, 360).to_rgba8();
+        let sz = [small.width() as usize, small.height() as usize];
+        let dir = self.data_dir.join("thumbs");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = small.save(dir.join(format!("{}.png", p.id.simple())));
+        let ci = egui::ColorImage::from_rgba_unmultiplied(sz, small.as_raw());
+        let tex = ctx.load_texture(format!("cover_{}", p.id.simple()), ci, egui::TextureOptions::LINEAR);
+        self.covers.insert(p.id, tex);
     }
 
     /// Desktop theme, then sizes for fingers.
@@ -297,6 +448,7 @@ impl eframe::App for MobileApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.mcp_pump(&ctx, frame);
+        self.poll_covers(&ctx);
         let now = ctx.input(|i| i.time);
         if self.playing {
             if let Some(last) = self.last {
@@ -361,7 +513,7 @@ impl eframe::App for MobileApp {
                 let r = Rect::from_center_size(pos2(full.center().x, col.max.y - 110.0 + (1.0 - k) * 40.0), vec2(w, 46.0) * (0.9 + 0.1 * k));
                 let mut p = ui.painter().clone();
                 p.set_opacity(a);
-                p.rect_filled(r.translate(vec2(0.0, 6.0)).expand(2.0), 24.0, egui::Color32::from_black_alpha(70));
+                ui::shadow(&p, r, 23.0, 10.0, a);
                 p.rect(r, 23.0, theme::RAISED2, Stroke::new(1.0, LINE), StrokeKind::Inside);
                 ui::text_fit(&p, pos2(r.min.x + 20.0, r.center().y), &msg, theme::body(14.0), TEXT, r.width() - 40.0);
                 ctx.request_repaint();
@@ -437,13 +589,18 @@ impl MobileApp {
         let desktop = self.desktop_mode && area.width() > area.height();
         let Some(project) = self.projects.get_mut(i) else { return };
         self.edit.quality = self.quality;
-        let env = editor::Env { renderer: self.renderer.as_mut(), rs: frame.wgpu_render_state(), desktop };
+        let audio_cache = self.audio.as_ref().map(|a| &a.cache);
+        let env = editor::Env { renderer: self.renderer.as_mut(), rs: frame.wgpu_render_state(), desktop, audio_cache };
         let out = editor::show(ui, area, project, &mut self.edit, env, &mut self.time, &mut self.playing);
+        let id = project.id;
         // picked in the viewer bar or Composition settings
-        self.quality = self.edit.quality;
+        if self.quality != self.edit.quality {
+            self.quality = self.edit.quality;
+            self.save_prefs();
+        }
         match out {
             editor::Out::Back => {
-                let id = project.id;
+                self.capture_project_cover(ui.ctx(), frame, i);
                 self.edited.insert(id, unix_now());
                 self.edit = editor::EditState::default();
                 self.playing = true;

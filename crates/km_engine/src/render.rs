@@ -1617,10 +1617,26 @@ impl Renderer {
                 let (cw, ch) = (comp.width as f32, comp.height as f32);
                 quads.push(Quad::flat([pos2(0.0, 0.0), pos2(cw, 0.0), pos2(cw, ch), pos2(0.0, ch)], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [o; 4], 0.0, Bind::Tex(tk), [1.0; 4]));
                 let mut effects: Vec<fxgpu::Fx> = layer.effects.iter().filter(|e| e.enabled && e.kind.is_pixel()).filter_map(|e| fxgpu::Fx::from_effect(e, lt, res)).collect();
+                if layer.adjustment {
+                    let hits: Vec<f64> = layer.markers.iter().map(|m| layer.local_time(m.t)).collect();
+                    if let Some(sh) = fx::shake(&layer.effects, lt, &hits) {
+                        effects.insert(0, fxgpu::Fx::Transform { offset: [sh.x as f32 * res, sh.y as f32 * res], scale: (sh.zoom / 100.0).max(0.05) as f32, rot: sh.rotation.to_radians() as f32, edges: sh.edges as f32 });
+                    }
+                    if layer.effects.iter().any(|e| e.enabled && e.kind == fx::EffectKind::Wiggle) {
+                        let wg = fx::wiggle(&layer.effects, lt);
+                        effects.insert(0, fxgpu::Fx::Transform { offset: [wg.x as f32 * res, wg.y as f32 * res], scale: (1.0 + wg.scale / 100.0).max(0.05) as f32, rot: wg.rotation.to_radians() as f32, edges: 2.0 });
+                    }
+                }
                 let (s_, c_) = w.rot.sin_cos();
                 let k = w.scale as f32 * res;
-                let bx = km_core::shape::bounds(vec, lt).map(|(lo, hi)| vec2((hi[0] - lo[0]) as f32, (hi[1] - lo[1]) as f32)).unwrap_or(vec2(1.0, 1.0));
-                fxgpu::place_on_layer(&mut effects, fxgpu::Placement { center: [w.x as f32 * res, w.y as f32 * res], axis: [c_ as f32 * k, s_ as f32 * k], size: [bx.x, bx.y], stretch: 1.0 });
+                let (cx, cy, bx) = match km_core::shape::bounds(vec, lt) {
+                    Some((lo, hi)) => {
+                        let (mx, my) = w.to_world((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
+                        (mx, my, vec2((hi[0] - lo[0]).max(1.0) as f32, (hi[1] - lo[1]).max(1.0) as f32))
+                    }
+                    None => (w.x, w.y, vec2(1.0, 1.0)),
+                };
+                fxgpu::place_on_layer(&mut effects, fxgpu::Placement { center: [cx as f32 * res, cy as f32 * res], axis: [c_ as f32 * k, s_ as f32 * k], size: [bx.x, bx.y], stretch: 1.0 });
                 let mask = self.mask_texture(rs, layer, &w, lt, res, target).then_some(layer.id);
                 let blend = layer.blend.index();
                 let has_fx = !effects.is_empty();
@@ -1673,19 +1689,19 @@ impl Renderer {
                         let glyphs = self.path_glyphs(rs, text, *size, scale * res, &shaped, tp.margin.value_at(lt), layer.font.as_ref());
                         let n = glyphs.len();
                         letters = Some((glyphs, vec![fx::Letter { dx: 0.0, dy: 0.0, scale: 1.0, rot: 0.0, opacity: 1.0 }; n]));
-                        (vec2(1.0, 1.0), *color)
+                        (layer_box(layer, Some(self), media), *color)
                     } else if let Some((anim, tracking)) = fx::text_letters(&layer.effects, lt, text) {
                         // Text Animator: one quad per letter, each moved by its share of the animator
                         let (glyphs, keep) = self.line_glyphs(rs, text, *size, scale * res, (tracking + layer.tracking) as f32, layer.align, layer.font.as_ref());
                         let anim = keep.into_iter().map(|i| anim[i]).collect();
                         letters = Some((glyphs, anim));
-                        (vec2(1.0, 1.0), *color)
+                        (layer_box(layer, Some(self), media), *color)
                     } else if layer.tracking != 0.0 || (!layer.align.is_left() && text.contains('\n')) {
                         // letter spacing or lined-up lines: laid out letter by letter, none moved
                         let (glyphs, _) = self.line_glyphs(rs, text, *size, scale * res, layer.tracking as f32, layer.align, layer.font.as_ref());
                         let n = glyphs.len();
                         letters = Some((glyphs, vec![fx::Letter { dx: 0.0, dy: 0.0, scale: 1.0, rot: 0.0, opacity: 1.0 }; n]));
-                        (vec2(1.0, 1.0), *color)
+                        (layer_box(layer, Some(self), media), *color)
                     } else {
                         let px = size * scale * res;
                         match self.text_tex(rs, text, px, layer.font.as_ref()) {
@@ -1876,6 +1892,15 @@ impl Renderer {
             // picture Shake moves inside it
             let stretch_now = layer.transform.stretch(t);
             let hits: Vec<f64> = layer.markers.iter().map(|m| layer.local_time(m.t)).collect();
+            if layer.adjustment {
+                if let Some(sh) = fx::shake(&layer.effects, lt, &hits) {
+                    effects.insert(0, fxgpu::Fx::Transform { offset: [sh.x as f32 * res, sh.y as f32 * res], scale: (sh.zoom / 100.0).max(0.05) as f32, rot: sh.rotation.to_radians() as f32, edges: sh.edges as f32 });
+                }
+                if layer.effects.iter().any(|e| e.enabled && e.kind == fx::EffectKind::Wiggle) {
+                    let wg = fx::wiggle(&layer.effects, lt);
+                    effects.insert(0, fxgpu::Fx::Transform { offset: [wg.x as f32 * res, wg.y as f32 * res], scale: (1.0 + wg.scale / 100.0).max(0.05) as f32, rot: wg.rotation.to_radians() as f32, edges: 2.0 });
+                }
+            }
             let (mut cx, mut cy, mut rot, mut k) = (w.x, w.y, w.rot, w.scale);
             if let Some(sh) = fx::shake(&layer.effects, lt, &hits) {
                 (cx, cy) = w.to_world(sh.x, sh.y * stretch_now);
@@ -2307,6 +2332,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.set_bind_group(1, &sh_bind, &[]);
                 for d in &built.draws[start..i] {
+                    if d.hidden {
+                        continue;
+                    }
                     pass.set_pipeline(if d.depth { &self.frame3d } else { &self.frame2d });
                     draw_quads(&mut pass, d);
                 }

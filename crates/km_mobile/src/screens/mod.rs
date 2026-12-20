@@ -155,6 +155,9 @@ impl MobileApp {
                 let mut hold = None;
                 let stamp = unix_now();
                 for pair in order.chunks(2).take(2) {
+                    for &i in pair {
+                        self.ensure_cover(i);
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for &i in pair {
@@ -165,7 +168,7 @@ impl MobileApp {
                             let r = theme::scaled(rect.translate(vec2(0.0, y)), press);
                             let mut p = ui.painter().with_clip_rect(ui.clip_rect());
                             p.set_opacity(a);
-                            ui::thumb(&p, Rect::from_min_size(r.min, vec2(r.width(), th)), pr, true);
+                            ui::thumb_cover(&p, Rect::from_min_size(r.min, vec2(r.width(), th)), pr, self.covers.get(&pr.id), true);
                             ui::text_fit(&p, pos2(r.min.x, r.min.y + th + 16.0), &pr.name, theme::body(15.0), TEXT, r.width());
                             let when = self.edited.get(&pr.id).map(|s| crate::ago_label(*s, stamp)).unwrap_or_default();
                             p.text(pos2(r.min.x, r.min.y + th + 36.0), Align2::LEFT_CENTER, format!("Edited {}", when.to_lowercase()), theme::body(12.0), TEXT2);

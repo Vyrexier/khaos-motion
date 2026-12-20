@@ -9,31 +9,34 @@ use km_core::anim::{Ease, Prop};
 use km_core::project::Layer;
 use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
 
-const PROPS: [&str; 6] = ["Position X", "Position Y", "Scale", "Rotation", "Opacity", "Time remap"];
-static EMPTY: Prop = Prop { v: 0.0, keys: Vec::new(), expr: None };
-
-fn prop(l: &Layer, k: usize) -> &Prop {
-    let t = &l.transform;
-    match k {
-        0 => &t.x,
-        1 => &t.y,
-        2 => &t.scale,
-        3 => &t.rotation,
-        4 => &t.opacity,
-        _ => l.time_remap.as_ref().unwrap_or(&EMPTY),
+/// Flatten a layer's keyframable properties into individual scalar curves: (label, prop).
+fn graph_props(l: &Layer) -> Vec<(String, &Prop)> {
+    const AXES: [&str; 2] = ["X", "Y"];
+    let mut out = Vec::new();
+    for (name, ps) in super::layer_rows(l) {
+        if ps.len() == 1 {
+            out.push((name, ps[0]));
+        } else {
+            for (i, p) in ps.into_iter().enumerate() {
+                let suffix = AXES.get(i).copied().unwrap_or("2");
+                out.push((format!("{name} {suffix}"), p));
+            }
+        }
     }
+    out
 }
 
-fn prop_mut(l: &mut Layer, k: usize) -> Option<&mut Prop> {
-    let t = &mut l.transform;
-    Some(match k {
-        0 => &mut t.x,
-        1 => &mut t.y,
-        2 => &mut t.scale,
-        3 => &mut t.rotation,
-        4 => &mut t.opacity,
-        _ => return l.time_remap.as_mut(),
-    })
+fn graph_prop_mut(l: &mut Layer, idx: usize) -> Option<&mut Prop> {
+    let mut cur = 0usize;
+    for (_, ps) in super::layer_rows_mut(l) {
+        for p in ps {
+            if cur == idx {
+                return Some(p);
+            }
+            cur += 1;
+        }
+    }
+    None
 }
 
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
@@ -44,25 +47,30 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     };
     let comp = c.project.comp().clone();
     let Some(layer) = comp.layers.iter().find(|l| l.id == id) else { return };
-    let animated: Vec<usize> = (0..PROPS.len()).filter(|k| prop(layer, *k).animated()).collect();
+    let all = graph_props(layer);
+    let animated: Vec<(usize, String)> = all.iter().enumerate().filter(|(_, (_, p))| p.animated()).map(|(k, (n, _))| (k, n.clone())).collect();
     if animated.is_empty() {
         hint(ui, r, "This layer has no keyframes yet: add one with the diamond in Properties or the timeline");
         return;
     }
-    if !animated.contains(&c.st.graph_prop) {
-        c.st.graph_prop = animated[0];
+    if !animated.iter().any(|(k, _)| *k == c.st.graph_prop) {
+        c.st.graph_prop = animated[0].0;
     }
-    // property chips
+    // property chips (scrollable when many animated properties exist)
     let chips = Rect::from_min_size(r.min, vec2(r.width(), 44.0));
     let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(chips.shrink2(vec2(10.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    cu.spacing_mut().item_spacing.x = 6.0;
-    for &k in &animated {
-        if ui::chip(&mut cu, PROPS[k], c.st.graph_prop == k).clicked() {
-            c.st.graph_prop = k;
-            c.st.graph_key = None;
-            c.st.graph_view = None;
-        }
-    }
+    egui::ScrollArea::horizontal().id_salt("graph_props").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut cu, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (k, name) in &animated {
+                if ui::chip(ui, name, c.st.graph_prop == *k).clicked() {
+                    c.st.graph_prop = *k;
+                    c.st.graph_key = None;
+                    c.st.graph_view = None;
+                }
+            }
+        });
+    });
     // ease presets for the picked key
     let eases = Rect::from_min_max(pos2(r.min.x, r.max.y - 44.0), r.max);
     let area = Rect::from_min_max(pos2(r.min.x + 44.0, chips.max.y + 8.0), pos2(r.max.x - 12.0, eases.min.y - 14.0));
@@ -70,7 +78,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         return;
     }
     let pk = c.st.graph_prop;
-    let pr = prop(layer, pk).clone();
+    let pr = all[pk].1.clone();
     let ctx = ui.ctx().clone();
     // the curve's own range (fit), unless zoomed / moved: (t0, t1, lo, hi)
     let fit = {
@@ -178,7 +186,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             }
             Some(GraphGrab::Key(i)) => {
                 if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
-                    && let Some(pr) = prop_mut(l, pk)
+                    && let Some(pr) = graph_prop_mut(l, pk)
                     && i < pr.keys.len()
                 {
                     let (tt, v) = to_tv(q);
@@ -194,7 +202,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             Some(GraphGrab::Handle(j)) => {
                 if let Some(&(out, a_i, _)) = handles.get(j)
                     && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
-                    && let Some(pr) = prop_mut(l, pk)
+                    && let Some(pr) = graph_prop_mut(l, pk)
                     && a_i + 1 < pr.keys.len()
                 {
                     let (tt, v) = to_tv(q);
@@ -252,7 +260,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 if ui::chip(eu, name, false).clicked()
                     && let Some(i) = picked
                     && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
-                    && let Some(k) = prop_mut(l, pk).and_then(|p| p.keys.get_mut(i))
+                    && let Some(k) = graph_prop_mut(l, pk).and_then(|p| p.keys.get_mut(i))
                 {
                     e.apply(k);
                 }

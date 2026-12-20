@@ -20,56 +20,9 @@ fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
     p.add(Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, Stroke::new(1.0, theme::DEEP)));
 }
 
-/// The layer's keyframed transform properties, for the rows U shows.
-/// A layer's keyframable numbers as timeline rows: (row name, its props). Position is X and Y
-/// together; 3D, time remap and shape values follow the transform. Same order as `rows_mut`.
-fn rows_of(l: &Layer) -> Vec<(String, Vec<&Prop>)> {
-    let tf = &l.transform;
-    let mut v: Vec<(String, Vec<&Prop>)> = vec![
-        ("Position".into(), vec![&tf.x, &tf.y]),
-        ("Scale".into(), [Some(&tf.scale), tf.scale_y.as_ref()].into_iter().flatten().collect()),
-        ("Rotation".into(), vec![&tf.rotation]),
-        ("Opacity".into(), vec![&tf.opacity]),
-    ];
-    if let Some(th) = &l.three {
-        v.extend([("Position Z".into(), vec![&th.z]), ("X Rotation".into(), vec![&th.rot_x]), ("Y Rotation".into(), vec![&th.rot_y])]);
-    }
-    if let Some(p) = &l.time_remap {
-        v.push(("Time remap".into(), vec![p]));
-    }
-    if let LayerKind::Vector(sh) = &l.kind {
-        v.extend(sh.props().into_iter().map(|(n, _, p)| (n, vec![p])));
-    }
-    v
-}
-
-fn rows_mut(l: &mut Layer) -> Vec<(String, Vec<&mut Prop>)> {
-    let shape_names: Vec<String> = match &l.kind {
-        LayerKind::Vector(sh) => sh.props().into_iter().map(|(n, _, _)| n).collect(),
-        _ => Vec::new(),
-    };
-    let tf = &mut l.transform;
-    let mut v: Vec<(String, Vec<&mut Prop>)> = vec![
-        ("Position".into(), vec![&mut tf.x, &mut tf.y]),
-        ("Scale".into(), [Some(&mut tf.scale), tf.scale_y.as_mut()].into_iter().flatten().collect()),
-        ("Rotation".into(), vec![&mut tf.rotation]),
-        ("Opacity".into(), vec![&mut tf.opacity]),
-    ];
-    if let Some(th) = &mut l.three {
-        v.extend([("Position Z".into(), vec![&mut th.z]), ("X Rotation".into(), vec![&mut th.rot_x]), ("Y Rotation".into(), vec![&mut th.rot_y])]);
-    }
-    if let Some(p) = &mut l.time_remap {
-        v.push(("Time remap".into(), vec![p]));
-    }
-    if let LayerKind::Vector(sh) = &mut l.kind {
-        v.extend(shape_names.into_iter().zip(sh.props_mut()).map(|(n, p)| (n, vec![p])));
-    }
-    v
-}
-
 /// The rows that have keyframes, with their key times.
 fn animated(l: &Layer) -> Vec<(String, Vec<f64>)> {
-    rows_of(l)
+    super::layer_rows(l)
         .into_iter()
         .filter_map(|(name, ps)| {
             let mut v: Vec<f64> = ps.iter().flat_map(|p| p.keys.iter().map(|k| k.t)).collect();
@@ -82,14 +35,23 @@ fn animated(l: &Layer) -> Vec<(String, Vec<f64>)> {
 
 fn key_times(l: &Layer) -> Vec<f64> {
     let mut v: Vec<f64> = animated(l).into_iter().flat_map(|(_, t)| t).collect();
+    for m in &l.masks {
+        v.extend(m.path_keys.iter().map(|k| k.t));
+    }
     v.sort_by(f64::total_cmp);
     v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
     v
 }
 
-/// The props a timeline row's keys belong to: one property row, or all of them (the layer row).
+/// The props a timeline row's keys belong to: one property row, one effect's params, or all of them.
 fn props_of<'a>(l: &'a mut Layer, row: Option<&str>) -> Vec<&'a mut Prop> {
-    rows_mut(l).into_iter().filter(|(n, _)| row.is_none_or(|r| r == n)).flat_map(|(_, ps)| ps).collect()
+    if let Some(r) = row
+        && let Some(idx_s) = r.strip_prefix("__fx__:")
+        && let Ok(idx) = idx_s.parse::<usize>()
+    {
+        return l.effects.get_mut(idx).map(|e| e.params.iter_mut().collect()).unwrap_or_default();
+    }
+    super::layer_rows_mut(l).into_iter().filter(|(n, _)| row.is_none_or(|r| r == n)).flat_map(|(_, ps)| ps).collect()
 }
 
 /// A keyframe picked by a tap: its layer, its row (None = every row of the layer) and its time.
@@ -134,7 +96,7 @@ fn key_strip(ui: &mut Ui, at: Pos2, lanes: Rect, c: &mut Ctx) {
         let (r, _) = ui.allocate_exact_size(size, Sense::hover());
         let r = theme::scaled(r, 0.9 + 0.1 * k_open);
         let p = ui.painter();
-        p.rect_filled(r.translate(vec2(0.0, 4.0)), 14.0, Color32::from_black_alpha(80));
+        ui::shadow(p, r, 14.0, 12.0, k_open);
         p.rect(r, 14.0, RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
         p.hline(r.x_range().shrink(12.0), r.min.y + 6.0 + bh, Stroke::new(1.0, LINE));
         for (k, name) in KEY_ACTIONS.iter().enumerate() {
@@ -181,7 +143,7 @@ fn key_strip(ui: &mut Ui, at: Pos2, lanes: Rect, c: &mut Ctx) {
             *c.out = super::Out::Toast(format!("{} on the key", KEY_ACTIONS[k]));
         }
         5 => {
-            c.st.key_clip = rows_mut(l)
+            c.st.key_clip = super::layer_rows_mut(l)
                 .into_iter()
                 .filter(|(n, _)| kp.row.as_deref().is_none_or(|r| r == n))
                 .flat_map(|(n, ps)| ps.into_iter().enumerate().filter_map(move |(i, p)| p.keys.iter().find(|key| here(key)).map(|key| (n.clone(), i, key.clone()))))
@@ -193,7 +155,7 @@ fn key_strip(ui: &mut Ui, at: Pos2, lanes: Rect, c: &mut Ctx) {
             let (t, target) = (c.t, c.st.selected.unwrap_or(kp.layer));
             let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == target) else { return };
             let mut done = 0;
-            let mut rows = rows_mut(l);
+            let mut rows = super::layer_rows_mut(l);
             for (name, i, key) in &c.st.key_clip {
                 if let Some(p) = rows.iter_mut().find(|(n, _)| n == name).and_then(|(_, ps)| ps.get_mut(*i)) {
                     p.keys.retain(|k| (k.t - t).abs() >= 1e-4);
@@ -233,8 +195,14 @@ fn move_keys(l: &mut Layer, row: Option<&str>, from: f64, to: f64) -> bool {
 /// What a press on the lanes turned into.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Grab {
-    /// keys of a layer (row = None) or of one property row, now at `at`
+    /// keys of a layer (row = None) or of one property/effect row, now at `at`
     Keys { layer: uuid::Uuid, row: Option<String>, at: f64, start: f64 },
+    /// dragging the left (in) edge of a layer bar
+    BarIn { layer: uuid::Uuid, start0: f64 },
+    /// dragging the right (out) edge of a layer bar
+    BarOut { layer: uuid::Uuid, end0: f64 },
+    /// sliding the whole layer bar in time (keyframes move with it)
+    BarSlide { layer: uuid::Uuid, start0: f64, last_dt: f64 },
 }
 
 /// Hold a layer: two choices split out of the finger like a drop of water, Move and Open.
@@ -275,13 +243,17 @@ pub enum WorkGrab {
     Slide { at: f64 },
 }
 
-/// A text button for the transport row (In / Out).
-fn text_button(ui: &mut Ui, label: &str) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+/// A text button for the transport row (In / Out / Multi).
+fn text_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    let w = (label.len() as f32 * 6.5 + 18.0).max(38.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
     let k = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
-    let pill = Rect::from_center_size(r.center(), vec2(34.0, 24.0) * k);
-    ui.painter().rect_stroke(pill, 6.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-    ui.painter().text(pill.center(), Align2::CENTER_CENTER, label, theme::medium(11.0), TEXT2);
+    let pill = Rect::from_center_size(r.center(), vec2(w - 6.0, 24.0) * k);
+    if active {
+        ui.painter().rect_filled(pill, 6.0, theme::SELECTED);
+    }
+    ui.painter().rect_stroke(pill, 6.0, Stroke::new(1.0, if active { theme::BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+    ui.painter().text(pill.center(), Align2::CENTER_CENTER, label, theme::medium(11.0), if active { BRAND_TEXT } else { TEXT2 });
     resp
 }
 
@@ -314,15 +286,28 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         // the work area's ends at the playhead (AE's B and N)
         let (wa, wb) = comp.work();
         let mut work = None;
-        if text_button(ui, "Out").on_hover_text("Work area ends here").clicked() {
+        if text_button(ui, "Out", false).on_hover_text("Work area ends here").clicked() {
             work = Some((wa, (t + frame).max(wa + frame)));
         }
-        if text_button(ui, "In").on_hover_text("Work area starts here").clicked() {
+        if text_button(ui, "In", false).on_hover_text("Work area starts here").clicked() {
             work = Some((t.min(wb - frame), wb));
         }
         if let Some((a, b)) = work {
             c.project.comp_mut().set_work(a, b);
             *c.out = super::Out::Toast(format!("Work area {} – {}", crate::timecode_long(a, comp.fps), crate::timecode_long(b, comp.fps)));
+        }
+        // multi-select toggle (select multiple layers for Group / Pre-comp / Copy / Delete)
+        if text_button(ui, "Multi", c.st.multi_mode).on_hover_text("Select multiple layers").clicked() {
+            c.st.multi_mode = !c.st.multi_mode;
+            if c.st.multi_mode {
+                if let Some(id) = c.st.selected
+                    && !c.st.multi.contains(&id)
+                {
+                    c.st.multi.push(id);
+                }
+            } else {
+                c.st.multi.clear();
+            }
         }
         // keyframe: on the picked layer's keyframed properties, or its position when none are
         let sel = c.st.selected;
@@ -330,8 +315,8 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         if ui::icon_button_sized(ui, if on_key { Icon::Key } else { Icon::KeyOutline }, if sel.is_none() { MUTED.gamma_multiply(0.5) } else if on_key { BRAND_TEXT } else { TEXT2 }, small, 15.0).clicked() {
             match sel.and_then(|id| c.project.comp_mut().layers.iter_mut().find(|l| l.id == id)) {
                 Some(l) => {
-                    let any = rows_of(l).iter().any(|(_, ps)| ps.iter().any(|p| p.animated()));
-                    let props: Vec<&mut Prop> = if any { rows_mut(l).into_iter().flat_map(|(_, ps)| ps).filter(|p| p.animated()).collect() } else { vec![&mut l.transform.x, &mut l.transform.y] };
+                    let any = super::layer_rows(l).iter().any(|(_, ps)| ps.iter().any(|p| p.animated()));
+                    let props: Vec<&mut Prop> = if any { super::layer_rows_mut(l).into_iter().flat_map(|(_, ps)| ps).filter(|p| p.animated()).collect() } else { vec![&mut l.transform.x, &mut l.transform.y] };
                     for pr in props {
                         if pr.has_key_at(t) == on_key {
                             pr.toggle_key(t);
@@ -343,10 +328,73 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         }
     });
 
+    // ---- multi-select action bar when Multi mode is active
+    let mut top_y = tr.max.y;
+    if c.st.multi_mode {
+        let mbar = Rect::from_min_size(pos2(r.min.x, top_y), vec2(r.width(), 34.0));
+        top_y = mbar.max.y;
+        p.rect_filled(mbar, 0.0, theme::PANEL);
+        p.hline(mbar.x_range(), mbar.max.y - 0.5, Stroke::new(1.0, LINE));
+        let sel_ids = super::selected_ids(c.st, &comp);
+        let cnt = sel_ids.len();
+        let mut mu = ui.new_child(egui::UiBuilder::new().max_rect(mbar.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        mu.spacing_mut().item_spacing.x = 6.0;
+        mu.label(egui::RichText::new(format!("{cnt} sel")).font(theme::medium(11.5)).color(BRAND_TEXT));
+        let mut action: Option<u8> = None;
+        for (idx, lbl, ok) in [(0u8, "Group", cnt >= 1), (1, "Pre-comp", cnt >= 1), (2, "Copy", cnt >= 1), (3, "Del", cnt >= 1), (4, "Done", true)] {
+            let bw = (lbl.len() as f32 * 6.5 + 16.0).max(40.0);
+            let (br, bresp) = mu.allocate_exact_size(vec2(bw, 26.0), Sense::click());
+            let fill = if idx == 4 { BRAND } else if ok { theme::RAISED } else { theme::BG };
+            let col = if idx == 4 { Color32::WHITE } else if idx == 3 && ok { Color32::from_rgb(0xFF, 0x6B, 0x6B) } else if ok { TEXT } else { MUTED.gamma_multiply(0.5) };
+            mu.painter().rect_filled(br, 6.0, fill);
+            mu.painter().text(br.center(), Align2::CENTER_CENTER, lbl, theme::medium(11.0), col);
+            if bresp.clicked() && ok {
+                action = Some(idx);
+            }
+        }
+        match action {
+            Some(0) => {
+                let n = c.project.comp().layers.iter().filter(|l| l.kind == LayerKind::Group).count() + 1;
+                if let Some(gid) = km_core::rig::group(c.project.comp_mut(), &sel_ids, t, &format!("Group {n}")) {
+                    c.st.selected = Some(gid);
+                    c.st.multi.clear();
+                    c.st.multi_mode = false;
+                    *c.out = super::Out::Toast(format!("Grouped {cnt} layers"));
+                }
+            }
+            Some(1) => {
+                if let Some(cid) = c.project.precompose(&sel_ids) {
+                    c.st.selected = Some(cid);
+                    c.st.multi.clear();
+                    c.st.multi_mode = false;
+                    *c.out = super::Out::Toast(format!("Pre-composed {cnt} layers"));
+                }
+            }
+            Some(2) => {
+                let cp = c.project.comp_mut();
+                for id in &sel_ids {
+                    cp.duplicate_layer(*id);
+                }
+                *c.out = super::Out::Toast(format!("Duplicated {cnt} layers"));
+            }
+            Some(3) => {
+                c.project.comp_mut().layers.retain(|l| !sel_ids.contains(&l.id));
+                c.st.selected = None;
+                c.st.multi.clear();
+                c.st.multi_mode = false;
+            }
+            Some(4) => {
+                c.st.multi.clear();
+                c.st.multi_mode = false;
+            }
+            _ => {}
+        }
+    }
+
     // ---- columns and time mapping
     let names_w = if c.compact { (r.width() * 0.3).clamp(170.0, 240.0) } else { 150.0 };
     // the ruler: the work area bar on top (14 pt to hold), seconds and scrubbing under it
-    let ruler = Rect::from_min_max(pos2(r.min.x, tr.max.y), pos2(r.max.x, tr.max.y + 34.0));
+    let ruler = Rect::from_min_max(pos2(r.min.x, top_y), pos2(r.max.x, top_y + 34.0));
     let lanes = Rect::from_min_max(pos2(r.min.x + names_w, ruler.min.y), r.max);
     // refit when the panel changes width (rotated phone, split view)
     let fit_pps = ((lanes.width() - 16.0) / comp.duration.max(0.1) as f32).max(1.0);
@@ -386,18 +434,20 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         tick += step;
     }
     // ---- work area: drag an end to set it, the middle to slide it, double-tap for the whole comp
+    let dnd_active = c.st.dnd.is_some();
     let rresp = ui.interact(Rect::from_min_max(pos2(lanes.min.x, ruler.min.y), pos2(lanes.max.x, ruler.max.y)), ui.scope_id().with("ruler"), Sense::click_and_drag());
     let band = ruler.min.y + 16.0;
     let time_at = |x: f32| (t0 + ((x - lanes.min.x) / pps) as f64).clamp(0.0, comp.duration);
-    if rresp.drag_started()
+    if !dnd_active
+        && rresp.drag_started()
         && let Some(o) = ui.ctx().input(|i| i.pointer.press_origin())
-        && o.y < band + 4.0
+        && o.y < band + 6.0
     {
         let (wa, wb) = comp.work();
         let (da, db) = ((o.x - x_of(wa)).abs(), (o.x - x_of(wb)).abs());
-        c.st.work_grab = if db <= 22.0 && db <= da {
+        c.st.work_grab = if db <= 26.0 && db <= da {
             Some(WorkGrab::End)
-        } else if da <= 22.0 {
+        } else if da <= 26.0 {
             Some(WorkGrab::Start)
         } else if o.x > x_of(wa) && o.x < x_of(wb) {
             Some(WorkGrab::Slide { at: time_at(o.x) - wa })
@@ -430,27 +480,31 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             }
         }
         Some(_) => c.st.work_grab = None,
-        None => {
+        None if !dnd_active => {
             // scrub on the ruler
             if (rresp.dragged() || rresp.clicked())
                 && let Some(pos) = rresp.interact_pointer_pos()
             {
                 *c.time = time_at(pos.x).min(comp.duration - frame);
                 *c.playing = false;
+                if rresp.dragged() {
+                    c.st.scrubbing = true;
+                }
             }
         }
+        None => {}
     }
     let (wa, wb) = c.project.comp().work();
     let green = Color32::from_rgb(0x4F, 0xA3, 0x6A);
     let bar = |a: f64, b: f64| Rect::from_min_max(pos2(x_of(a), ruler.min.y + 5.0), pos2(x_of(b), ruler.min.y + 11.0));
     lp.rect_filled(bar(0.0, comp.duration), 3.0, ui::OFF);
     lp.rect_filled(bar(wa, wb), 3.0, green);
-    // the ends: brackets to hold
+    // the ends: brackets to hold (large enough for thumbs)
     for (x, left) in [(x_of(wa), true), (x_of(wb), false)] {
         let held = matches!((c.st.work_grab, left), (Some(WorkGrab::Start), true) | (Some(WorkGrab::End), false));
-        let h = Rect::from_center_size(pos2(x, ruler.min.y + 8.0), vec2(if held { 10.0 } else { 8.0 }, if held { 18.0 } else { 14.0 }));
+        let h = Rect::from_center_size(pos2(x, ruler.min.y + 8.0), vec2(if held { 14.0 } else { 11.0 }, if held { 20.0 } else { 16.0 }));
         lp.rect_filled(h, 3.0, if held { Color32::WHITE } else { green });
-        lp.vline(h.center().x + if left { 1.5 } else { -1.5 }, h.min.y + 4.0..=h.max.y - 4.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
+        lp.vline(h.center().x + if left { 1.5 } else { -1.5 }, h.min.y + 4.0..=h.max.y - 4.0, Stroke::new(1.2, Color32::from_black_alpha(150)));
     }
     if let Some((g, a, b)) = work_label {
         let (x, v) = match g {
@@ -462,6 +516,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let fp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("work_tip")));
         let g2 = fp.layout_no_wrap(txt, theme::mono(12.0), Color32::WHITE);
         let tip = Rect::from_center_size(pos2(x.clamp(lanes.min.x + 50.0, lanes.max.x - 50.0), ruler.min.y - 14.0), g2.size() + vec2(14.0, 8.0));
+        ui::shadow(&fp, tip, 6.0, 6.0, 1.0);
         fp.rect_filled(tip, 6.0, theme::RAISED2);
         fp.galley(tip.center() - g2.size() / 2.0, g2, Color32::WHITE);
     }
@@ -475,9 +530,17 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     }
     let mut rows: Vec<(RowKind, f32)> = Vec::new();
     for (i, l) in comp.layers.iter().enumerate() {
+        // hide members of any collapsed Group ancestor
+        if c.st.collapsed_groups.iter().any(|g| km_core::rig::is_descendant(&comp, l.id, *g)) {
+            continue;
+        }
         rows.push((RowKind::Layer(l, i + 1), ROW));
         if c.st.expanded.contains(&l.id) {
             for (name, keys) in animated(l) {
+                // effect params are rolled up into their RowKind::Fx row below
+                if l.effects.iter().any(|e| name.starts_with(&format!("{} › ", e.kind.name()))) {
+                    continue;
+                }
                 rows.push((RowKind::Prop(l, name, keys), SUB));
             }
             for (k, e) in l.effects.iter().enumerate() {
@@ -507,9 +570,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     let key_near = |k: usize, x: f32| -> Option<f64> {
         let keys = match &rows[k].0 {
             RowKind::Layer(l, _) => key_times(l),
-            RowKind::Prop(_, _, keys) => keys.clone(),
-            // effect keys move in Properties for now
-            RowKind::Fx(..) => Vec::new(),
+            RowKind::Prop(_, _, keys) | RowKind::Fx(_, _, keys) => keys.clone(),
         };
         keys.into_iter().filter(|kt| (x_of(*kt) - x).abs() < 14.0).min_by(|a, b| (x_of(*a) - x).abs().total_cmp(&(x_of(*b) - x).abs()))
     };
@@ -530,7 +591,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         // a still finger sends no events: keep redrawing so the hold is noticed on time
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
-    let busy = c.st.choice.is_some() || c.st.lift.is_some();
+    let busy = c.st.choice.is_some() || c.st.lift.is_some() || dnd_active;
     if c.st.grab.is_none()
         && !busy
         && drag.is_pointer_button_down_on()
@@ -613,6 +674,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 if lf.from < cp.layers.len() {
                     let l = cp.layers.remove(lf.from);
                     cp.layers.insert(lf.to.min(cp.layers.len()), l);
+                    km_core::rig::regroup(cp, &[lf.layer], t);
                 }
                 // the rows are in their new order now: the shifts stop at once, the lifted one lands
                 for l in &comp.layers {
@@ -651,26 +713,84 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     }
     if drag.drag_started() {
         c.st.drag_axis = None;
-        // a drag that starts on a keyframe moves it
+        // 1) a drag that starts on a keyframe moves it
         if c.st.grab.is_none()
             && !busy
             && let Some(o) = origin.filter(|o| o.x >= lanes.min.x)
             && let Some(k) = row_at(o.y)
-            && let Some(kt) = key_near(k, o.x)
         {
-            let row = match &rows[k].0 {
-                RowKind::Prop(_, name, _) => Some(name.clone()),
-                RowKind::Layer(..) | RowKind::Fx(..) => None,
-            };
-            c.st.grab = Some(Grab::Keys { layer: row_layer(k), row, at: kt, start: kt });
-            c.st.selected = Some(row_layer(k));
+            if let Some(kt) = key_near(k, o.x) {
+                let row = match &rows[k].0 {
+                    RowKind::Prop(_, name, _) => Some(name.clone()),
+                    RowKind::Fx(_, idx, _) => Some(format!("__fx__:{idx}")),
+                    RowKind::Layer(..) => None,
+                };
+                c.st.grab = Some(Grab::Keys { layer: row_layer(k), row, at: kt, start: kt });
+                c.st.selected = Some(row_layer(k));
+            } else if let RowKind::Layer(l, _) = &rows[k].0
+                && c.st.selected == Some(l.id)
+                && !l.locked
+            {
+                // 2) on the selected layer's bar: left/right handles trim In/Out immediately
+                let (x0, x1) = (x_of(l.start), x_of(l.end));
+                let (d0, d1) = ((o.x - x0).abs(), (o.x - x1).abs());
+                if d1 <= 22.0 && d1 <= d0 {
+                    c.st.grab = Some(Grab::BarOut { layer: l.id, end0: l.end });
+                } else if d0 <= 22.0 {
+                    c.st.grab = Some(Grab::BarIn { layer: l.id, start0: l.start });
+                }
+            }
         }
     }
     let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
     let pinching = ui.ctx().input(|i| i.multi_touch()).is_some();
     let mut pan = egui::Vec2::ZERO;
+    let mut bar_label: Option<(f32, String)> = None;
+    let snap_t = |v: f64| -> f64 {
+        let v = comp.snap(v);
+        if !c.st.snap {
+            return v;
+        }
+        let (wa, wb) = comp.work();
+        for tg in [t, wa, wb, 0.0, comp.duration] {
+            if (x_of(v) - x_of(tg)).abs() < 10.0 {
+                return tg;
+            }
+        }
+        v
+    };
+    // Decide drag axis on the first movement: a horizontal drag starting on any unlocked layer bar
+    // directly selects and slides that layer left/right; a vertical drag scrolls the stack;
+    // a horizontal drag on empty lane space pans the timeline.
+    if c.st.grab.is_none() && drag.dragged() && !pinching && !busy {
+        let d = drag.drag_delta();
+        if c.st.drag_axis.is_none() && d.length() > 1.0 {
+            let horiz = d.x.abs() >= d.y.abs();
+            c.st.drag_axis = Some(horiz);
+            if horiz
+                && let Some(o) = origin.filter(|o| o.x >= lanes.min.x)
+                && let Some(k) = row_at(o.y)
+                && let RowKind::Layer(l, _) = &rows[k].0
+                && !l.locked
+            {
+                let (x0, x1) = (x_of(l.start), x_of(l.end));
+                if o.x >= x0 - 8.0 && o.x <= x1 + 8.0 {
+                    c.st.selected = Some(l.id);
+                    c.st.grab = Some(Grab::BarSlide { layer: l.id, start0: l.start, last_dt: 0.0 });
+                }
+            }
+        }
+        if c.st.grab.is_none() {
+            match c.st.drag_axis {
+                Some(true) => pan.x = d.x,
+                Some(false) => pan.y = d.y,
+                None => {}
+            }
+        }
+    }
+    let grabbing = down && !drag.drag_stopped();
     match c.st.grab.clone() {
-        Some(Grab::Keys { layer, row, at, start }) if drag.dragged() => {
+        Some(Grab::Keys { layer, row, at, start }) if grabbing => {
             let x0 = origin.map(|o| o.x).unwrap_or(0.0);
             let mut want = start + ((pointer.map(|q| q.x).unwrap_or(x0) - x0) / pps) as f64;
             want = comp.snap(want.clamp(0.0, comp.duration));
@@ -688,20 +808,51 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             }
             *c.playing = false;
         }
-        Some(Grab::Keys { .. }) => c.st.grab = None,
-        None => {
-            if drag.dragged() && !pinching && !busy {
-                let d = drag.drag_delta();
-                if c.st.drag_axis.is_none() && d.length() > 1.0 {
-                    c.st.drag_axis = Some(d.x.abs() >= d.y.abs());
+        Some(Grab::BarIn { layer, start0 }) if grabbing => {
+            let x0 = origin.map(|o| o.x).unwrap_or(0.0);
+            let dt = ((pointer.map(|q| q.x).unwrap_or(x0) - x0) / pps) as f64;
+            if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == layer && !l.locked) {
+                let ns = snap_t(start0 + dt).clamp(0.0, (l.end - frame).max(0.0));
+                if l.source_origin.is_none() && (ns - l.start).abs() > 1e-6 {
+                    l.source_origin = Some(l.start);
                 }
-                match c.st.drag_axis {
-                    Some(true) => pan.x = d.x,
-                    Some(false) => pan.y = d.y,
-                    None => {}
-                }
+                l.start = ns;
+                bar_label = Some((x_of(ns), format!("In {}", crate::timecode_long(ns, comp.fps))));
             }
+            *c.playing = false;
         }
+        Some(Grab::BarOut { layer, end0 }) if grabbing => {
+            let x0 = origin.map(|o| o.x).unwrap_or(0.0);
+            let dt = ((pointer.map(|q| q.x).unwrap_or(x0) - x0) / pps) as f64;
+            if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == layer && !l.locked) {
+                let ne = snap_t(end0 + dt).clamp(l.start + frame, comp.duration);
+                l.end = ne;
+                bar_label = Some((x_of(ne), format!("Out {}", crate::timecode_long(ne, comp.fps))));
+            }
+            *c.playing = false;
+        }
+        Some(Grab::BarSlide { layer, start0, last_dt }) if grabbing => {
+            let x0 = origin.map(|o| o.x).unwrap_or(0.0);
+            let raw_dt = ((pointer.map(|q| q.x).unwrap_or(x0) - x0) / pps) as f64;
+            let len = comp.layers.iter().find(|l| l.id == layer).map(|l| (l.end - l.start).max(frame)).unwrap_or(1.0);
+            let min_start = -(len - 0.25).max(0.0);
+            let max_start = (comp.duration - 0.25).max(0.0);
+            let want_start = snap_t((start0 + raw_dt).clamp(min_start, max_start));
+            let dt = want_start - start0;
+            let delta = dt - last_dt;
+            if delta.abs() > 1e-6
+                && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == layer && !l.locked)
+            {
+                l.shift_time(delta);
+                c.st.grab = Some(Grab::BarSlide { layer, start0, last_dt: dt });
+                bar_label = Some(((x_of(l.start) + x_of(l.end)) * 0.5, format!("{} – {}", crate::timecode(l.start, comp.fps), crate::timecode(l.end, comp.fps))));
+            } else if let Some(l) = c.project.comp().layers.iter().find(|l| l.id == layer) {
+                bar_label = Some(((x_of(l.start) + x_of(l.end)) * 0.5, format!("{} – {}", crate::timecode(l.start, comp.fps), crate::timecode(l.end, comp.fps))));
+            }
+            *c.playing = false;
+        }
+        Some(_) => c.st.grab = None,
+        None => {}
     }
     // sideways and up/down with momentum and a rubber band at the ends (one axis per drag)
     let finger = drag.is_pointer_button_down_on() && c.st.grab.is_none() && !pinching;
@@ -730,31 +881,46 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         c.st.view_t0 = (keep - ((at_x - lanes.min.x) / c.st.pps) as f64).clamp(0.0, comp.duration);
         crate::motion::stop(ui.ctx(), ui.scope_id().with("tl_x"));
     }
-    // double-tap a layer row: its keyframed properties open under it (and close again)
+    // double-tap a layer row: enter a Precomp, collapse/expand a Group, or toggle keyframed props
+    let mut enter_precomp: Option<uuid::Uuid> = None;
     if drag.double_clicked()
         && let Some(k) = drag.interact_pointer_pos().and_then(|q| row_at(q.y))
+        && let RowKind::Layer(l, _) = &rows[k].0
     {
-        let id = row_layer(k);
-        match c.st.expanded.iter().position(|e| *e == id) {
-            Some(i) => {
-                c.st.expanded.remove(i);
+        if let LayerKind::Comp { comp: cid } = l.kind {
+            enter_precomp = Some(cid);
+        } else if l.kind == LayerKind::Group {
+            match c.st.collapsed_groups.iter().position(|e| *e == l.id) {
+                Some(i) => {
+                    c.st.collapsed_groups.remove(i);
+                }
+                None => c.st.collapsed_groups.push(l.id),
             }
-            None => c.st.expanded.push(id),
+        } else {
+            let id = l.id;
+            match c.st.expanded.iter().position(|e| *e == id) {
+                Some(i) => {
+                    c.st.expanded.remove(i);
+                }
+                None => c.st.expanded.push(id),
+            }
         }
     }
     let rp = p.with_clip_rect(rows_area.intersect(r));
     let bp = rp.with_clip_rect(lanes.intersect(rows_area).intersect(r));
     let mut y = rows_area.min.y - c.st.row_off;
     let mut tapped_row = None;
-    let mut open_fx: Option<String> = None;
+    let mut open_fx: Option<(uuid::Uuid, String)> = None;
+    let mut toggle_fx: Option<(uuid::Uuid, usize)> = None;
     let mut toggle: Option<(uuid::Uuid, bool)> = None;
-    let mut twirl_hit: Option<uuid::Uuid> = None;
+    let mut twirl_hit: Option<(uuid::Uuid, bool)> = None;
     let tap = drag.clicked().then(|| drag.interact_pointer_pos()).flatten().filter(|_| !busy);
     // tap a keyframe: pick it (its eases and copy / paste show over it); a tap off the keys drops it
     if let Some(q) = tap.filter(|q| q.x >= lanes.min.x && rows_area.contains(*q)) {
         c.st.key_pick = row_at(q.y).and_then(|k| {
             let row = match &rows[k].0 {
                 RowKind::Prop(_, n, _) => Some(n.clone()),
+                RowKind::Fx(_, idx, _) => Some(format!("__fx__:{idx}")),
                 _ => None,
             };
             key_near(k, q.x).map(|t| KeyPick { layer: row_layer(k), row, t })
@@ -771,30 +937,46 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         };
         let row = Rect::from_min_size(pos2(r.min.x, y + shifts.get(&lid).copied().unwrap_or(0.0)), vec2(r.width(), *h));
         y += h;
-        if lifted == Some(lid) {
+        if row.max.y < rows_area.min.y || row.min.y > rows_area.max.y {
             continue;
         }
-        if row.max.y < rows_area.min.y || row.min.y > rows_area.max.y {
+        if lifted == Some(lid) {
+            // keep a recessed drop-slot placeholder instead of hiding the layer completely
+            let slot = row.shrink2(vec2(6.0, 3.0));
+            rp.rect(slot, 6.0, theme::SELECTED.gamma_multiply(0.35), Stroke::new(1.0, BRAND.gamma_multiply(0.55)), egui::StrokeKind::Inside);
             continue;
         }
         match kind {
             RowKind::Layer(l, n) => {
-                let on = c.st.selected == Some(l.id);
+                let is_multi = c.st.multi.contains(&l.id);
+                let on = c.st.selected == Some(l.id) || is_multi;
                 if on {
                     rp.rect_filled(row, 0.0, theme::SELECTED);
                 }
                 rp.hline(row.x_range(), row.max.y - 0.5, Stroke::new(1.0, Color32::from_white_alpha(8)));
-                // twirl: open / close the keyframed properties (only when there are some)
-                let twirl = Rect::from_min_size(row.min, vec2(18.0, row.height()));
+                // twirl (or checkbox in multi-select mode)
+                let twirl = Rect::from_min_size(row.min, vec2(22.0, row.height()));
+                let is_group = l.kind == LayerKind::Group;
+                let group_open = !c.st.collapsed_groups.contains(&l.id);
                 let open = c.st.expanded.contains(&l.id);
-                if !key_times(l).is_empty() || !l.effects.is_empty() {
-                    ui::icon(&rp, Rect::from_center_size(twirl.center() + vec2(3.0, 0.0), vec2(12.0, 12.0)), if open { Icon::Chevron } else { Icon::ChevronRight }, MUTED);
+                if c.st.multi_mode {
+                    let cb = twirl.center() + vec2(3.0, 0.0);
+                    if is_multi {
+                        rp.circle_filled(cb, 7.0, BRAND);
+                        rp.add(Shape::line(vec![cb + vec2(-3.2, 0.2), cb + vec2(-0.8, 2.8), cb + vec2(3.5, -2.6)], Stroke::new(1.6, Color32::WHITE)));
+                    } else {
+                        rp.circle_stroke(cb, 7.0, Stroke::new(1.4, MUTED));
+                    }
+                } else if is_group || !key_times(l).is_empty() || !l.effects.is_empty() {
+                    let show_down = if is_group { group_open } else { open };
+                    ui::icon(&rp, Rect::from_center_size(twirl.center() + vec2(3.0, 0.0), vec2(12.0, 12.0)), if show_down { Icon::Chevron } else { Icon::ChevronRight }, MUTED);
                     if tap.is_some_and(|q| twirl.contains(q)) {
-                        twirl_hit = Some(l.id);
+                        twirl_hit = Some((l.id, is_group));
                     }
                 }
                 // eye (pictures) or speaker (sound only); media gets both
-                let mut x = row.min.x + 20.0;
+                let indent = (km_core::rig::group_depth(&comp, l.id) as f32 * 10.0).min(30.0);
+                let mut x = row.min.x + 20.0 + indent;
                 let switch = |x: f32| Rect::from_min_size(pos2(x, row.min.y), vec2(24.0, row.height()));
                 if !l.audio_only {
                     let er = switch(x);
@@ -814,18 +996,46 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 }
                 rp.rect_filled(Rect::from_center_size(pos2(x + 5.0, row.center().y), vec2(8.0, 8.0)), 2.0, label_color(l));
                 rp.text(pos2(x + 14.0, row.center().y), Align2::LEFT_CENTER, n.to_string(), theme::mono(10.0), MUTED);
-                let name_x = x + 28.0;
+                let mut name_x = x + 28.0;
+                // compact kind badge for special layers (Adjustment / Null / Camera / Particles / Group / Precomp)
+                let badge_txt = if l.adjustment {
+                    Some("FX")
+                } else {
+                    match l.kind {
+                        LayerKind::Null => Some("N"),
+                        LayerKind::Group => Some("G"),
+                        LayerKind::Comp { .. } => Some("C"),
+                        LayerKind::Camera => Some("3D"),
+                        LayerKind::Particles(_) => Some("P"),
+                        _ => None,
+                    }
+                };
+                if let Some(bt) = badge_txt {
+                    let bw = if bt.len() > 1 { 20.0 } else { 14.0 };
+                    let br = Rect::from_center_size(pos2(name_x + bw / 2.0, row.center().y), vec2(bw, 14.0));
+                    rp.rect_stroke(br, 3.0, Stroke::new(1.0, if l.adjustment { BRAND_TEXT } else { LINE }), egui::StrokeKind::Inside);
+                    rp.text(br.center(), Align2::CENTER_CENTER, bt, theme::mono(9.0), if l.adjustment { BRAND_TEXT } else { TEXT2 });
+                    name_x += bw + 4.0;
+                }
                 let parent = l.parent.and_then(|pid| comp.layers.iter().find(|o| o.id == pid));
                 let name_end = if c.compact { lanes.min.x - 70.0 } else if parent.is_some() { lanes.min.x - 22.0 } else { lanes.min.x - 6.0 };
-                ui::text_fit(&rp, pos2(name_x, row.center().y), &l.name, if on { theme::medium(12.0) } else { theme::body(12.0) }, TEXT, name_end - name_x);
+                ui::text_fit(&rp, pos2(name_x, row.center().y), &l.name, if on { theme::medium(12.0) } else { theme::body(12.0) }, TEXT, (name_end - name_x).max(16.0));
                 if c.compact {
                     ui::text_fit(&rp, pos2(lanes.min.x - 64.0, row.center().y), parent.map(|p| p.name.as_str()).unwrap_or("None"), theme::body(11.0), MUTED, 58.0);
                 } else if parent.is_some() {
                     ui::icon(&rp, Rect::from_center_size(pos2(lanes.min.x - 12.0, row.center().y), vec2(13.0, 13.0)), Icon::Link, theme::BRAND_LINE);
                 }
-                // the bar and its keyframes
-                let bar = Rect::from_min_max(pos2(x_of(l.start), row.min.y + 8.0), pos2(x_of(l.end), row.max.y - 8.0));
+                // the bar and its keyframes (sliding a bar lifts it with a real shadow and subtle sway)
+                let sliding = matches!(c.st.grab, Some(Grab::BarSlide { layer, .. }) if layer == l.id);
+                let slide_k = crate::motion::spring(&ctx, egui::Id::unique(("bar_lift", l.id)), if sliding { 1.0 } else { 0.0 }, crate::motion::POP);
+                let sway_y = if slide_k > 0.01 { (ctx.input(|i| i.time) as f32 * 7.0).sin() * 1.1 * slide_k - 1.5 * slide_k } else { 0.0 };
+                let bar = Rect::from_min_max(pos2(x_of(l.start), row.min.y + 8.0), pos2(x_of(l.end), row.max.y - 8.0))
+                    .expand2(vec2(0.0, 1.5 * slide_k))
+                    .translate(vec2(0.0, sway_y));
                 let col = label_color(l);
+                if slide_k > 0.02 {
+                    ui::shadow(&bp, bar, 4.0, 8.0 * slide_k, slide_k);
+                }
                 if l.audio_only {
                     bp.rect_filled(bar, 4.0, col.gamma_multiply(0.35));
                 } else {
@@ -833,6 +1043,24 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 }
                 if on {
                     bp.rect_stroke(bar, 4.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
+                    // trim handles at the left and right ends of the selected layer bar
+                    if !l.locked && bar.width() > 14.0 {
+                        for hx in [bar.min.x + 2.5, bar.max.x - 2.5] {
+                            bp.rect_filled(Rect::from_center_size(pos2(hx, bar.center().y), vec2(4.0, bar.height() - 4.0)), 2.0, Color32::WHITE);
+                        }
+                    }
+                }
+                // layer / beat markers along the top edge of the bar
+                for m in &l.markers {
+                    let mx = x_of(m.t);
+                    if mx >= lanes.min.x - 4.0 && mx <= lanes.max.x + 4.0 {
+                        let mq = pos2(mx, bar.min.y + 1.0);
+                        bp.add(Shape::convex_polygon(
+                            vec![mq + vec2(0.0, -3.5), mq + vec2(3.5, 0.0), mq + vec2(0.0, 4.5), mq + vec2(-3.5, 0.0)],
+                            Color32::from_rgb(0xFF, 0xC8, 0x45),
+                            Stroke::new(0.8, theme::DEEP),
+                        ));
+                    }
                 }
                 for kt in key_times(l) {
                     let q = pos2(x_of(kt), bar.center().y);
@@ -870,26 +1098,58 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             RowKind::Fx(l, k, keys) => {
                 let e = &l.effects[*k];
                 let col = if e.enabled { TEXT2 } else { MUTED };
-                let badge = Rect::from_center_size(pos2(row.min.x + 66.0, row.center().y), vec2(20.0, 14.0));
-                rp.rect_stroke(badge, 3.0, Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
-                rp.text(badge.center(), Align2::CENTER_CENTER, "fx", theme::mono(9.0), col);
-                ui::text_fit(&rp, pos2(row.min.x + 82.0, row.center().y), e.kind.name(), theme::body(11.0), col, lanes.min.x - row.min.x - 88.0);
-                for kt in keys {
-                    diamond(&bp, pos2(x_of(*kt), row.center().y), 4.0, if (kt - t).abs() < 0.5 * frame { BRAND_TEXT } else { TEXT2 });
+                let badge = Rect::from_center_size(pos2(row.min.x + 56.0, row.center().y), vec2(22.0, 16.0));
+                if e.enabled {
+                    rp.rect_filled(badge, 3.0, theme::SELECTED);
                 }
-                // tap an effect row: its controls in Properties
-                if tap.is_some_and(|q| row.contains(q)) {
-                    tapped_row = Some(Some(l.id));
-                    open_fx = Some(format!("fx.{}", e.id));
+                rp.rect_stroke(badge, 3.0, Stroke::new(1.0, if e.enabled { BRAND_TEXT } else { theme::LINE }), egui::StrokeKind::Inside);
+                rp.text(badge.center(), Align2::CENTER_CENTER, "fx", theme::mono(9.0), if e.enabled { BRAND_TEXT } else { MUTED });
+                ui::text_fit(&rp, pos2(row.min.x + 72.0, row.center().y), e.kind.name(), theme::body(11.0), col, (lanes.min.x - row.min.x - 78.0).max(16.0));
+                let fx_key = format!("__fx__:{k}");
+                for kt in keys {
+                    let q = pos2(x_of(*kt), row.center().y);
+                    if c.st.key_pick.as_ref().is_some_and(|kp| kp.layer == l.id && kp.row.as_deref() == Some(fx_key.as_str()) && (kp.t - kt).abs() < 1e-4) {
+                        bp.circle_filled(q, 10.0, BRAND.gamma_multiply(0.4));
+                        pick_at = Some(q);
+                    }
+                    diamond(&bp, q, 4.0, if (kt - t).abs() < 0.5 * frame { BRAND_TEXT } else { TEXT2 });
+                }
+                if let Some(q) = tap.filter(|q| row.contains(*q)) {
+                    if badge.expand(4.0).contains(q) {
+                        toggle_fx = Some((l.id, *k));
+                    } else if q.x < lanes.min.x {
+                        tapped_row = Some(Some(l.id));
+                        open_fx = Some((e.id, format!("fx.{}", e.id)));
+                    } else {
+                        tapped_row = Some(Some(l.id));
+                    }
                 }
             }
         }
     }
-    if let Some(key) = open_fx {
+    if let Some((x, txt)) = bar_label {
+        let fp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("bar_tip")));
+        let g2 = fp.layout_no_wrap(txt, theme::mono(12.0), Color32::WHITE);
+        let tip = Rect::from_center_size(pos2(x.clamp(lanes.min.x + 56.0, lanes.max.x - 56.0), ruler.min.y - 14.0), g2.size() + vec2(14.0, 8.0));
+        ui::shadow(&fp, tip, 6.0, 6.0, 1.0);
+        fp.rect_filled(tip, 6.0, theme::RAISED2);
+        fp.galley(tip.center() - g2.size() / 2.0, g2, Color32::WHITE);
+    }
+    if let Some((lid, idx)) = toggle_fx
+        && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == lid)
+        && let Some(e) = l.effects.get_mut(idx)
+    {
+        e.enabled = !e.enabled;
+    }
+    if let Some((eid, key)) = open_fx {
         if !c.st.is_open(&key) {
             c.st.flip(&key);
         }
+        c.st.scroll_to_fx = Some(eid);
         super::open_panel(c.st, super::Panel::Properties);
+    }
+    if let Some(cid) = enter_precomp {
+        super::enter_comp(c.project, c.st, cid);
     }
     // the lifted layer floats over the rows; the choice bubbles over everything
     let top_p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tl_float")));
@@ -898,11 +1158,14 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     {
         let k = crate::motion::spring(&ctx, egui::Id::unique("tl_lift"), 1.0, crate::motion::POP);
         let now = ctx.input(|i| i.time) as f32;
-        // waiting to be picked up: it hovers a little
-        let bob = if lf.grab.is_none() { (now * 3.2).sin() * 2.0 } else { 0.0 };
-        let row = Rect::from_center_size(pos2(r.center().x, lf.y + bob), vec2(r.width() - 8.0, ROW) * (1.0 + 0.04 * k));
-        let fp = top_p.with_clip_rect(rows_area.expand2(vec2(0.0, ROW)));
-        fp.rect_filled(row.translate(vec2(0.0, 6.0 + 4.0 * k)).expand(3.0), 10.0, Color32::from_black_alpha((90.0 * k) as u8));
+        // lively gentle sway + bob while floating / being dragged
+        let lag_y = crate::motion::spring(&ctx, egui::Id::unique("tl_lift_y"), lf.y, crate::motion::SNAPPY);
+        let vel_y = (lf.y - lag_y).clamp(-28.0, 28.0);
+        let bob = if lf.grab.is_none() { (now * 3.8).sin() * 2.5 } else { (now * 6.0).sin() * 1.0 };
+        let sway_x = if lf.grab.is_none() { (now * 2.4).sin() * 3.0 } else { (vel_y * 0.14).clamp(-6.0, 6.0) + (now * 5.2).sin() * 1.5 };
+        let row = Rect::from_center_size(pos2(r.center().x + sway_x, lf.y + bob), vec2(r.width() - 8.0, ROW) * (1.0 + 0.04 * k));
+        let fp = top_p.with_clip_rect(rows_area.expand2(vec2(16.0, ROW + 24.0)));
+        ui::shadow(&fp, row, 8.0, 14.0 * k.max(0.1), k);
         fp.rect(row, 8.0, theme::RAISED2, Stroke::new(1.5, BRAND), egui::StrokeKind::Inside);
         fp.rect_filled(Rect::from_center_size(pos2(row.min.x + 18.0, row.center().y), vec2(8.0, 8.0)), 2.0, label_color(l));
         ui::text_fit(&fp, pos2(row.min.x + 32.0, row.center().y), &l.name, theme::medium(13.0), TEXT, lanes.min.x - row.min.x - 36.0);
@@ -950,7 +1213,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             let grow = if hover == Some(n) { 1.08 } else { 1.0 };
             let size = vec2(2.0 * rad + (PILL.x - 2.0 * rad) * open, 2.0 * rad + (PILL.y - 2.0 * rad) * open) * grow;
             let pill = Rect::from_center_size(*cpos, size);
-            top_p.rect_filled(pill.translate(vec2(0.0, 5.0)), size.y / 2.0, Color32::from_black_alpha((60.0 * open) as u8));
+            ui::shadow(&top_p, pill, size.y / 2.0, 10.0, open);
             top_p.rect_filled(pill, size.y / 2.0, if hover == Some(n) { theme::BRAND_LINE } else { BRAND });
             if open > 0.05 {
                 let col = Color32::WHITE.gamma_multiply(open);
@@ -963,12 +1226,13 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     if comp.layers.is_empty() {
         rp.text(pos2(lanes.min.x + 12.0, rows_area.min.y + 30.0), Align2::LEFT_CENTER, "Add text or a shape with the tools", theme::body(13.0), MUTED);
     }
-    if let Some(id) = twirl_hit {
-        match c.st.expanded.iter().position(|e| *e == id) {
+    if let Some((id, is_group)) = twirl_hit {
+        let list = if is_group { &mut c.st.collapsed_groups } else { &mut c.st.expanded };
+        match list.iter().position(|e| *e == id) {
             Some(i) => {
-                c.st.expanded.remove(i);
+                list.remove(i);
             }
-            None => c.st.expanded.push(id),
+            None => list.push(id),
         }
     } else if let Some((id, sound)) = toggle
         && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id)
@@ -979,17 +1243,34 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             l.visible = !l.visible;
         }
     } else if let Some(sel) = tapped_row {
-        c.st.selected = sel;
-    } else if tap.is_some() {
+        if c.st.multi_mode {
+            if let Some(id) = sel {
+                match c.st.multi.iter().position(|x| *x == id) {
+                    Some(i) => {
+                        c.st.multi.remove(i);
+                        if c.st.selected == Some(id) {
+                            c.st.selected = c.st.multi.last().copied();
+                        }
+                    }
+                    None => {
+                        c.st.multi.push(id);
+                        c.st.selected = Some(id);
+                    }
+                }
+            }
+        } else {
+            c.st.selected = sel;
+        }
+    } else if tap.is_some() && !c.st.multi_mode {
         c.st.selected = None;
     }
     if let Some(q) = pick_at.filter(|q| rows_area.contains(*q) && lanes.contains(*q)) {
         key_strip(ui, q, lanes, c);
     }
-    // carrying an effect: the layer row under the finger takes it
+    // carrying an effect: check both finger position and floating card center (-46pt)
     if c.st.dnd.is_some()
-        && let Some(q) = ui.ctx().input(|i| i.pointer.latest_pos()).filter(|q| rows_area.contains(*q))
-        && let Some(k) = row_at(q.y)
+        && let Some(raw) = ui.ctx().input(|i| i.pointer.latest_pos())
+        && let Some(k) = [raw, raw + vec2(0.0, -46.0)].into_iter().filter(|q| rows_area.contains(*q)).find_map(|q| row_at(q.y))
     {
         let id = row_layer(k);
         let mut top = rows_area.min.y - off0;
@@ -1013,12 +1294,130 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     dp.rect_filled(Rect::from_min_max(pos2(lanes.min.x, ruler.max.y), pos2(x_of(wa), lanes.max.y)), 0.0, dim);
     dp.rect_filled(Rect::from_min_max(pos2(x_of(wb), ruler.max.y), lanes.max), 0.0, dim);
     dp.rect_filled(Rect::from_min_max(pos2(x_of(comp.duration), ruler.max.y), lanes.max), 0.0, Color32::from_black_alpha(80));
-    // playhead
-    let hx = x_of(t);
+    // playhead: ONE unified mathematical Liquid-Glass mesh (top head -> thin stem -> seamless
+    // Gaussian water-drop bulge -> thin tail down to the bottom, matching the sketch)
+    let hx0 = x_of(t);
+    let drop_y = (r.max.y - 38.0).max(ruler.max.y + 34.0);
+    let drop_r = Rect::from_center_size(pos2(hx0.clamp(lanes.min.x + 12.0, lanes.max.x - 12.0), drop_y), vec2(46.0, 56.0));
+    let drop_resp = ui.interact(drop_r, ui.scope_id().with("playhead_drop"), Sense::click_and_drag());
+    if !dnd_active
+        && drop_resp.dragged()
+        && let Some(pos) = drop_resp.interact_pointer_pos()
+    {
+        *c.time = time_at(pos.x).min(comp.duration - frame);
+        *c.playing = false;
+        c.st.scrubbing = true;
+    }
+    if drop_resp.drag_stopped() && !rresp.dragged() {
+        c.st.scrubbing = false;
+    }
+    let hx = x_of((*c.time).clamp(0.0, comp.duration));
     if hx >= lanes.min.x - 1.0 && hx <= lanes.max.x {
-        let top = ruler.min.y + 16.0;
-        p.vline(hx, top..=r.max.y, Stroke::new(1.5, BRAND));
-        p.add(Shape::convex_polygon(vec![pos2(hx - 6.0, top), pos2(hx + 6.0, top), pos2(hx + 6.0, top + 8.0), pos2(hx, top + 14.0), pos2(hx - 6.0, top + 8.0)], BRAND, Stroke::NONE));
+        let top = ruler.min.y + 15.0;
+        let bot = r.max.y;
+        let held_ph = !dnd_active && (drop_resp.is_pointer_button_down_on() || (c.st.scrubbing && c.st.work_grab.is_none()));
+        let ph_pop = crate::motion::spring(&ctx, egui::Id::unique("ph_drop_pop"), if held_ph { 1.0 } else { 0.0 }, crate::motion::POP);
+        let lag_hx = crate::motion::spring(&ctx, egui::Id::unique("ph_lag_x"), hx, crate::motion::SNAPPY);
+        let flow = ((lag_hx - hx) * 0.32).clamp(-6.0, 6.0);
+        let scale = 1.0 + 0.18 * ph_pop;
+        let stem_hw = 0.95 + 0.25 * ph_pop;
+        let bulge_hw = 10.2 * scale;
+        let sigma = 11.2 * scale;
+
+        // Sample y densely across the top head, stem, Gaussian bulge, and bottom tail
+        let mut ys: Vec<f32> = Vec::with_capacity(64);
+        ys.push(top);
+        ys.push((top + 8.0).min(bot));
+        ys.push((top + 14.5).min(bot));
+        let b_lo = (drop_y - 3.6 * sigma).max(top + 15.5);
+        let b_hi = (drop_y + 3.6 * sigma).min(bot);
+        if b_lo > top + 15.5 {
+            ys.push(b_lo);
+        }
+        let steps = 32usize;
+        for i in 0..=steps {
+            let y = b_lo + (b_hi - b_lo) * (i as f32 / steps as f32);
+            if ys.last().is_none_or(|&prev| y > prev + 0.2) {
+                ys.push(y);
+            }
+        }
+        if ys.last().is_none_or(|&prev| bot > prev + 0.2) {
+            ys.push(bot);
+        }
+
+        let profile = |y: f32| -> (f32, f32, f32) {
+            // returns (center_x, half_width, bulge_factor 0..1)
+            let u = (y - drop_y) / sigma;
+            let b = (-0.5 * u * u).exp();
+            let hw = if y <= top + 8.0 {
+                6.8 + 0.8 * ph_pop
+            } else if y < top + 14.5 {
+                let f = ((y - (top + 8.0)) / 6.5).clamp(0.0, 1.0);
+                // smoothstep flare from top shield into thin stem
+                let sm = f * f * (3.0 - 2.0 * f);
+                (6.8 + 0.8 * ph_pop) * (1.0 - sm) + stem_hw * sm
+            } else {
+                stem_hw + bulge_hw * b
+            };
+            let cx = hx + flow * b;
+            (cx, hw, if y < top + 14.5 { 0.0 } else { b })
+        };
+
+        // Unified Liquid-Glass body mesh (no shadow, seamless top -> stem -> bulge -> bottom tail)
+        let mut gmesh = egui::Mesh::default();
+        let rim_glass = Color32::from_rgba_unmultiplied(178, 214, 255, 235);
+        let spec_glass = Color32::from_rgba_unmultiplied(222, 240, 255, 245);
+        let core_glass = Color32::from_rgba_unmultiplied(36, 94, 255, 224);
+        let deep_glass = Color32::from_rgba_unmultiplied(18, 56, 204, 235);
+        let stem_col = if held_ph { theme::BRAND_LINE } else { BRAND };
+        let mix_c = |a: Color32, b: Color32, k: f32| -> Color32 {
+            let k = k.clamp(0.0, 1.0);
+            let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+            Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+        };
+        for (idx, &y) in ys.iter().enumerate() {
+            let (cx, hw, b) = profile(y);
+            // upper-left specular glint peaks just above the bulge equator (Liquid Glass refraction)
+            let glint_v = (-0.5 * ((y - (drop_y - sigma * 0.42)) / (sigma * 0.65)).powi(2)).exp() * b;
+            let c_l = mix_c(stem_col, rim_glass, b * 0.92);
+            let c_sl = mix_c(mix_c(stem_col, core_glass, b), spec_glass, (glint_v * 0.85 + b * 0.25).min(1.0));
+            let c_mid = mix_c(stem_col, core_glass, b);
+            let c_sr = mix_c(stem_col, deep_glass, b * 0.9);
+            let c_r = mix_c(stem_col, rim_glass, b * 0.72);
+            let xs = [-hw, -hw * 0.48, 0.0, hw * 0.52, hw];
+            let cols = [c_l, c_sl, c_mid, c_sr, c_r];
+            for k in 0..5 {
+                gmesh.colored_vertex(pos2(cx + xs[k], y), cols[k]);
+            }
+            if idx > 0 {
+                let r0 = ((idx - 1) * 5) as u32;
+                let r1 = (idx * 5) as u32;
+                for c in 0..4u32 {
+                    gmesh.add_triangle(r0 + c, r0 + c + 1, r1 + c);
+                    gmesh.add_triangle(r0 + c + 1, r1 + c + 1, r1 + c);
+                }
+            }
+        }
+        p.add(Shape::mesh(gmesh));
+
+        // Subtle frosted-glass drag chevrons (< >) inside the bulge so it clearly signals "drag left/right"
+        let gc = pos2(hx + flow, drop_y);
+        let gs = Stroke::new(1.4, Color32::from_white_alpha(if held_ph { 235 } else { 185 }));
+        let dx = 4.6 * scale;
+        let dy = 3.2 * scale;
+        p.add(Shape::line(vec![gc + vec2(-dx + 2.4 * scale, -dy), gc + vec2(-dx, 0.0), gc + vec2(-dx + 2.4 * scale, dy)], gs));
+        p.add(Shape::line(vec![gc + vec2(dx - 2.4 * scale, -dy), gc + vec2(dx, 0.0), gc + vec2(dx - 2.4 * scale, dy)], gs));
+
+        // floating timecode badge while scrubbing
+        if held_ph {
+            let fp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("scrub_tip")));
+            let txt = crate::timecode_long(*c.time, comp.fps);
+            let g2 = fp.layout_no_wrap(txt, theme::mono(12.0), Color32::WHITE);
+            let tip_r = Rect::from_center_size(pos2(hx.clamp(lanes.min.x + 56.0, lanes.max.x - 56.0), ruler.min.y - 14.0), g2.size() + vec2(14.0, 8.0));
+            ui::shadow(&fp, tip_r, 6.0, 8.0, 1.0);
+            fp.rect_filled(tip_r, 6.0, BRAND);
+            fp.galley(tip_r.center() - g2.size() / 2.0, g2, Color32::WHITE);
+        }
     }
 }
 

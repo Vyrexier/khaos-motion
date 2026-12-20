@@ -25,6 +25,9 @@ impl MobileApp {
         let mut open = None;
         let mut action: Option<usize> = None;
         let stamp = unix_now();
+        for &i in &order {
+            self.ensure_cover(i);
+        }
         egui::Frame::new().inner_margin(egui::Margin { left: PAD, right: PAD, top: 16, bottom: 0 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 12.0;
             Self::title_row(ui, "Projects", None);
@@ -54,8 +57,8 @@ impl MobileApp {
                     }
                     pa.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
                     let comp = p.comp();
-                    ui::thumb(&pa, Rect::from_min_size(pos2(r.min.x, r.center().y - 28.0), vec2(56.0, 56.0)), p, false);
-                    let when = crate::ago_label(edited(p), stamp);
+                    ui::thumb_cover(&pa, Rect::from_min_size(pos2(r.min.x, r.center().y - 28.0), vec2(56.0, 56.0)), p, self.covers.get(&p.id), false);
+                    let when = crate::ago_label(self.edited.get(&p.id).copied().unwrap_or(0), stamp);
                     let when_w = pa.layout_no_wrap(when.clone(), theme::body(12.0), TEXT2).size().x;
                     let x0 = r.min.x + 68.0;
                     let text_w = r.max.x - 36.0 - when_w - 12.0 - x0;
@@ -83,7 +86,7 @@ impl MobileApp {
                 egui::Frame::new().fill(PANEL).corner_radius(10).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(format!("{} projects · {:.0} KB", self.projects.len(), total)).font(theme::body(14.0)).color(TEXT));
-                    ui.label(RichText::new("Projects stay in the app until saving to files arrives (M3)").font(theme::body(12.0)).color(MUTED));
+                    ui.label(RichText::new("Projects are saved automatically on this device").font(theme::body(12.0)).color(MUTED));
                 });
             });
         });

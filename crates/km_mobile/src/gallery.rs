@@ -386,7 +386,8 @@ pub fn open_url(ctx: &egui::Context, url: &str) {
     #[cfg(not(target_os = "android"))]
     ctx.open_url(egui::OpenUrl::new_tab(url));
 }
-use platform::{copy, list, thumb};
+use platform::copy;
+pub(crate) use platform::{list, thumb};
 
 fn copy_in(item: &Item, dir: &Path) -> Result<PathBuf, String> {
     let to = dest(item, dir);

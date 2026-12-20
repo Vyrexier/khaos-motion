@@ -8,7 +8,20 @@ use km_core::fx::{Effect, EffectKind};
 use km_core::project::Layer;
 use km_engine::theme::{self, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
 
-pub(super) const PRESETS: [&str; 4] = ["Zoom punch", "Spin out", "Whip pan", "Halftone flash"];
+pub(super) const PRESETS: [&str; 12] = [
+    "Zoom punch",
+    "Spin out",
+    "Whip pan",
+    "Halftone flash",
+    "Pop in",
+    "Slide up",
+    "Bounce drop",
+    "Glitch hit",
+    "Blur reveal",
+    "Glow pulse",
+    "Floating",
+    "3D Flip",
+];
 
 /// Keys from the playhead on; earlier keys of the same property stay.
 fn keys_at(p: &mut km_core::anim::Prop, pairs: &[(f64, f64)], ease: Ease) {
@@ -20,7 +33,7 @@ fn keys_at(p: &mut km_core::anim::Prop, pairs: &[(f64, f64)], ease: Ease) {
     }
 }
 
-/// The skill's snap curves in miniature: a hit that settles, a spin away, a fast pan.
+/// Ready-made motion presets applied from the playhead `t`.
 pub(super) fn apply_preset(l: &mut Layer, k: usize, t: f64) {
     let tf = &mut l.transform;
     match k {
@@ -42,11 +55,74 @@ pub(super) fn apply_preset(l: &mut Layer, k: usize, t: f64) {
             }
             l.effects.push(blur);
         }
-        _ => {
+        3 => {
             let fx = Effect::new(EffectKind::Halftone);
             l.effects.push(fx);
             let o = l.transform.opacity.value_at(t);
             keys_at(&mut l.transform.opacity, &[(t, o), (t + 0.08, o * 0.4), (t + 0.16, o)], Ease::Linear);
+        }
+        4 => {
+            // Pop in: overshoot scale + quick fade
+            let (s, o) = (tf.scale.value_at(t), tf.opacity.value_at(t));
+            keys_at(&mut tf.scale, &[(t, 0.0), (t + 0.2, s * 1.14), (t + 0.32, s)], Ease::EaseOut);
+            keys_at(&mut tf.opacity, &[(t, 0.0), (t + 0.12, o)], Ease::EaseOut);
+        }
+        5 => {
+            // Slide up: rise into place + fade
+            let (y, o) = (tf.y.value_at(t), tf.opacity.value_at(t));
+            keys_at(&mut tf.y, &[(t, y + 220.0), (t + 0.38, y)], Ease::EaseOut);
+            keys_at(&mut tf.opacity, &[(t, 0.0), (t + 0.22, o)], Ease::EaseOut);
+        }
+        6 => {
+            // Bounce drop: drop from above with two rebounds
+            let y = tf.y.value_at(t);
+            keys_at(&mut tf.y, &[(t, y - 420.0), (t + 0.26, y)], Ease::EaseIn);
+            keys_at(&mut tf.y, &[(t + 0.38, y - 95.0), (t + 0.5, y), (t + 0.58, y - 28.0), (t + 0.66, y)], Ease::Easy);
+        }
+        7 => {
+            // Glitch hit: burst of glitch + shake that quickly decays
+            let mut g = Effect::new(EffectKind::Glitch);
+            if let Some(a) = g.params.first_mut() {
+                keys_at(a, &[(t, 90.0), (t + 0.25, 0.0)], Ease::EaseOut);
+            }
+            let mut sh = Effect::new(EffectKind::Shake);
+            if let Some(a) = sh.params.first_mut() {
+                keys_at(a, &[(t, 45.0), (t + 0.25, 0.0)], Ease::EaseOut);
+            }
+            l.effects.push(g);
+            l.effects.push(sh);
+        }
+        8 => {
+            // Blur reveal: focus in from heavy blur + opacity
+            let o = tf.opacity.value_at(t);
+            keys_at(&mut tf.opacity, &[(t, 0.0), (t + 0.35, o)], Ease::EaseOut);
+            let mut b = Effect::new(EffectKind::Blur);
+            if let Some(r) = b.params.first_mut() {
+                keys_at(r, &[(t, 80.0), (t + 0.4, 0.0)], Ease::EaseOut);
+            }
+            l.effects.push(b);
+        }
+        9 => {
+            // Glow pulse: soft luminous hit
+            let mut g = Effect::new(EffectKind::Glow);
+            if let Some(intensity) = g.params.get_mut(2) {
+                keys_at(intensity, &[(t, 0.0), (t + 0.14, 3.2), (t + 0.45, 0.4)], Ease::Easy);
+            }
+            l.effects.push(g);
+        }
+        10 => {
+            // Floating: smooth organic Luau wiggle expressions
+            tf.x.expr = Some(km_core::expr::Expr::new("wiggle(1.2, 24)"));
+            tf.y.expr = Some(km_core::expr::Expr::new("wiggle(1.5, 30)"));
+            tf.rotation.expr = Some(km_core::expr::Expr::new("wiggle(0.9, 4)"));
+        }
+        _ => {
+            // 3D Flip: turn layer 3D and flip in around Y
+            let o = tf.opacity.value_at(t);
+            keys_at(&mut tf.opacity, &[(t, 0.0), (t + 0.16, o)], Ease::EaseOut);
+            let th = l.three.get_or_insert_with(km_core::project::Three::new);
+            let ry = th.rot_y.value_at(t);
+            keys_at(&mut th.rot_y, &[(t, ry - 90.0), (t + 0.42, ry)], Ease::EaseOut);
         }
     }
 }
@@ -87,10 +163,10 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             });
         });
         let hint = match &sel_name {
-            Some(n) => format!("Tap + to add to {n}"),
-            None => "Hold an effect and drag it onto a layer, or pick a layer and tap +".into(),
+            Some(n) => format!("Hold & drag any effect onto a layer, or tap to add to {n}"),
+            None => "Hold & drag any effect directly onto a layer in the Timeline or Preview".into(),
         };
-        ui.add(egui::Label::new(RichText::new(hint).font(theme::body(12.0)).color(MUTED)).wrap());
+        ui.add(egui::Label::new(RichText::new(hint).font(theme::body(11.5)).color(MUTED)).wrap());
     });
     let q = c.st.fx_search.trim().to_lowercase();
     egui::ScrollArea::vertical().id_salt("fx_list").auto_shrink(false).scroll([false, c.st.dnd.is_none()]).show(ui, |ui| {
@@ -113,17 +189,20 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             }
             for k in kinds {
                 let (row, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+                let grip_r = Rect::from_min_size(pos2(row.min.x + 8.0, row.min.y), vec2(30.0, row.height()));
+                let gresp = ui.interact(grip_r, ui.scope_id().with(("fx_grip", k.name())), Sense::drag());
                 let p = ui.painter();
-                if resp.is_pointer_button_down_on() {
+                if resp.is_pointer_button_down_on() || gresp.is_pointer_button_down_on() {
                     p.rect_filled(row, 0.0, theme::SELECTED);
                 }
-                let badge = Rect::from_center_size(pos2(row.min.x + 46.0, row.center().y), vec2(22.0, 16.0));
+                ui::icon(p, Rect::from_center_size(grip_r.center(), vec2(15.0, 15.0)), Icon::Grip, MUTED);
+                let badge = Rect::from_center_size(pos2(row.min.x + 50.0, row.center().y), vec2(22.0, 16.0));
                 p.rect_stroke(badge, 4.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
                 p.text(badge.center(), egui::Align2::CENTER_CENTER, "fx", theme::mono(10.0), TEXT2);
-                p.text(pos2(row.min.x + 66.0, row.center().y), egui::Align2::LEFT_CENTER, k.name(), theme::body(14.0), TEXT);
+                p.text(pos2(row.min.x + 70.0, row.center().y), egui::Align2::LEFT_CENTER, k.name(), theme::body(14.0), TEXT);
                 ui::icon(p, Rect::from_center_size(pos2(row.max.x - 26.0, row.center().y), vec2(18.0, 18.0)), Icon::Plus, if sel_name.is_some() { BRAND_TEXT } else { MUTED });
-                // hold it: it lifts out of the list and follows the finger to a layer
-                if super::held(ui, &resp) && c.st.dnd.is_none() {
+                // drag from the left grip immediately OR hold briefly anywhere on the row to lift & drop onto any layer
+                if (gresp.drag_started() || super::held(ui, &resp)) && c.st.dnd.is_none() {
                     super::start_drag(c.st, super::DragItem::Effect(k), k.name(), ui.ctx());
                 } else if resp.clicked() {
                     add = Some(k);
@@ -138,10 +217,12 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     match (target, add, preset) {
         (Some(l), Some(k), _) => {
             l.effects.push(Effect::new(k));
-            let key = format!("fx.{}", l.effects.last().map(|e| e.id).unwrap_or_default());
+            let eid = l.effects.last().map(|e| e.id).unwrap_or_default();
+            let key = format!("fx.{eid}");
             if !c.st.is_open(&key) {
                 c.st.flip(&key);
             }
+            c.st.scroll_to_fx = Some(eid);
             *c.out = Out::Toast(format!("{} added to {}", k.name(), l.name));
             if !c.st.expanded.contains(&l.id) {
                 c.st.expanded.push(l.id);
@@ -164,14 +245,14 @@ mod tests {
 
     #[test]
     fn presets_add_keys_from_the_playhead() {
-        let mut c = Comp::new("c", 1080, 1920, 30.0, 4.0);
-        let id = c.add_layer(LayerKind::Solid { color: [1, 2, 3], width: 10, height: 10 }, "s");
-        let l = c.layers.iter_mut().find(|l| l.id == id).expect("layer");
-        apply_preset(l, 0, 1.0);
-        assert_eq!(l.transform.scale.keys.len(), 2);
-        assert!((l.transform.scale.value_at(1.25) - 100.0).abs() < 1e-6);
-        apply_preset(l, 2, 2.0);
-        assert_eq!(l.effects.len(), 1);
+        for (k, name) in PRESETS.iter().enumerate() {
+            let mut c = Comp::new("c", 1080, 1920, 30.0, 4.0);
+            let id = c.add_layer(LayerKind::Solid { color: [1, 2, 3], width: 10, height: 10 }, "s");
+            let l = c.layers.iter_mut().find(|l| l.id == id).expect("layer");
+            apply_preset(l, k, 1.0);
+            let changed = super::super::layer_rows(l).iter().any(|(_, ps)| ps.iter().any(|p| p.animated() || p.expr.is_some())) || !l.effects.is_empty();
+            assert!(changed, "preset {k} ({name}) had no effect");
+        }
         assert!(!categories().is_empty());
     }
 }

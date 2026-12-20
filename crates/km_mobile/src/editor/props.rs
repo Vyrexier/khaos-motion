@@ -6,9 +6,12 @@ use crate::ui::{self, Icon, R};
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use km_core::anim::Prop;
 use km_core::fx::ParamUi;
-use km_core::project::{BlendMode, LayerKind, Matte, MatteMode, Three};
+use km_core::path::{Mask, MaskMode, Path, Vertex};
+use km_core::project::{BlendMode, LayerKind, LightKind, Material, Matte, MatteMode, Primitive, Three};
 use km_engine::theme::{self, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
 use uuid::Uuid;
+
+const ERR_COL: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
 
 const SWATCHES: [[u8; 3]; 8] = [[0xFF, 0xFF, 0xFF], [0x0B, 0x0B, 0x0C], [0x1C, 0x4F, 0xFD], [0xE5, 0x48, 0x4D], [0xE8, 0xC4, 0x7A], [0x4E, 0xD1, 0x8B], [0xB0, 0x6B, 0xF0], [0xFF, 0x8A, 0x3D]];
 
@@ -28,16 +31,20 @@ pub fn section(ui: &mut Ui, st: &mut super::EditState, key: &str, title: &str, e
     open
 }
 
-/// One keyframable row: ◀ ◆ ▶, stopwatch, name, the values (Position has two).
+/// One keyframable row: ◀ ◆ ▶, stopwatch, `=` expression button, name, the values.
+/// Returns true if the user tapped `=` to open the expression editor for this row.
 #[allow(clippy::too_many_arguments)]
-fn prop_row(ui: &mut Ui, name: &str, props: &mut [&mut Prop], t: f64, time: &mut f64, playing: &mut bool, unit: &str, speed: f64, dec: usize, range: Option<(f64, f64)>) {
+fn prop_row(ui: &mut Ui, name: &str, props: &mut [&mut Prop], t: f64, time: &mut f64, playing: &mut bool, unit: &str, speed: f64, dec: usize, range: Option<(f64, f64)>) -> bool {
     let animated = props.iter().any(|p| p.animated());
     let on_key = props.iter().any(|p| p.has_key_at(t));
+    let expr_on = props.iter().any(|p| p.expr.as_ref().is_some_and(|e| e.on));
+    let expr_has = props.iter().any(|p| p.expr.is_some());
+    let expr_err = props.iter().filter_map(|p| p.expr.as_ref()).any(|e| e.on && km_core::expr::error(&e.src).is_some());
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let mut ru = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     ru.spacing_mut().item_spacing.x = 0.0;
     let nav_c = if animated { TEXT } else { ui::OFF };
-    let sz = vec2(24.0, 40.0);
+    let sz = vec2(22.0, 40.0);
     let all_keys = || {
         let mut v: Vec<f64> = props.iter().flat_map(|p| p.keys.iter().map(|k| k.t)).collect();
         v.sort_by(f64::total_cmp);
@@ -57,9 +64,25 @@ fn prop_row(ui: &mut Ui, name: &str, props: &mut [&mut Prop], t: f64, time: &mut
         *time = k;
         *playing = false;
     }
-    let watch = ui::icon_button_sized(&mut ru, Icon::Stopwatch, if animated { BRAND_LINE } else { MUTED }, vec2(30.0, 40.0), 16.0).clicked();
+    let watch = ui::icon_button_sized(&mut ru, Icon::Stopwatch, if animated { BRAND_LINE } else { MUTED }, vec2(26.0, 40.0), 15.0).clicked();
+    // `=` expression button (blue when active, red when error, subtle when unused)
+    let (er, eresp) = ru.allocate_exact_size(vec2(24.0, 40.0), Sense::click());
+    let ecol = if expr_err {
+        ERR_COL
+    } else if expr_on {
+        BRAND_TEXT
+    } else if expr_has {
+        TEXT2
+    } else {
+        MUTED.gamma_multiply(0.55)
+    };
+    if expr_on || expr_err {
+        ru.painter().rect_filled(Rect::from_center_size(er.center(), vec2(18.0, 18.0)), 4.0, if expr_err { ERR_COL.gamma_multiply(0.2) } else { theme::SELECTED });
+    }
+    ru.painter().text(er.center(), Align2::CENTER_CENTER, "=", theme::mono(13.0), ecol);
+    let open_expr = eresp.on_hover_text("Expression (wiggle, loop)").clicked();
     ru.add_space(4.0);
-    ru.label(RichText::new(name).font(theme::body(14.0)).color(TEXT));
+    ru.label(RichText::new(name).font(theme::body(13.5)).color(TEXT));
     ru.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         for p in props.iter_mut().rev() {
             let mut v = p.value_at(t);
@@ -88,6 +111,7 @@ fn prop_row(ui: &mut Ui, name: &str, props: &mut [&mut Prop], t: f64, time: &mut
             }
         }
     }
+    open_expr
 }
 
 fn pick_row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
@@ -140,8 +164,26 @@ fn swatches(ui: &mut Ui, color: &mut [u8; 3]) {
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
 }
 
-/// Any colour: a saturation / brightness square over a hue bar (the hue is kept while the
-/// colour is grey, so dragging back out of white or black keeps it).
+/// Parse `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` into `[r, g, b]`.
+fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().trim_start_matches('#');
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some([r, g, b])
+        }
+        3 => {
+            let d = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| v * 17);
+            Some([d(0)?, d(1)?, d(2)?])
+        }
+        _ => None,
+    }
+}
+
+/// Any colour: a saturation / brightness square over a hue bar, plus live HEX and RGB inputs
+/// (the hue is kept while the colour is grey, so dragging back out of white or black keeps it).
 fn free_color(ui: &mut Ui, id: egui::Id, color: &mut [u8; 3]) {
     use egui::ecolor::Hsva;
     let w = (ui.available_width() - 16.0).clamp(160.0, 360.0);
@@ -198,6 +240,86 @@ fn free_color(ui: &mut Ui, id: egui::Id, color: &mut [u8; 3]) {
         if sresp.dragged() || bresp.dragged() || sresp.clicked() || bresp.clicked() {
             *color = hsv.to_srgb();
         }
+        // HEX input row (#RRGGBB)
+        let hex_id = id.with("hex_str");
+        let last_id = id.with("hex_rgb");
+        let mut hex_str: String = ui.ctx().data(|d| d.get_temp(hex_id)).unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]));
+        let last_rgb: Option<[u8; 3]> = ui.ctx().data(|d| d.get_temp(last_id));
+        if last_rgb != Some(*color) {
+            hex_str = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+        }
+        let (hr, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+        let sw_r = Rect::from_min_size(pos2(hr.min.x, hr.center().y - 13.0), vec2(26.0, 26.0));
+        ui.painter().rect_filled(sw_r, 6.0, Color32::from_rgb(color[0], color[1], color[2]));
+        ui.painter().rect_stroke(sw_r, 6.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        ui.painter().text(pos2(sw_r.max.x + 10.0, hr.center().y), Align2::LEFT_CENTER, "HEX", theme::mono(11.0), MUTED);
+        let box_r = Rect::from_min_max(pos2(sw_r.max.x + 42.0, hr.min.y + 1.0), pos2(hr.max.x, hr.max.y - 1.0));
+        let hex_focus = ui.ctx().data(|d| d.get_temp::<bool>(id.with("hex_foc"))).unwrap_or(false);
+        ui.painter().rect(box_r, 8.0, theme::DEEP, Stroke::new(1.0, if hex_focus { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+        let te = ui::field_text(ui, box_r.shrink2(vec2(10.0, 0.0)), &mut hex_str, "#RRGGBB", theme::mono(13.0));
+        let hex_is_foc = te.has_focus();
+        ui.ctx().data_mut(|d| d.insert_temp(id.with("hex_foc"), hex_is_foc));
+        if te.changed()
+            && let Some(parsed) = parse_hex_rgb(&hex_str)
+        {
+            *color = parsed;
+            let nh = Hsva::from_srgb(parsed);
+            if nh.s >= 0.01 && nh.v >= 0.01 {
+                hsv.h = nh.h;
+            }
+        }
+        if te.lost_focus() {
+            hex_str = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+        }
+        // RGB direct text boxes (single clean box, never spawns a mismatched overlay on tap)
+        let (rr, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+        let gap = 6.0;
+        let cw = (w - gap * 2.0) / 3.0;
+        const CH_LABELS: [(&str, Color32); 3] = [("R", Color32::from_rgb(0xF0, 0x6A, 0x6A)), ("G", Color32::from_rgb(0x5B, 0xD9, 0x8F)), ("B", Color32::from_rgb(0x6B, 0x9F, 0xFF))];
+        let mut rgb_changed = false;
+        for ch in 0..3 {
+            let cell = Rect::from_min_size(pos2(rr.min.x + ch as f32 * (cw + gap), rr.min.y + 1.0), vec2(cw, rr.height() - 2.0));
+            let cid = id.with(("rgb_buf", ch));
+            let fid = id.with(("rgb_foc", ch));
+            let was_foc = ui.ctx().data(|d| d.get_temp::<bool>(fid)).unwrap_or(false);
+            let mut buf: String = ui.ctx().data(|d| d.get_temp(cid)).unwrap_or_else(|| color[ch].to_string());
+            if last_rgb != Some(*color) && !was_foc {
+                buf = color[ch].to_string();
+            }
+            ui.painter().rect(cell, 8.0, theme::DEEP, Stroke::new(1.0, if was_foc { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+            ui.painter().text(pos2(cell.min.x + 10.0, cell.center().y), Align2::LEFT_CENTER, CH_LABELS[ch].0, theme::mono(11.0), CH_LABELS[ch].1);
+            let vr = Rect::from_min_max(pos2(cell.min.x + 24.0, cell.min.y), pos2(cell.max.x - 6.0, cell.max.y));
+            let rresp = ui::field_text(ui, vr, &mut buf, "0", theme::mono(13.0));
+            if rresp.changed() {
+                buf.retain(|c| c.is_ascii_digit());
+                if buf.len() > 3 {
+                    buf.truncate(3);
+                }
+                if let Ok(v) = buf.parse::<u16>() {
+                    color[ch] = v.min(255) as u8;
+                    rgb_changed = true;
+                }
+            }
+            if rresp.lost_focus() {
+                buf = color[ch].to_string();
+            }
+            let r_foc = rresp.has_focus();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(cid, buf);
+                d.insert_temp(fid, r_foc);
+            });
+        }
+        if rgb_changed {
+            hex_str = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+            let nh = Hsva::from_srgb(*color);
+            if nh.s >= 0.01 && nh.v >= 0.01 {
+                hsv.h = nh.h;
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(hex_id, hex_str);
+            d.insert_temp(last_id, *color);
+        });
     });
     ui.ctx().data_mut(|d| d.insert_temp(hid, hsv.h));
 }
@@ -267,7 +389,7 @@ fn sub_caption(ui: &mut Ui, text: &str) {
 
 /// A shape layer's controls: fill and stroke (with colours) per shape, the modifiers to switch on,
 /// then every value as a keyframable row, grouped as the engine names them ("Star › Points").
-fn shape_rows(ui: &mut Ui, v: &mut km_core::shape::Vector, t: f64, time: &mut f64, playing: &mut bool) {
+fn shape_rows(ui: &mut Ui, v: &mut km_core::shape::Vector, t: f64, time: &mut f64, playing: &mut bool, expr_hit: &mut Option<String>) {
     use km_core::shape::{Repeater, Stroke as Line, Trim, Wiggle};
     for it in &mut v.items {
         sub_caption(ui, &it.name);
@@ -328,7 +450,64 @@ fn shape_rows(ui: &mut Ui, v: &mut km_core::shape::Vector, t: f64, time: &mut f6
             ("Width" | "Height" | "Roundness" | "Outer radius" | "Inner radius" | "Radius" | "Stroke width" | "Size", _) => (1.0, 0, Some((0.0, 100_000.0))),
             _ => (1.0, 0, None),
         };
-        prop_row(ui, label, &mut [p], t, time, playing, unit, speed, dec, range);
+        if prop_row(ui, label, &mut [p], t, time, playing, unit, speed, dec, range) {
+            *expr_hit = Some(name.clone());
+        }
+    }
+}
+
+/// Particle emitter controls: look, start/end colors, seed, and all 13 keyframable properties.
+fn particle_rows(ui: &mut Ui, ps: &mut km_core::particles::Particles, t: f64, time: &mut f64, playing: &mut bool, expr_hit: &mut Option<String>) {
+    pick_row(ui, "Look", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for lk in km_core::particles::Look::ALL.into_iter().rev() {
+            if ui::chip(ui, lk.label(), ps.look == lk).clicked() {
+                ps.look = lk;
+            }
+        }
+    });
+    sub_caption(ui, "Start color");
+    swatches(ui, &mut ps.color);
+    sub_caption(ui, "End color");
+    swatches(ui, &mut ps.end_color);
+    pick_row(ui, "Seed", |ui| {
+        let mut s = ps.seed as f64;
+        if ui::drag_number(ui, &mut s, 0.2, 0, "", Some((0.0, 99999.0))).changed() {
+            ps.seed = s.round().max(0.0) as u32;
+        }
+    });
+    let names: Vec<(String, &'static str)> = ps.props().into_iter().map(|(n, u, _)| (n, u)).collect();
+    for ((name, unit), p) in names.iter().zip(ps.props_mut()) {
+        let (speed, dec, range) = match (name.as_str(), unit.trim()) {
+            ("Lifetime", _) => (0.02, 2, Some((0.05, 60.0))),
+            ("Birth rate", _) => (0.5, 1, Some((0.0, 2000.0))),
+            ("Spread", _) => (0.5, 0, Some((0.0, 360.0))),
+            (_, "%") => (0.5, 0, Some((0.0, 100.0))),
+            (_, "°") => (0.5, 1, None),
+            ("Size" | "Emitter width" | "Emitter height", _) => (0.5, 0, Some((0.0, 5000.0))),
+            _ => (1.0, 0, None),
+        };
+        if prop_row(ui, name, &mut [p], t, time, playing, unit, speed, dec, range) {
+            *expr_hit = Some(format!("Particles › {name}"));
+        }
+    }
+}
+
+/// Build a centered rectangle or ellipse mask path matching the layer's size.
+fn make_mask_path(hw: f64, hh: f64, ellipse: bool) -> Path {
+    if ellipse {
+        let (kx, ky) = (hw * 0.552_284_75, hh * 0.552_284_75);
+        Path {
+            points: vec![
+                Vertex { p: [0.0, -hh], i: [-kx, 0.0], o: [kx, 0.0] },
+                Vertex { p: [hw, 0.0], i: [0.0, -ky], o: [0.0, ky] },
+                Vertex { p: [0.0, hh], i: [kx, 0.0], o: [-kx, 0.0] },
+                Vertex { p: [-hw, 0.0], i: [0.0, ky], o: [0.0, -ky] },
+            ],
+            closed: true,
+        }
+    } else {
+        Path { points: [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(|p| Vertex { p, ..Default::default() }).to_vec(), closed: true }
     }
 }
 
@@ -368,32 +547,181 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         km_core::rig::set_parent(c.project.comp_mut(), &[id], np, t);
     }
     let mut fx_action: Option<(usize, u8)> = None;
+    let mut expr_hit: Option<String> = None;
+    let mut enter_precomp: Option<Uuid> = None;
+    let mut mask_delete: Option<usize> = None;
+    let mut mask_add: Option<u8> = None;
+    let scroll_fx = c.st.scroll_to_fx.take();
     egui::ScrollArea::vertical().id_salt("props").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(r.width());
         let (time, playing) = (&mut *c.time, &mut *c.playing);
         let st = &mut *c.st;
+        let is_camera = c.project.comp().layers[li].kind == LayerKind::Camera;
+        let is_light = matches!(c.project.comp().layers[li].kind, LayerKind::Light { .. });
+        let is_3d_shape = matches!(c.project.comp().layers[li].kind, LayerKind::Shape { .. });
         if section(ui, st, "p.transform", "Transform", |_| {}) {
             let l = &mut c.project.comp_mut().layers[li];
             let tf = &mut l.transform;
-            prop_row(ui, "Position", &mut [&mut tf.x, &mut tf.y], t, time, playing, "", 1.0, 0, None);
-            prop_row(ui, "Scale", &mut [&mut tf.scale], t, time, playing, "%", 0.5, 0, None);
-            prop_row(ui, "Rotation", &mut [&mut tf.rotation], t, time, playing, "°", 0.5, 1, None);
-            prop_row(ui, "Opacity", &mut [&mut tf.opacity], t, time, playing, "%", 0.5, 0, Some((0.0, 100.0)));
-            // 3D: the switch sits with the values it brings (depth and the two extra turns)
-            pick_row(ui, "3D layer", |ui| {
-                let mut on = l.three.is_some();
-                if ui::toggle(ui, &mut on) {
-                    l.three = on.then(Three::new);
-                }
-            });
-            if let Some(th) = &mut l.three {
-                prop_row(ui, "Position Z", &mut [&mut th.z], t, time, playing, "", 1.0, 0, None);
-                prop_row(ui, "X Rotation", &mut [&mut th.rot_x], t, time, playing, "°", 0.5, 1, None);
-                prop_row(ui, "Y Rotation", &mut [&mut th.rot_y], t, time, playing, "°", 0.5, 1, None);
-                pick_row(ui, "Thickness", |ui| {
-                    ui::drag_number(ui, &mut th.depth, 0.5, 0, " px", Some((0.0, 2000.0)));
+            if prop_row(ui, "Position", &mut [&mut tf.x, &mut tf.y], t, time, playing, "", 1.0, 0, None) {
+                expr_hit = Some("Position".into());
+            }
+            if prop_row(ui, "Scale", &mut [&mut tf.scale], t, time, playing, "%", 0.5, 0, None) {
+                expr_hit = Some("Scale".into());
+            }
+            if prop_row(ui, "Rotation", &mut [&mut tf.rotation], t, time, playing, "°", 0.5, 1, None) {
+                expr_hit = Some("Rotation".into());
+            }
+            if prop_row(ui, "Opacity", &mut [&mut tf.opacity], t, time, playing, "%", 0.5, 0, Some((0.0, 100.0))) {
+                expr_hit = Some("Opacity".into());
+            }
+            // Motion path controls when 2+ position keyframes exist
+            let pos_props = l.position_props();
+            let p3 = [&pos_props[0], &pos_props[1], &pos_props[2]];
+            if km_core::motion::key_times(p3).len() >= 2 {
+                pick_row(ui, "Motion path", |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui::chip(ui, "Straight", l.transform.spatial.is_empty()).clicked() {
+                        l.transform.spatial.clear();
+                    }
+                    if ui::chip(ui, "Smooth", !l.transform.spatial.is_empty()).clicked() {
+                        l.transform.spatial = km_core::motion::smooth(p3);
+                    }
                 });
+                pick_row(ui, "Auto-orient", |ui| {
+                    ui::toggle(ui, &mut l.transform.orient);
+                });
+            }
+            // 3D: always on for Camera/Light/3D Shape, switchable for 2D layers
+            if !is_camera && !is_light && !is_3d_shape {
+                pick_row(ui, "3D layer", |ui| {
+                    let mut on = l.three.is_some();
+                    if ui::toggle(ui, &mut on) {
+                        l.three = on.then(Three::new);
+                    }
+                });
+            }
+            if let Some(th) = &mut l.three {
+                if prop_row(ui, "Position Z", &mut [&mut th.z], t, time, playing, "", 1.0, 0, None) {
+                    expr_hit = Some("Position Z".into());
+                }
+                if prop_row(ui, "X Rotation", &mut [&mut th.rot_x], t, time, playing, "°", 0.5, 1, None) {
+                    expr_hit = Some("X Rotation".into());
+                }
+                if prop_row(ui, "Y Rotation", &mut [&mut th.rot_y], t, time, playing, "°", 0.5, 1, None) {
+                    expr_hit = Some("Y Rotation".into());
+                }
+                if !is_camera && !is_light && !is_3d_shape {
+                    pick_row(ui, "Thickness", |ui| {
+                        ui::drag_number(ui, &mut th.depth, 0.5, 0, " px", Some((0.0, 2000.0)));
+                    });
+                }
+            }
+        }
+        if is_camera {
+            divider(ui);
+            if section(ui, st, "p.camera", "Camera", |_| {}) {
+                let others: Vec<(Uuid, String)> = comp_snapshot.iter().filter(|(o, _)| *o != id).cloned().collect();
+                let l = &mut c.project.comp_mut().layers[li];
+                if let Some(th) = &mut l.three {
+                    if prop_row(ui, "Zoom", &mut [&mut th.zoom], t, time, playing, " px", 2.0, 0, Some((50.0, 20000.0))) {
+                        expr_hit = Some("Zoom".into());
+                    }
+                    if prop_row(ui, "Focus distance", &mut [&mut th.focus], t, time, playing, " px", 2.0, 0, Some((0.0, 50000.0))) {
+                        expr_hit = Some("Focus distance".into());
+                    }
+                    if prop_row(ui, "Depth blur", &mut [&mut th.blur], t, time, playing, "%", 0.5, 0, Some((0.0, 200.0))) {
+                        expr_hit = Some("Depth blur".into());
+                    }
+                    pick_row(ui, "Look at", |ui| {
+                        let cur = th.look_at.and_then(|o| others.iter().find(|(i, _)| *i == o)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
+                        let names: Vec<String> = std::iter::once("None".to_owned()).chain(others.iter().map(|(_, n)| n.clone())).collect();
+                        let sel = match th.look_at {
+                            None => Some(0),
+                            Some(o) => others.iter().position(|(i, _)| *i == o).map(|i| i + 1),
+                        };
+                        if let Some(k) = ui::dropdown(ui, egui::Id::unique(("lookat", id)), &cur, 140.0, &names, sel) {
+                            th.look_at = (k > 0).then(|| others[k - 1].0);
+                        }
+                    });
+                }
+            }
+        }
+        if is_light {
+            divider(ui);
+            if section(ui, st, "p.light", "Light", |_| {}) {
+                let others: Vec<(Uuid, String)> = comp_snapshot.iter().filter(|(o, _)| *o != id).cloned().collect();
+                let l = &mut c.project.comp_mut().layers[li];
+                if let LayerKind::Light { light, color, intensity, cone, feather } = &mut l.kind {
+                    pick_row(ui, "Type", |ui| {
+                        let names: Vec<String> = LightKind::ALL.iter().map(|k| k.label().to_owned()).collect();
+                        let sel = LightKind::ALL.iter().position(|k| k == light);
+                        if let Some(k) = ui::dropdown(ui, egui::Id::unique(("light_kind", id)), light.label(), 140.0, &names, sel) {
+                            *light = LightKind::ALL[k];
+                        }
+                    });
+                    pick_row(ui, "Intensity", |ui| {
+                        ui::drag_number(ui, intensity, 0.5, 0, "%", Some((0.0, 1000.0)));
+                    });
+                    if *light == LightKind::Spot {
+                        pick_row(ui, "Cone", |ui| {
+                            ui::drag_number(ui, cone, 0.5, 0, "°", Some((1.0, 179.0)));
+                        });
+                        pick_row(ui, "Feather", |ui| {
+                            ui::drag_number(ui, feather, 0.5, 0, "%", Some((0.0, 100.0)));
+                        });
+                    }
+                    swatches(ui, color);
+                }
+                if let Some(th) = &mut l.three {
+                    pick_row(ui, "Shadow", |ui| {
+                        ui::drag_number(ui, &mut th.shadow, 0.5, 0, "%", Some((0.0, 100.0)));
+                    });
+                    pick_row(ui, "Look at", |ui| {
+                        let cur = th.look_at.and_then(|o| others.iter().find(|(i, _)| *i == o)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None".into());
+                        let names: Vec<String> = std::iter::once("None".to_owned()).chain(others.iter().map(|(_, n)| n.clone())).collect();
+                        let sel = match th.look_at {
+                            None => Some(0),
+                            Some(o) => others.iter().position(|(i, _)| *i == o).map(|i| i + 1),
+                        };
+                        if let Some(k) = ui::dropdown(ui, egui::Id::unique(("light_lookat", id)), &cur, 140.0, &names, sel) {
+                            th.look_at = (k > 0).then(|| others[k - 1].0);
+                        }
+                    });
+                }
+            }
+        }
+        if is_3d_shape {
+            divider(ui);
+            if section(ui, st, "p.3dshape", "3D Shape", |_| {}) {
+                let l = &mut c.project.comp_mut().layers[li];
+                if let LayerKind::Shape { shape, size, color, material } = &mut l.kind {
+                    pick_row(ui, "Primitive", |ui| {
+                        let names: Vec<String> = Primitive::ALL.iter().map(|p| p.label().to_owned()).collect();
+                        let sel = Primitive::ALL.iter().position(|p| p == shape);
+                        if let Some(k) = ui::dropdown(ui, egui::Id::unique(("prim", id)), shape.label(), 140.0, &names, sel) {
+                            *shape = Primitive::ALL[k];
+                        }
+                    });
+                    pick_row(ui, "Material", |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for m in Material::ALL.into_iter().rev() {
+                            if ui::chip(ui, m.label(), *material == m).clicked() {
+                                *material = m;
+                            }
+                        }
+                    });
+                    pick_row(ui, "Width", |ui| {
+                        ui::drag_number(ui, &mut size[0], 1.0, 0, " px", Some((4.0, 10000.0)));
+                    });
+                    pick_row(ui, "Height", |ui| {
+                        ui::drag_number(ui, &mut size[1], 1.0, 0, " px", Some((4.0, 10000.0)));
+                    });
+                    pick_row(ui, "Depth", |ui| {
+                        ui::drag_number(ui, &mut size[2], 1.0, 0, " px", Some((4.0, 10000.0)));
+                    });
+                    swatches(ui, color);
+                }
             }
         }
         if matches!(c.project.comp().layers[li].kind, LayerKind::Vector(_)) {
@@ -401,7 +729,16 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             if section(ui, st, "p.shape", "Shape", |_| {}) {
                 let l = &mut c.project.comp_mut().layers[li];
                 if let LayerKind::Vector(v) = &mut l.kind {
-                    shape_rows(ui, v, t, time, playing);
+                    shape_rows(ui, v, t, time, playing, &mut expr_hit);
+                }
+            }
+        }
+        if matches!(c.project.comp().layers[li].kind, LayerKind::Particles(_)) {
+            divider(ui);
+            if section(ui, st, "p.particles", "Particles", |_| {}) {
+                let l = &mut c.project.comp_mut().layers[li];
+                if let LayerKind::Particles(ps) = &mut l.kind {
+                    particle_rows(ui, ps, t, time, playing, &mut expr_hit);
                 }
             }
         }
@@ -409,6 +746,15 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         if section(ui, st, "p.layer", "Layer", |_| {}) {
             let others: Vec<(Uuid, String)> = comp_snapshot.iter().filter(|(o, _)| *o != id).cloned().collect();
             let l = &mut c.project.comp_mut().layers[li];
+            if let LayerKind::Comp { comp: cid } = l.kind {
+                ui.horizontal(|ui| {
+                    ui.add_space(40.0);
+                    if ui::button(ui, "Open pre-comp", true, vec2(156.0, 36.0), None).clicked() {
+                        enter_precomp = Some(cid);
+                    }
+                });
+                ui.add_space(6.0);
+            }
             pick_row(ui, "Mode", |ui| {
                 let names: Vec<String> = BlendMode::ALL.iter().map(|m| m.label().to_owned()).collect();
                 let sel = BlendMode::ALL.iter().position(|m| *m == l.blend);
@@ -427,6 +773,11 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     l.matte = if k == 0 { None } else { Some(Matte { layer: others[k - 1].0, mode: MatteMode::Alpha }) };
                 }
             });
+            if !matches!(l.kind, LayerKind::Null | LayerKind::Group | LayerKind::Camera | LayerKind::Light { .. }) {
+                pick_row(ui, "Adjustment layer", |ui| {
+                    ui::toggle(ui, &mut l.adjustment);
+                });
+            }
             let (font, align, tracking, effects) = (&mut l.font, &mut l.align, &mut l.tracking, &mut l.effects);
             match &mut l.kind {
                 LayerKind::Text { text, size, color } => {
@@ -452,6 +803,78 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 _ => {}
             }
         }
+        // Shape Masks section (on visual layers)
+        if !matches!(c.project.comp().layers[li].kind, LayerKind::Null | LayerKind::Group | LayerKind::Camera | LayerKind::Light { .. }) {
+            divider(ui);
+            let m_count = c.project.comp().layers[li].masks.len();
+            let m_title = if m_count == 0 { "Masks".to_owned() } else { format!("Masks ({m_count})") };
+            if section(ui, st, "p.masks", &m_title, |_| {}) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(40.0);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    if ui::chip(ui, "+ Rect", false).clicked() {
+                        mask_add = Some(0);
+                    }
+                    if ui::chip(ui, "+ Ellipse", false).clicked() {
+                        mask_add = Some(1);
+                    }
+                    if ui::chip(ui, "+ Pen", st.mask_pen.is_some()).clicked() {
+                        mask_add = Some(2);
+                    }
+                });
+                ui.add_space(4.0);
+                let l = &mut c.project.comp_mut().layers[li];
+                for mi in 0..l.masks.len() {
+                    let m = &mut l.masks[mi];
+                    let active = st.selected_mask.unwrap_or(0) == mi;
+                    let mname = m.name.clone();
+                    ui.horizontal(|ui| {
+                        ui.add_space(40.0);
+                        if ui::chip(ui, &mname, active).clicked() {
+                            st.selected_mask = Some(mi);
+                        }
+                        if ui::chip(ui, if m.path_keys.is_empty() { "Key shape" } else { "Shape keyed" }, !m.path_keys.is_empty()).clicked() {
+                            m.toggle_path_key(t);
+                        }
+                        if ui::icon_button_sized(ui, Icon::Trash, ERR_COL, vec2(34.0, 32.0), 15.0).clicked() {
+                            mask_delete = Some(mi);
+                        }
+                    });
+                    pick_row(ui, "Mode", |ui| {
+                        let names: Vec<String> = MaskMode::ALL.iter().map(|mm| mm.label().to_owned()).collect();
+                        let sel = MaskMode::ALL.iter().position(|mm| *mm == m.mode);
+                        if let Some(k) = ui::dropdown(ui, egui::Id::unique(("mmode", m.id)), m.mode.label(), 130.0, &names, sel) {
+                            m.mode = MaskMode::ALL[k];
+                        }
+                    });
+                    pick_row(ui, "Inverted", |ui| {
+                        ui::toggle(ui, &mut m.inverted);
+                    });
+                    if prop_row(ui, "Feather", &mut [&mut m.feather], t, time, playing, " px", 0.3, 1, Some((0.0, 500.0))) {
+                        expr_hit = Some(format!("{mname} › Feather"));
+                    }
+                    if prop_row(ui, "Opacity", &mut [&mut m.opacity], t, time, playing, "%", 0.5, 0, Some((0.0, 100.0))) {
+                        expr_hit = Some(format!("{mname} › Opacity"));
+                    }
+                    if prop_row(ui, "Expansion", &mut [&mut m.expansion], t, time, playing, " px", 0.3, 1, Some((-500.0, 500.0))) {
+                        expr_hit = Some(format!("{mname} › Expansion"));
+                    }
+                }
+            }
+        }
+        let n_sliders = c.project.comp().layers[li].sliders.len();
+        if n_sliders > 0 {
+            divider(ui);
+            if section(ui, st, "Sliders", "Sliders", |_| {}) {
+                let l = &mut c.project.comp_mut().layers[li];
+                for sl in &mut l.sliders {
+                    let sname = sl.name.clone();
+                    if prop_row(ui, &sname, &mut [&mut sl.prop], t, time, playing, "", 0.2, 1, None) {
+                        expr_hit = Some(sname);
+                    }
+                }
+            }
+        }
         divider(ui);
         let n_fx = c.project.comp().layers[li].effects.len();
         for e in 0..n_fx {
@@ -459,6 +882,9 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 let fx = &c.project.comp().layers[li].effects[e];
                 (fx.kind, fx.enabled, fx.id)
             };
+            if scroll_fx == Some(eid) {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
             let key = format!("fx.{eid}");
             let mut enabled = enabled_now;
             let open = section(ui, st, &key, kind.name(), |ui| {
@@ -484,7 +910,9 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     match def.ui {
                         ParamUi::Number => {
                             let range = def.capped().then_some((def.min, def.max));
-                            prop_row(ui, def.name, &mut [prop], t, time, playing, def.unit, def.speed, def.decimals, range);
+                            if prop_row(ui, def.name, &mut [prop], t, time, playing, def.unit, def.speed, def.decimals, range) {
+                                expr_hit = Some(format!("{} › {}", kind.name(), def.name));
+                            }
                         }
                         ParamUi::Choice(opts) => pick_row(ui, def.name, |ui| {
                             let mut k = (prop.value_at(t).round().max(0.0) as usize).min(opts.len().saturating_sub(1));
@@ -496,13 +924,16 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                                 prop.set_at(t, k as f64);
                             }
                         }),
-                        ParamUi::Color => pick_row(ui, def.name, |ui| {
+                        ParamUi::Color => {
                             let v = prop.value_at(t).max(0.0) as u32;
                             let mut rgb = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-                            if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
+                            let before_rgb = rgb;
+                            sub_caption(ui, def.name);
+                            swatches(ui, &mut rgb);
+                            if rgb != before_rgb {
                                 prop.set_at(t, ((rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32) as f64);
                             }
-                        }),
+                        }
                     }
                 }
             }
@@ -517,6 +948,34 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         }
         ui.add_space(24.0);
     });
+    if let Some(row) = expr_hit {
+        super::expr::open(ui.ctx(), c.st, id, row);
+    }
+    if let Some(cid) = enter_precomp {
+        super::enter_comp(c.project, c.st, cid);
+    }
+    if let Some(mi) = mask_delete {
+        let masks = &mut c.project.comp_mut().layers[li].masks;
+        if mi < masks.len() {
+            masks.remove(mi);
+        }
+        c.st.selected_mask = (!masks.is_empty()).then_some(0);
+    }
+    if let Some(kind) = mask_add {
+        if kind == 2 {
+            c.st.mask_pen = Some(super::viewer::MaskPen { layer: id, mask: None, pull: None });
+            *c.out = super::Out::Toast("Mask Pen active: tap on the preview to draw".into());
+        } else {
+            let media = c.project.media.clone();
+            let l = &mut c.project.comp_mut().layers[li];
+            let sz = km_engine::render::layer_box(l, None, &media);
+            let (hw, hh) = ((sz.x as f64 * 0.35).max(80.0), (sz.y as f64 * 0.35).max(80.0));
+            let n = l.masks.len() + 1;
+            l.masks.push(Mask::new(format!("Mask {n}"), make_mask_path(hw, hh, kind == 1)));
+            c.st.selected_mask = Some(l.masks.len() - 1);
+            *c.out = super::Out::Toast("Mask added — drag points in preview".into());
+        }
+    }
     if let Some((e, what)) = fx_action {
         let fx = &mut c.project.comp_mut().layers[li].effects;
         match what {
@@ -638,4 +1097,31 @@ fn comp_settings(ui: &mut Ui, c: &mut Ctx) {
             ui.add(egui::Label::new(RichText::new("Tap a layer in the viewer or the timeline to see its own properties").font(theme::body(13.0)).color(MUTED)).wrap());
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{free_color, parse_hex_rgb};
+
+    #[test]
+    fn hex_rgb_parsing() {
+        assert_eq!(parse_hex_rgb("#1C4FFD"), Some([0x1C, 0x4F, 0xFD]));
+        assert_eq!(parse_hex_rgb("1c4ffd"), Some([0x1C, 0x4F, 0xFD]));
+        assert_eq!(parse_hex_rgb("  #f80 "), Some([0xFF, 0x88, 0x00]));
+        assert_eq!(parse_hex_rgb("000"), Some([0, 0, 0]));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("#ZZZZZZ"), None);
+    }
+
+    #[test]
+    fn free_color_renders_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut color = [0x1C, 0x4F, 0xFD];
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                free_color(ui, egui::Id::unique("test_fc"), &mut color);
+            });
+            out.textures_delta.clear();
+        }
+    }
 }

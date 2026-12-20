@@ -770,9 +770,20 @@ fn depth_x(g: vec2<f32>) -> f32 {
     let off = p.b.x * sin(6.2831853 * (r / max(p.a.w, 1.0) - p.b.y)) * (1.0 - r / p.a.z);
     return edge((c + d / r * (r + off)) * p.px.zw, 0.0);
 }
+
+// a = (offset x px, offset y px, scale, rot radians), b = (edges mode 0..2, 0, 0, 0)
+@fragment fn xform(i: V) -> @location(0) vec4<f32> {
+    let c = p.px.xy * 0.5;
+    let d = i.uv * p.px.xy - c - p.a.xy;
+    let cs = cos(-p.a.w);
+    let sn = sin(-p.a.w);
+    let inv_s = 1.0 / max(p.a.z, 0.01);
+    let src = vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs) * inv_s + c;
+    return edge(src * p.px.zw, p.b.x);
+}
 "#;
 
-const ENTRIES: [&str; 43] = [
+const ENTRIES: [&str; 44] = [
     "blur",
     "zoom",
     "sharpen",
@@ -816,6 +827,7 @@ const ENTRIES: [&str; 43] = [
     "outline",    // 40
     "shadow_make", // 41
     "shadow_combine", // 42
+    "xform",          // 43
 ];
 
 /// One pixel effect with its values at the frame's time, in target pixels.
@@ -835,6 +847,13 @@ pub enum Fx {
         center: [f32; 2],
         radius: f32,
         amount: f32,
+    },
+    /// 2D frame transform (Shake / Wiggle on adjustment layers)
+    Transform {
+        offset: [f32; 2],
+        scale: f32,
+        rot: f32,
+        edges: f32,
     },
     /// unit direction, length in target px
     DirBlur {
@@ -1845,6 +1864,10 @@ impl FxGpu {
             }
             Fx::Bulge { center, radius, amount } => {
                 self.pass(rs, enc, pool, 12, cur, cur, other, [center[0], center[1], radius, amount], [0.0; 4]);
+                other
+            }
+            Fx::Transform { offset, scale, rot, edges } => {
+                self.pass(rs, enc, pool, 43, cur, cur, other, [offset[0], offset[1], scale, rot], [edges, 0.0, 0.0, 0.0]);
                 other
             }
         }

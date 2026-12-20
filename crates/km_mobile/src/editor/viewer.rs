@@ -89,6 +89,49 @@ pub struct Pen {
     pull: Option<usize>,
 }
 
+/// Drawing a custom Mask on a layer point by point in the preview.
+#[derive(Clone, Debug)]
+pub struct MaskPen {
+    pub layer: uuid::Uuid,
+    pub mask: Option<usize>,
+    pub pull: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MaskPart {
+    Point,
+    In,
+    Out,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaskGrab {
+    mask: usize,
+    vertex: usize,
+    part: MaskPart,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PathPart {
+    Key,
+    In,
+    Out,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PathGrab {
+    key: f64,
+    part: PathPart,
+    from: Pos2,
+    p: [f64; 3],
+    i: [f64; 3],
+    o: [f64; 3],
+}
+
+const PATH_COL: Color32 = Color32::from_rgb(0xC9, 0x8B, 0xFF);
+const MASK_COL: Color32 = Color32::from_rgb(0xF5, 0xB8, 0x41);
+const NULL_COL: Color32 = Color32::from_rgb(0xFF, 0x5A, 0x5F);
+
 /// The path of a Pen layer (its first shape), where the layer stands, and the shape's fill.
 fn pen_path(project: &mut Project, id: uuid::Uuid) -> Option<(&mut km_core::path::Path, [f64; 2], &mut Option<km_core::shape::Fill>)> {
     let l = project.comp_mut().layers.iter_mut().find(|l| l.id == id)?;
@@ -227,6 +270,362 @@ fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mu
     ctx.request_repaint();
 }
 
+/// Draw a custom mask directly on the selected layer in the preview.
+fn mask_pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mut Ctx) {
+    use km_core::path::{Mask, MaskMode, Path, Vertex};
+    let Some(mut mp) = c.st.mask_pen.clone() else { return };
+    let t = c.t;
+    let Some(world) = km_core::rig::world(c.project.comp(), mp.layer, t) else {
+        c.st.mask_pen = None;
+        return;
+    };
+    let presp = ui.interact(stage, ui.scope_id().with("mask_pen"), Sense::click_and_drag());
+    let to_local = |q: Pos2| {
+        let cx = ((q.x - view.min.x) / s) as f64;
+        let cy = ((q.y - view.min.y) / s) as f64;
+        let (lx, ly) = world.to_local(cx, cy);
+        [lx, ly]
+    };
+    let to_scr = |p: [f64; 2]| {
+        let (wx, wy) = world.to_world(p[0], p[1]);
+        view.min + vec2(wx as f32, wy as f32) * s
+    };
+    let done_r = Rect::from_center_size(pos2(stage.center().x, stage.min.y + 26.0), vec2(92.0, 34.0));
+    let press = if presp.drag_started() {
+        ctx.input(|i| i.pointer.press_origin())
+    } else if presp.clicked() {
+        presp.interact_pointer_pos()
+    } else {
+        None
+    };
+    let mut end = false;
+    match press {
+        Some(q) if done_r.contains(q) => end = true,
+        Some(q) => {
+            let lp = to_local(q);
+            let pulling = presp.drag_started();
+            if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == mp.layer) {
+                match mp.mask.and_then(|mi| l.masks.get_mut(mi)) {
+                    Some(m) => {
+                        let path = m.path_mut_at(t);
+                        let close_hit = path.points.len() >= 3 && (to_scr(path.points[0].p) - q).length() < 22.0;
+                        if close_hit {
+                            path.closed = true;
+                            m.mode = MaskMode::Add;
+                            end = true;
+                        } else {
+                            path.points.push(Vertex { p: lp, i: [0.0; 2], o: [0.0; 2] });
+                            mp.pull = pulling.then_some(path.points.len() - 1);
+                        }
+                    }
+                    None => {
+                        let n = l.masks.len() + 1;
+                        let mut m = Mask::new(format!("Mask {n}"), Path { points: vec![Vertex { p: lp, i: [0.0; 2], o: [0.0; 2] }], closed: false });
+                        m.mode = MaskMode::None;
+                        l.masks.push(m);
+                        mp.mask = Some(l.masks.len() - 1);
+                        c.st.selected_mask = mp.mask;
+                        mp.pull = pulling.then_some(0);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    if let (Some(k), Some(mi)) = (mp.pull, mp.mask)
+        && presp.dragged()
+        && let Some(q) = presp.interact_pointer_pos()
+        && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == mp.layer)
+        && let Some(m) = l.masks.get_mut(mi)
+        && let Some(v) = m.path_mut_at(t).points.get_mut(k)
+    {
+        let lq = to_local(q);
+        let h = [lq[0] - v.p[0], lq[1] - v.p[1]];
+        v.o = h;
+        v.i = [-h[0], -h[1]];
+    }
+    if presp.drag_stopped() {
+        mp.pull = None;
+    }
+    let p = ui.painter().with_clip_rect(stage);
+    if let Some(mi) = mp.mask
+        && let Some(l) = c.project.comp().layers.iter().find(|l| l.id == mp.layer)
+        && let Some(m) = l.masks.get(mi)
+    {
+        let path = m.path_at(t);
+        let flat: Vec<Pos2> = path.flatten().into_iter().map(&to_scr).collect();
+        if flat.len() >= 2 {
+            p.add(Shape::line(flat, Stroke::new(1.6, MASK_COL)));
+        }
+        for (k, v) in path.points.iter().enumerate() {
+            let q = to_scr(v.p);
+            if mp.pull == Some(k) || v.o != [0.0; 2] {
+                for h in [v.i, v.o] {
+                    let hq = to_scr([v.p[0] + h[0], v.p[1] + h[1]]);
+                    p.line_segment([q, hq], Stroke::new(1.0, MASK_COL));
+                    p.circle_filled(hq, 3.5, MASK_COL);
+                }
+            }
+            let r = if k == 0 && path.points.len() >= 3 { 8.0 } else { 5.0 };
+            p.circle(q, r, if k == 0 { MASK_COL } else { Color32::WHITE }, Stroke::new(1.5, MASK_COL));
+        }
+    }
+    let hint = match mp.mask {
+        None => "Mask Pen: tap on the layer to start",
+        Some(_) => "Tap to add · drag to curve · tap first point to close & cut",
+    };
+    p.text(pos2(stage.center().x, done_r.max.y + 14.0), Align2::CENTER_TOP, hint, theme::body(12.0), TEXT);
+    p.rect_filled(done_r, 17.0, MASK_COL);
+    p.text(done_r.center(), Align2::CENTER_CENTER, "Done", theme::medium(14.0), Color32::BLACK);
+    if end {
+        if let Some(mi) = mp.mask
+            && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == mp.layer)
+            && let Some(m) = l.masks.get_mut(mi)
+        {
+            let pts_len = m.path_at(t).points.len();
+            if pts_len < 3 {
+                l.masks.remove(mi);
+                c.st.selected_mask = None;
+            } else if !m.path_at(t).closed {
+                m.path_mut_at(t).closed = true;
+                m.mode = MaskMode::Add;
+            }
+        }
+        c.st.mask_pen = None;
+    } else {
+        c.st.mask_pen = Some(mp);
+    }
+    ctx.request_repaint();
+}
+
+/// Draw and edit the selected layer's motion path (purple curve, dots per frame, draggable keys
+/// and bezier handles). Returns true when a motion path handle is actively being dragged.
+#[allow(clippy::too_many_arguments)]
+fn motion_path(p: &egui::Painter, ctx: &egui::Context, resp: &egui::Response, comp: &km_core::project::Comp, c: &mut Ctx, s: f32, to_screen: &dyn Fn(f64, f64) -> Pos2, two: bool) -> bool {
+    use km_core::motion::{self, Spatial};
+    let Some(id) = c.st.selected else {
+        c.st.path_grab = None;
+        return false;
+    };
+    let Some(layer) = comp.layers.iter().find(|l| l.id == id) else {
+        c.st.path_grab = None;
+        return false;
+    };
+    let props = layer.position_props();
+    let p3 = [&props[0], &props[1], &props[2]];
+    let times = motion::key_times(p3);
+    if times.len() < 2 {
+        c.st.path_grab = None;
+        return false;
+    }
+    let t = c.t;
+    let parent = layer.parent.and_then(|pid| km_core::rig::world(comp, pid, t));
+    let world = |pt: [f64; 3]| -> [f64; 3] {
+        match parent {
+            Some(pw) => {
+                let (x, y) = pw.to_world(pt[0], pt[1]);
+                [x, y, pt[2]]
+            }
+            None => pt,
+        }
+    };
+    let to_local_delta = |d: [f64; 3]| -> [f64; 3] {
+        match parent {
+            Some(pw) => {
+                let (x, y) = pw.delta_to_local(d[0], d[1]);
+                [x, y, d[2]]
+            }
+            None => d,
+        }
+    };
+    let spatial = &layer.transform.spatial;
+    let (t0, t1) = (times[0], *times.last().expect("2 keys"));
+    let step = 1.0 / comp.fps.max(1.0);
+    let n = (((t1 - t0) / step).ceil() as usize).clamp(1, 2000);
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|k| {
+            let w = world(motion::position(p3, spatial, t0 + (t1 - t0) * k as f64 / n as f64));
+            to_screen(w[0], w[1])
+        })
+        .collect();
+    if pts.len() >= 2 {
+        p.add(Shape::line(pts, Stroke::new(1.5, PATH_COL.gamma_multiply(0.85))));
+    }
+    let per_frame = ((t1 - t0) / step) as usize;
+    if per_frame <= 300 {
+        for k in 0..=per_frame {
+            let w = world(motion::position(p3, spatial, t0 + k as f64 * step));
+            p.circle_filled(to_screen(w[0], w[1]), 1.6, PATH_COL);
+        }
+    }
+    let here_w = world(layer.position_at(t));
+    let here = to_screen(here_w[0], here_w[1]);
+    let mut hits: Vec<(Pos2, f64, PathPart)> = Vec::new();
+    for &kt in &times {
+        let pt = motion::position(p3, &[], kt);
+        let wp = world(pt);
+        let sc = to_screen(wp[0], wp[1]);
+        if let Some(sp) = motion::at(spatial, kt) {
+            for (part, h) in [(PathPart::In, sp.i), (PathPart::Out, sp.o)] {
+                if h != [0.0; 3] {
+                    let hw = world([pt[0] + h[0], pt[1] + h[1], pt[2] + h[2]]);
+                    let hs = to_screen(hw[0], hw[1]);
+                    p.line_segment([sc, hs], Stroke::new(1.2, PATH_COL.gamma_multiply(0.7)));
+                    p.circle(hs, 5.5, theme::DEEP, Stroke::new(1.5, PATH_COL));
+                    hits.push((hs, kt, part));
+                }
+            }
+        }
+        let on_key = (kt - t).abs() < 1e-4;
+        p.rect(Rect::from_center_size(sc, vec2(9.0, 9.0)), 1.5, if on_key { PATH_COL } else { theme::DEEP }, Stroke::new(1.5, PATH_COL), egui::StrokeKind::Middle);
+        if here.distance(sc) > 16.0 {
+            hits.push((sc, kt, PathPart::Key));
+        }
+    }
+    let origin = ctx.input(|i| i.pointer.press_origin());
+    if resp.drag_started()
+        && !two
+        && c.st.handle.is_none()
+        && c.st.mask_grab.is_none()
+        && let Some(o) = origin
+        && let Some((_, kt, part)) = hits.iter().filter(|h| h.0.distance(o) < 22.0).min_by(|a, b| a.0.distance(o).total_cmp(&b.0.distance(o))).copied()
+    {
+        let sp = motion::at(spatial, kt).copied().unwrap_or(Spatial { t: kt, ..Default::default() });
+        c.st.path_grab = Some(PathGrab { key: kt, part, from: o, p: motion::position(p3, &[], kt), i: sp.i, o: sp.o });
+    }
+    if let Some(pg) = c.st.path_grab {
+        if resp.dragged()
+            && !two
+            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+        {
+            let wd = [((q.x - pg.from.x) / s) as f64, ((q.y - pg.from.y) / s) as f64, 0.0];
+            let d = to_local_delta(wd);
+            match pg.part {
+                PathPart::Key => {
+                    l.transform.x.set_key(pg.key, pg.p[0] + d[0]);
+                    l.transform.y.set_key(pg.key, pg.p[1] + d[1]);
+                }
+                PathPart::In | PathPart::Out => {
+                    let (o, i) = match pg.part {
+                        PathPart::In => {
+                            let ni = [pg.i[0] + d[0], pg.i[1] + d[1], 0.0];
+                            ([-ni[0], -ni[1], 0.0], ni)
+                        }
+                        _ => {
+                            let no = [pg.o[0] + d[0], pg.o[1] + d[1], 0.0];
+                            (no, [-no[0], -no[1], 0.0])
+                        }
+                    };
+                    let sp = &mut l.transform.spatial;
+                    match sp.iter_mut().find(|s| (s.t - pg.key).abs() < 1e-4) {
+                        Some(s) => {
+                            s.i = i;
+                            s.o = o;
+                        }
+                        None => sp.push(Spatial { t: pg.key, i, o }),
+                    }
+                }
+            }
+            *c.playing = false;
+        }
+        if resp.drag_stopped() || !ctx.input(|i| i.pointer.any_down()) {
+            c.st.path_grab = None;
+        }
+        return true;
+    }
+    false
+}
+
+/// Draw and edit the selected layer's masks in the preview (amber outlines + draggable points/handles).
+#[allow(clippy::too_many_arguments)]
+fn edit_masks(p: &egui::Painter, ctx: &egui::Context, resp: &egui::Response, comp: &km_core::project::Comp, c: &mut Ctx, view: Rect, s: f32, two: bool) -> bool {
+    let Some(id) = c.st.selected else {
+        c.st.mask_grab = None;
+        return false;
+    };
+    let Some(layer) = comp.layers.iter().find(|l| l.id == id) else {
+        c.st.mask_grab = None;
+        return false;
+    };
+    if layer.masks.is_empty() {
+        c.st.mask_grab = None;
+        return false;
+    }
+    let t = c.t;
+    let Some(world) = km_core::rig::world(comp, id, t) else {
+        c.st.mask_grab = None;
+        return false;
+    };
+    let to_scr = |pt: [f64; 2]| {
+        let (wx, wy) = world.to_world(pt[0], pt[1]);
+        view.min + vec2(wx as f32, wy as f32) * s
+    };
+    let to_local = |q: Pos2| {
+        let (cx, cy) = (((q.x - view.min.x) / s) as f64, ((q.y - view.min.y) / s) as f64);
+        let (lx, ly) = world.to_local(cx, cy);
+        [lx, ly]
+    };
+    let active_mi = c.st.selected_mask.filter(|&i| i < layer.masks.len()).unwrap_or(0);
+    let mut hits: Vec<(Pos2, usize, usize, MaskPart)> = Vec::new();
+    for (mi, m) in layer.masks.iter().enumerate() {
+        let path = m.path_at(t);
+        let flat: Vec<Pos2> = path.flatten().into_iter().map(&to_scr).collect();
+        let active = mi == active_mi;
+        if flat.len() >= 2 {
+            p.add(Shape::line(flat, Stroke::new(if active { 1.8 } else { 1.1 }, if active { MASK_COL } else { MASK_COL.gamma_multiply(0.55) })));
+        }
+        if !active {
+            continue;
+        }
+        for (vi, v) in path.points.iter().enumerate() {
+            let q = to_scr(v.p);
+            for (part, h) in [(MaskPart::In, v.i), (MaskPart::Out, v.o)] {
+                if h != [0.0; 2] {
+                    let hq = to_scr([v.p[0] + h[0], v.p[1] + h[1]]);
+                    p.line_segment([q, hq], Stroke::new(1.0, MASK_COL.gamma_multiply(0.75)));
+                    p.circle(hq, 4.5, theme::DEEP, Stroke::new(1.3, MASK_COL));
+                    hits.push((hq, mi, vi, part));
+                }
+            }
+            let held = c.st.mask_grab.is_some_and(|g| g.mask == mi && g.vertex == vi && matches!(g.part, MaskPart::Point));
+            p.circle(q, if held { 7.0 } else { 5.0 }, Color32::WHITE, Stroke::new(1.6, MASK_COL));
+            hits.push((q, mi, vi, MaskPart::Point));
+        }
+    }
+    let origin = ctx.input(|i| i.pointer.press_origin());
+    if resp.drag_started()
+        && !two
+        && c.st.handle.is_none()
+        && let Some(o) = origin
+        && let Some((_, mask, vertex, part)) = hits.iter().filter(|h| h.0.distance(o) < 22.0).min_by(|a, b| a.0.distance(o).total_cmp(&b.0.distance(o))).copied()
+    {
+        c.st.mask_grab = Some(MaskGrab { mask, vertex, part });
+    }
+    if let Some(mg) = c.st.mask_grab {
+        if resp.dragged()
+            && !two
+            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+            && let Some(m) = l.masks.get_mut(mg.mask)
+            && let Some(v) = m.path_mut_at(t).points.get_mut(mg.vertex)
+        {
+            let lp = to_local(q);
+            match mg.part {
+                MaskPart::Point => v.p = lp,
+                MaskPart::In => v.i = [lp[0] - v.p[0], lp[1] - v.p[1]],
+                MaskPart::Out => v.o = [lp[0] - v.p[0], lp[1] - v.p[1]],
+            }
+            *c.playing = false;
+        }
+        if resp.drag_stopped() || !ctx.input(|i| i.pointer.any_down()) {
+            c.st.mask_grab = None;
+        }
+        return true;
+    }
+    false
+}
+
 /// `rect` holds the picture and, at its bottom, the 36 pt viewer bar.
 pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let ctx = ui.ctx().clone();
@@ -248,15 +647,29 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let s = view.width() / comp.width as f32;
     let to_screen = |x: f64, y: f64| view.min + vec2(x as f32, y as f32) * s;
     let ppp = ctx.pixels_per_point();
-    let res = match c.st.quality {
+    let res_base = match c.st.quality {
         1 => 1.0,
         2 => 0.5,
         3 => 0.25,
         _ => (size.x * ppp / comp.width as f32).clamp(0.05, 1.0),
     };
+    // While actively scrubbing the playhead, drop resolution & pace video decodes (~18 fps) so
+    // dragging the blue playhead stays 60fps smooth instead of stalling on every 1px touch move.
+    let now_s = ctx.input(|i| i.time);
+    let (render_t, res, interactive) = if c.st.scrubbing && !*c.playing {
+        if now_s - c.st.scrub_last_render >= 0.055 || (t - c.st.scrub_t).abs() < 1e-6 {
+            c.st.scrub_t = t;
+            c.st.scrub_last_render = now_s;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(55));
+        (c.st.scrub_t, (res_base * 0.45).clamp(0.12, 0.45), true)
+    } else {
+        c.st.scrub_t = t;
+        (t, res_base, c.st.quality == 0 && touching && !*c.playing)
+    };
     let renderer_ref = match (env.renderer, env.rs) {
         (Some(r), Some(rs)) => {
-            let (tex, _) = r.render(rs, &comp, &c.project.comps, &c.project.media, t, res, c.st.quality == 0 && touching && !*c.playing);
+            let (tex, _) = r.render(rs, &comp, &c.project.comps, &c.project.media, render_t, res, interactive);
             p.image(tex, view, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             Some(&*r)
         }
@@ -304,10 +717,10 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
             c.st.vzoom = nz;
         }
     }
-    // carrying an effect: the layer under the finger takes it (it lights up)
+    // carrying an effect: check both finger position and floating card center (-46pt)
     if c.st.dnd.is_some()
-        && let Some(q) = ctx.input(|i| i.pointer.latest_pos()).filter(|q| stage.contains(*q))
-        && let Some(id) = under(c.project, q)
+        && let Some(raw) = ctx.input(|i| i.pointer.latest_pos())
+        && let Some(id) = [raw, raw + vec2(0.0, -46.0)].into_iter().filter(|q| stage.contains(*q)).find_map(|q| under(c.project, q))
         && let Some(l) = comp.layers.iter().find(|l| l.id == id)
         && let Some(cs) = layer_corners(c.project, l, t, renderer_ref, &to_screen)
     {
@@ -317,32 +730,44 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         }
     }
     let resp = ui.interact(stage, ui.scope_id().with("stage"), Sense::click_and_drag());
-    // drawing with the Pen: its own touch area on top takes taps and drags (two fingers still zoom)
+    // drawing with the Pen or Mask Pen: its own touch area on top takes taps and drags
     if c.st.pen.is_some() {
         pen(ui, &ctx, stage, view, s, c);
+    } else if c.st.mask_pen.is_some() {
+        mask_pen(ui, &ctx, stage, view, s, c);
     }
+    let two = gesture.is_some();
+    let dnd_busy = c.st.dnd.is_some();
+    // mask vertices/handles and motion path keys/handles take priority over moving the whole layer
+    let mask_busy = dnd_busy || (c.st.pen.is_none() && c.st.mask_pen.is_none() && edit_masks(&p, &ctx, &resp, &comp, c, view, s, two));
+    let path_busy = dnd_busy || (c.st.pen.is_none() && c.st.mask_pen.is_none() && !mask_busy && motion_path(&p, &ctx, &resp, &comp, c, s, &to_screen, two));
     // the box's handles: corners scale, side middles stretch, the knob above turns it
     let handles = sel_corners.map(|cs| box_handles(&cs)).unwrap_or_default();
-    if resp.double_clicked() {
+    if resp.double_clicked() && !mask_busy && !path_busy {
         c.st.vzoom = 1.0;
         c.st.vpan = egui::Vec2::ZERO;
     }
-    let two = gesture.is_some();
     // hold a layer: its menu
     if (resp.long_touched() || resp.secondary_clicked())
         && c.st.handle.is_none()
+        && !mask_busy
+        && !path_busy
         && let Some(pos) = resp.interact_pointer_pos()
         && let Some(id) = under(c.project, pos)
     {
         super::menu::open(&ctx, c, id, pos);
     }
     if resp.clicked()
+        && !mask_busy
+        && !path_busy
         && let Some(pos) = resp.interact_pointer_pos()
     {
         c.st.selected = under(c.project, pos);
     }
     // a drag that starts on a layer moves it; on empty space it moves the view
     if resp.drag_started()
+        && !mask_busy
+        && !path_busy
         && let (Some(o), Some(cs)) = (ctx.input(|i| i.pointer.press_origin()), sel_corners)
         && let Some((h, _)) = handles.iter().filter(|(_, q)| (*q - o).length() < 22.0).min_by(|a, b| (a.1 - o).length().total_cmp(&(b.1 - o).length()))
         && let Some(l) = c.st.selected.and_then(|id| comp.layers.iter().find(|l| l.id == id))
@@ -403,9 +828,9 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         if resp.drag_stopped() || !touching {
             c.st.handle = None;
         }
-    } else if resp.drag_started() {
+    } else if resp.drag_started() && !mask_busy && !path_busy {
         c.st.drag_raw = None;
-        if let Some(pos) = resp.interact_pointer_pos()
+        if let Some(pos) = ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
             && let Some(id) = under(c.project, pos)
         {
             c.st.selected = Some(id);
@@ -415,7 +840,7 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         }
     }
     let mut guides: Vec<(bool, f64)> = Vec::new();
-    if resp.dragged() && !two && c.st.handle.is_none() {
+    if resp.dragged() && !two && c.st.handle.is_none() && !mask_busy && !path_busy {
         match c.st.drag_raw {
             Some((rx, ry)) if c.st.selected.is_some() => {
                 let d = resp.drag_delta() / s;
@@ -477,6 +902,15 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         let b = to_screen(if vertical { at } else { comp.width as f64 }, if vertical { comp.height as f64 } else { at });
         p.line_segment([a, b], Stroke::new(1.0, Color32::from_rgb(0xFF, 0x4F, 0xD8)));
     }
+    // visible Null objects always show a subtle AE-style red frame + crosshair
+    for nl in comp.layers.iter().filter(|l| l.visible && l.kind == km_core::project::LayerKind::Null && t >= l.start && t < l.end) {
+        if let Some(cs) = layer_corners(c.project, nl, t, renderer_ref, &to_screen) {
+            let ctr = cs[0] + (cs[2] - cs[0]) * 0.5;
+            p.add(Shape::closed_line(cs.to_vec(), Stroke::new(1.2, NULL_COL.gamma_multiply(0.85))));
+            p.line_segment([ctr + vec2(-8.0, 0.0), ctr + vec2(8.0, 0.0)], Stroke::new(1.2, NULL_COL));
+            p.line_segment([ctr + vec2(0.0, -8.0), ctr + vec2(0.0, 8.0)], Stroke::new(1.2, NULL_COL));
+        }
+    }
     if let Some(l) = c.st.selected.and_then(|id| c.project.comp().layers.iter().find(|l| l.id == id))
         && let Some(cs) = layer_corners(c.project, l, t, renderer_ref, &to_screen)
     {
@@ -518,12 +952,12 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     }
     bp.text(pos2(bar.min.x + 12.0, y), Align2::LEFT_CENTER, if zoomed { format!("{:.0}%", s * 100.0) } else { format!("Fit {:.0}%", s * 100.0) }, theme::body(12.0), if zoomed { BRAND_TEXT } else { TEXT2 });
     bp.text(pos2(bar.min.x + 76.0, y), Align2::LEFT_CENTER, crate::timecode_long(t, comp.fps), theme::mono(12.0), BRAND_TEXT);
-    // preview resolution: tap to pick
-    let qr = Rect::from_min_max(pos2(bar.max.x - 104.0, bar.min.y + 1.0), pos2(bar.max.x - 6.0, bar.max.y - 1.0));
+    // preview resolution: tap to pick (compact 26pt height inside the 36pt bar)
+    let qr = Rect::from_min_max(pos2(bar.max.x - 94.0, bar.min.y + 5.0), pos2(bar.max.x - 8.0, bar.max.y - 5.0));
     let mut qu = ui.new_child(egui::UiBuilder::new().max_rect(qr).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let opts: Vec<String> = crate::QUALITY.iter().map(|s| s.to_string()).collect();
     let q = c.st.quality.min(opts.len() - 1);
-    if let Some(k) = ui::dropdown(&mut qu, egui::Id::unique("preview_res"), &opts[q], 96.0, &opts, Some(q)) {
+    if let Some(k) = ui::dropdown(&mut qu, egui::Id::unique("preview_res"), &opts[q], 84.0, &opts, Some(q)) {
         c.st.quality = k;
     }
 }
