@@ -1676,9 +1676,15 @@ impl Renderer {
                         (vec2(1.0, 1.0), *color)
                     } else if let Some((anim, tracking)) = fx::text_letters(&layer.effects, lt, text) {
                         // Text Animator: one quad per letter, each moved by its share of the animator
-                        let (glyphs, keep) = self.line_glyphs(rs, text, *size, scale * res, tracking as f32, layer.font.as_ref());
+                        let (glyphs, keep) = self.line_glyphs(rs, text, *size, scale * res, (tracking + layer.tracking) as f32, layer.align, layer.font.as_ref());
                         let anim = keep.into_iter().map(|i| anim[i]).collect();
                         letters = Some((glyphs, anim));
+                        (vec2(1.0, 1.0), *color)
+                    } else if layer.tracking != 0.0 || (!layer.align.is_left() && text.contains('\n')) {
+                        // letter spacing or lined-up lines: laid out letter by letter, none moved
+                        let (glyphs, _) = self.line_glyphs(rs, text, *size, scale * res, layer.tracking as f32, layer.align, layer.font.as_ref());
+                        let n = glyphs.len();
+                        letters = Some((glyphs, vec![fx::Letter { dx: 0.0, dy: 0.0, scale: 1.0, rot: 0.0, opacity: 1.0 }; n]));
                         (vec2(1.0, 1.0), *color)
                     } else {
                         let px = size * scale * res;
@@ -1997,8 +2003,10 @@ impl Renderer {
     }
 
     /// Letters of a text in lines (layer px, centered like the whole text), for the Text Animator:
-    /// each letter's quad and texture, and which char of `text` it is. `tracking` adds spacing.
-    fn line_glyphs(&mut self, rs: &egui_wgpu::RenderState, text: &str, size: f32, px_per_unit: f32, tracking: f32, font_path: Option<&PathBuf>) -> (Vec<([[f32; 2]; 4], Bind)>, Vec<usize>) {
+    /// each letter's quad and texture, and which char of `text` it is. `tracking` adds spacing;
+    /// `align` lines the lines up inside the block.
+    #[allow(clippy::too_many_arguments)]
+    fn line_glyphs(&mut self, rs: &egui_wgpu::RenderState, text: &str, size: f32, px_per_unit: f32, tracking: f32, align: km_core::project::TextAlign, font_path: Option<&PathBuf>) -> (Vec<([[f32; 2]; 4], Bind)>, Vec<usize>) {
         use ab_glyph::{Font, PxScale, ScaleFont};
         let font = self.font_for(font_path);
         let f = font.as_scaled(PxScale::from(size));
@@ -2013,7 +2021,7 @@ impl Renderer {
         let mut keep = Vec::new();
         let mut idx = 0;
         for (li, l) in lines.iter().enumerate() {
-            let mut x = 0.0;
+            let mut x = pad + (block_w - 2.0 * pad - line_w(l)) * align.share();
             for c in l.chars() {
                 let adv = f.h_advance(f.glyph_id(c));
                 if !c.is_whitespace() {
@@ -2434,7 +2442,8 @@ pub fn layer_box(layer: &Layer, renderer: Option<&Renderer>, media: &[Media]) ->
                 .unwrap_or_else(|| r.font.clone());
             let f = face.as_scaled(PxScale::from(*size));
             let lines: Vec<&str> = text.split('\n').collect();
-            let w = lines.iter().map(|l| l.chars().map(|c| f.h_advance(f.glyph_id(c))).sum::<f32>()).fold(1.0f32, f32::max);
+            let track = layer.tracking as f32;
+            let w = lines.iter().map(|l| l.chars().map(|c| f.h_advance(f.glyph_id(c))).sum::<f32>() + track * l.chars().count().saturating_sub(1) as f32).fold(1.0f32, f32::max);
             vec2(w + 4.0, (f.ascent() - f.descent() + f.line_gap()) * lines.len() as f32 + 4.0)
         }
         LayerKind::Null => vec2(100.0, 100.0),

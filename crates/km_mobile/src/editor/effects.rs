@@ -143,6 +143,9 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 c.st.flip(&key);
             }
             *c.out = Out::Toast(format!("{} added to {}", k.name(), l.name));
+            if !c.st.expanded.contains(&l.id) {
+                c.st.expanded.push(l.id);
+            }
             super::open_panel(c.st, Panel::Properties);
         }
         (Some(l), None, Some(k)) => {

@@ -13,7 +13,7 @@ mod timeline;
 mod viewer;
 
 use crate::ui::{self, Icon, R, TOUCH};
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use km_core::project::{Layer, LayerKind, Project};
 use km_engine::render::Renderer;
 use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
@@ -88,6 +88,17 @@ pub struct EditState {
     expanded: Vec<Uuid>,
     /// a keyframe or layer being dragged in the timeline
     grab: Option<timeline::Grab>,
+    work_grab: Option<timeline::WorkGrab>,
+    /// the Shape tool's strip of shapes is open (its middle on screen), and the Pen while drawing
+    shape_menu: Option<f32>,
+    /// the keyframe tapped in the timeline (its eases and copy / paste show over it), and the
+    /// copied keys: (row name, prop of the row, key)
+    key_pick: Option<timeline::KeyPick>,
+    key_clip: Vec<(String, usize, km_core::anim::Key)>,
+    pub(crate) pen: Option<viewer::Pen>,
+    /// hold on a layer: Move or Open; a layer being moved in the stack
+    choice: Option<timeline::Choice>,
+    lift: Option<timeline::Lift>,
     /// snapping: layers to the comp's middle and edges in the viewer, times to the playhead
     pub snap: bool,
     /// viewer zoom (1 = fit) and pan in points, and the unsnapped spot of a layer being dragged
@@ -97,6 +108,8 @@ pub struct EditState {
     /// a handle of the picked layer's box being dragged; who two fingers move (true = the layer)
     handle: Option<viewer::HandleGrab>,
     pinch_layer: Option<bool>,
+    /// preview resolution (index into QUALITY), kept in the app
+    pub quality: usize,
     /// a layer's long-press menu
     menu: Option<menu::LayerMenu>,
     /// an effect or preset being carried to a layer, and the layer under the finger this frame
@@ -142,12 +155,20 @@ impl Default for EditState {
             drag_axis: None,
             expanded: Vec::new(),
             grab: None,
+            work_grab: None,
+            shape_menu: None,
+            key_pick: None,
+            key_clip: Vec::new(),
+            pen: None,
+            choice: None,
+            lift: None,
             snap: true,
             vzoom: 1.0,
             vpan: egui::Vec2::ZERO,
             drag_raw: None,
             handle: None,
             pinch_layer: None,
+            quality: 0,
             menu: None,
             dnd: None,
             sel_pop: None,
@@ -191,7 +212,6 @@ impl EditState {
 pub struct Env<'a> {
     pub renderer: Option<&'a mut Renderer>,
     pub rs: Option<&'a eframe::egui_wgpu::RenderState>,
-    pub quality: usize,
     pub desktop: bool,
 }
 
@@ -253,13 +273,22 @@ pub fn show(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, 
     out
 }
 
-fn undo(project: &mut Project, st: &mut EditState) {
+/// Keep `project` as an undo step before a change made outside the editor (the AI tools).
+pub(crate) fn remember(st: &mut EditState, project: &Project) {
+    st.undo.push(project.clone());
+    if st.undo.len() > 200 {
+        st.undo.remove(0);
+    }
+    st.redo.clear();
+}
+
+pub(crate) fn undo(project: &mut Project, st: &mut EditState) {
     if let Some(prev) = st.undo.pop() {
         st.redo.push(std::mem::replace(project, prev));
     }
 }
 
-fn redo(project: &mut Project, st: &mut EditState) {
+pub(crate) fn redo(project: &mut Project, st: &mut EditState) {
     if let Some(next) = st.redo.pop() {
         st.undo.push(std::mem::replace(project, next));
     }
@@ -300,6 +329,112 @@ fn top_bar(ui: &mut Ui, r: Rect, project: &mut Project, st: &mut EditState, out:
     }
 }
 
+const SHAPES: [&str; 6] = ["Rectangle", "Rounded", "Ellipse", "Star", "Polygon", "Pen"];
+
+/// A small drawing of shape `k` of SHAPES.
+fn shape_glyph(p: &egui::Painter, r: Rect, k: usize, col: Color32) {
+    let st = Stroke::new(1.7, col);
+    let c = r.center();
+    let ring = |n: usize, outer: f32, inner: f32| -> Vec<Pos2> {
+        (0..n * 2)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::PI / n as f32 - std::f32::consts::FRAC_PI_2;
+                let rad = if i % 2 == 0 { outer } else { inner };
+                c + vec2(a.cos(), a.sin()) * rad
+            })
+            .collect()
+    };
+    match k {
+        0 => {
+            p.rect_stroke(r.shrink(2.0), 0.0, st, egui::StrokeKind::Middle);
+        }
+        1 => {
+            p.rect_stroke(r.shrink(2.0), 5.0, st, egui::StrokeKind::Middle);
+        }
+        2 => {
+            p.circle_stroke(c, r.width() / 2.0 - 2.0, st);
+        }
+        3 => {
+            p.add(Shape::closed_line(ring(5, r.width() / 2.0, r.width() / 4.6), st));
+        }
+        4 => {
+            p.add(Shape::closed_line(ring(3, r.width() / 2.0 - 1.0, r.width() / 2.0 - 1.0), st));
+        }
+        _ => {
+            // a curve and its two points
+            let (a, b) = (r.left_bottom() + vec2(2.0, -3.0), r.right_top() + vec2(-2.0, 3.0));
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke([a, pos2(a.x, b.y), pos2(b.x, a.y), b], false, Color32::TRANSPARENT, st));
+            p.circle_filled(a, 2.5, col);
+            p.circle_filled(b, 2.5, col);
+        }
+    }
+}
+
+/// The Shape tool's strip over the tools row: pick one to add it, or the Pen to draw.
+fn shape_strip(ui: &mut Ui, tools: Rect, cell: Option<Rect>, c: &mut Ctx) {
+    let Some(ax) = c.st.shape_menu else { return };
+    let ctx = ui.ctx().clone();
+    let k_open = crate::motion::spring(&ctx, egui::Id::unique("shape_strip_k"), 1.0, crate::motion::POP);
+    let bw = 60.0;
+    let size = vec2(bw * SHAPES.len() as f32 + 12.0, 66.0);
+    let x0 = (ax - size.x / 2.0).clamp(tools.min.x + 6.0, tools.max.x - size.x - 6.0);
+    let strip = Rect::from_min_size(pos2(x0, tools.min.y - size.y - 8.0), size);
+    let mut pick = None;
+    egui::Area::new(egui::Id::unique("shape_strip")).order(egui::Order::Foreground).fixed_pos(strip.min).show(&ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+        let r = theme::scaled(r, 0.9 + 0.1 * k_open);
+        let p = ui.painter();
+        p.rect_filled(r.translate(vec2(0.0, 4.0)), 14.0, Color32::from_black_alpha(80));
+        p.rect(r, 14.0, theme::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        for (k, name) in SHAPES.iter().enumerate() {
+            let cr = Rect::from_min_size(pos2(r.min.x + 6.0 + bw * k as f32, r.min.y), vec2(bw, r.height()));
+            let resp = ui.interact(cr, ui.scope_id().with(("shape", k)), Sense::click());
+            let col = if resp.is_pointer_button_down_on() { BRAND_TEXT } else { TEXT2 };
+            shape_glyph(ui.painter(), Rect::from_center_size(pos2(cr.center().x, cr.min.y + 24.0), vec2(20.0, 20.0)), k, col);
+            ui.painter().text(pos2(cr.center().x, cr.min.y + 50.0), Align2::CENTER_CENTER, *name, theme::body(11.0), col);
+            if resp.clicked() {
+                pick = Some(k);
+            }
+        }
+    });
+    // a tap anywhere else closes it
+    if pick.is_none()
+        && ctx.input(|i| i.pointer.any_pressed())
+        && let Some(q) = ctx.input(|i| i.pointer.interact_pos())
+        && !strip.contains(q)
+        && !cell.is_some_and(|cr| cr.contains(q))
+    {
+        c.st.shape_menu = None;
+    }
+    let Some(k) = pick else { return };
+    c.st.shape_menu = None;
+    if k == 5 {
+        c.st.pen = Some(viewer::Pen::default());
+        c.st.selected = None;
+        return;
+    }
+    use km_core::shape::{Geom, Item, Vector};
+    let cp = c.project.comp_mut();
+    let side = cp.width.min(cp.height) as f64 * 0.4;
+    let geom = match k {
+        0 | 1 => {
+            let mut g = Item::rect(side, side);
+            if let (1, Geom::Rect { round, .. }) = (k, &mut g) {
+                round.v = side * 0.18;
+            }
+            g
+        }
+        2 => Item::ellipse(side, side),
+        3 => Item::star(side / 2.0),
+        _ => Item::polygon(side / 2.0),
+    };
+    let n = cp.layers.iter().filter(|l| matches!(l.kind, LayerKind::Vector(_))).count() + 1;
+    let item = Item::new(geom, [0x1C, 0x4F, 0xFD]);
+    let name = format!("{} {n}", item.geom.label());
+    c.st.selected = Some(cp.add_layer(LayerKind::Vector(Vector { items: vec![item], ..Default::default() }), &name));
+    open_panel(c.st, Panel::Properties);
+}
+
 /// Height of the tools row (icon over its name).
 pub const TOOLS_H: f32 = 58.0;
 
@@ -326,6 +461,7 @@ fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(r));
     tu.set_clip_rect(r.intersect(ui.clip_rect()));
     let mut hit = None;
+    let mut shape_cell = None;
     egui::ScrollArea::horizontal().id_salt("tools").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut tu, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.horizontal(|ui| {
@@ -348,9 +484,13 @@ fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 if resp.clicked() && *ok {
                     hit = Some(k);
                 }
+                if k == 2 {
+                    shape_cell = Some(cell);
+                }
             }
         });
     });
+    shape_strip(ui, r, shape_cell, c);
     let Some(k) = hit else { return };
     let t = c.t;
     let cp = c.project.comp_mut();
@@ -361,11 +501,7 @@ fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             c.st.selected = Some(cp.add_layer(LayerKind::Text { text: "Text".into(), size, color: [255, 255, 255] }, "Text"));
             open_panel(c.st, Panel::Properties);
         }
-        2 => {
-            let side = (cp.width.min(cp.height) as f32 * 0.4) as u32;
-            let n = cp.layers.iter().filter(|l| l.name.starts_with("Shape")).count() + 1;
-            c.st.selected = Some(cp.add_layer(LayerKind::Solid { color: [0x1C, 0x4F, 0xFD], width: side, height: side }, &format!("Shape {n}")));
-        }
+        2 => c.st.shape_menu = if c.st.shape_menu.is_some() { None } else { shape_cell.map(|r| r.center().x) },
         3 => *c.out = Out::AddMedia,
         4 => match sel.and_then(|id| cp.split_layer(id, t)) {
             Some(nid) => c.st.selected = Some(nid),
@@ -411,8 +547,12 @@ pub struct Drag {
 
 /// Held still on it for a moment (touch or mouse): the start of a drag-out.
 pub fn held(ui: &Ui, resp: &egui::Response) -> bool {
-    resp.is_pointer_button_down_on()
-        && ui.ctx().input(|i| {
+    if !resp.is_pointer_button_down_on() {
+        return false;
+    }
+    // a still finger sends no events, so nothing would redraw to notice the time has passed
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+    ui.ctx().input(|i| {
             let long = i.pointer.press_start_time().is_some_and(|s| i.time - s > 0.32);
             let still = match (i.pointer.press_origin(), i.pointer.interact_pos()) {
                 (Some(o), Some(q)) => (q - o).length() < 8.0,
@@ -460,13 +600,14 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
             Some((_, n)) => format!("{} → {}", d.label, n),
             None => d.label.clone(),
         };
-        let g = p.layout_no_wrap(label, theme::medium(14.0), TEXT);
-        let size = vec2(g.size().x + 54.0, 44.0) * (0.9 + 0.12 * lift) * (1.0 - grow * 0.25);
-        let card = Rect::from_center_size(at + vec2(0.0, -46.0), size);
-        p.rect_filled(card.translate(vec2(0.0, 8.0)).expand(3.0), 14.0, Color32::from_black_alpha(90));
-        p.rect(card, 12.0, if target.is_some() { BRAND } else { theme::RAISED2 }, Stroke::new(1.0, if target.is_some() { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
-        ui::icon(p, Rect::from_center_size(pos2(card.min.x + 22.0, card.center().y), vec2(18.0, 18.0)), Icon::Sparkle, TEXT);
-        p.galley(pos2(card.min.x + 40.0, card.center().y - g.size().y / 2.0), g, TEXT);
+        // everything on the card scales with it, text too (it used to stay big and spill out)
+        let k = ((0.9 + 0.12 * lift) * (1.0 - grow * 0.25)).max(0.3);
+        let g = p.layout_no_wrap(label, theme::medium(14.0 * k), TEXT);
+        let card = Rect::from_center_size(at + vec2(0.0, -46.0), vec2(g.size().x + 54.0 * k, 44.0 * k));
+        p.rect_filled(card.translate(vec2(0.0, 8.0)).expand(3.0), 14.0 * k, Color32::from_black_alpha(90));
+        p.rect(card, 12.0 * k, if target.is_some() { BRAND } else { theme::RAISED2 }, Stroke::new(1.0, if target.is_some() { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+        ui::icon(p, Rect::from_center_size(pos2(card.min.x + 22.0 * k, card.center().y), vec2(18.0, 18.0) * k), Icon::Sparkle, TEXT);
+        p.galley(pos2(card.min.x + 40.0 * k, card.center().y - g.size().y / 2.0), g, TEXT);
     });
     ctx.request_repaint();
     if down {
@@ -474,6 +615,7 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
     }
     // let go
     let t = c.t;
+    let mut landed = false;
     if let Some((id, name)) = target
         && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
     {
@@ -485,6 +627,10 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
                     c.st.flip(&key);
                 }
                 *c.out = Out::Toast(format!("{} added to {name}", k.name()));
+                landed = true;
+                if !c.st.expanded.contains(&id) {
+                    c.st.expanded.push(id);
+                }
             }
             DragItem::Preset(k) => {
                 effects::apply_preset(l, k, t);
@@ -497,6 +643,10 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
     if let Some(r) = d.restore {
         c.st.panels = r;
         c.st.active = c.st.active.min(c.st.panels.len() - 1);
+    }
+    // an effect landed: show its controls (defaults can be too gentle to see on a small preview)
+    if landed {
+        open_panel(c.st, Panel::Properties);
     }
     c.st.dnd = None;
 }

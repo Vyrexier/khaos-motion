@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 km_core = { path = "../km_core" }
 km_engine = { path = "../km_engine" }
 egui = "0.38"
-image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico", "gif"] }
 log = "0.4"
 uuid = "1"
 serde_json = "1"
@@ -53,6 +53,10 @@ name = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_EXTERNAL_STORAGE"
 max_sdk_version = 32
+
+# AI tools (MCP): the port the PC reaches over USB (adb forward) or Wi-Fi
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
 
 [package.metadata.android.application]
 label = "Khaos Motion"

@@ -1344,33 +1344,9 @@ fn layer_switches(ui: &mut egui::Ui, layer: &mut Layer, matte_sources: &[(Uuid, 
 /// Move the selected layers into a new comp and put one comp layer in their place (AE Pre-compose).
 pub fn precompose(doc: &mut Doc) {
     let ids = doc.selection();
-    if ids.is_empty() {
-        return;
+    if let Some(new) = doc.project.precompose(&ids) {
+        doc.select_only(Some(new));
     }
-    let outer = doc.project.comp().clone();
-    let n = doc.project.comps.len();
-    let mut inner = km_core::project::Comp::new(&format!("{} Comp {n}", ids.len().max(1)), outer.width, outer.height, outer.fps, outer.duration);
-    inner.background = outer.background;
-    // keep their stack order; links to layers left outside are dropped
-    inner.layers = outer.layers.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
-    for l in inner.layers.iter_mut() {
-        if l.parent.is_some_and(|p| !ids.contains(&p)) {
-            l.parent = None;
-        }
-    }
-    let top = outer.layers.iter().position(|l| ids.contains(&l.id)).unwrap_or(0);
-    let inner_id = inner.id;
-    let name = inner.name.clone();
-    doc.project.comps.push(inner);
-    let c = doc.project.comp_mut();
-    c.layers.retain(|l| !ids.contains(&l.id));
-    let new = c.add_layer(LayerKind::Comp { comp: inner_id }, &name);
-    // in the place of the topmost moved layer
-    if let Some(i) = c.layers.iter().position(|l| l.id == new) {
-        let l = c.layers.remove(i);
-        c.layers.insert(top.min(c.layers.len()), l);
-    }
-    doc.select_only(Some(new));
 }
 
 /// A camera layer on top (3D layers are seen through it).
@@ -1670,21 +1646,9 @@ fn effect_header(ui: &mut egui::Ui, layer: &mut Layer, e: usize, t: f64) {
     // Text Animator presets: values plus Start keyed 0 → 100 % from the playhead
     if kind == km_core::fx::EffectKind::TextAnimator {
         ui.menu_button(RichText::new("Preset").font(theme::body(11.0)).color(widgets::hot_color()), |ui| {
-            for (name, vals, secs) in km_core::fx::TEXT_PRESETS {
+            for (k, (name, _, _)) in km_core::fx::TEXT_PRESETS.iter().enumerate() {
                 if ui.button(*name).clicked() {
-                    let mut fresh = km_core::fx::Effect::new(kind);
-                    for &(i, v) in *vals {
-                        fresh.params[km_core::fx::slots(kind, i).start] = Prop::new(v);
-                    }
-                    if *secs > 0.0 {
-                        let start = &mut fresh.params[0];
-                        start.set_key(t, 0.0);
-                        start.set_key(t + secs, 100.0);
-                        for k in start.keys.iter_mut() {
-                            km_core::anim::Ease::Easy.apply(k);
-                        }
-                    }
-                    layer.effects[e].params = fresh.params;
+                    layer.effects[e].params = km_core::fx::text_preset(k, t).params;
                     ui.close();
                 }
             }
@@ -3064,7 +3028,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
         }
     });
     ui.add_space(8.0);
-    let font = &mut layer.font;
+    let (font, align, tracking) = (&mut layer.font, &mut layer.align, &mut layer.tracking);
     match &mut layer.kind {
         LayerKind::Vector(v) => crate::shapes_ui::panel(ui, v, &mut layer.masks, id, t),
         LayerKind::Particles(ps) => crate::shapes_ui::particles_panel(ui, ps, id, t),
@@ -3085,6 +3049,17 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
                 ui.add_space(12.0);
                 ui.label(RichText::new("Fill").font(theme::body(12.0)).color(TEXT2));
                 widgets::color_button(ui, ("layer_color", id), color);
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Align").font(theme::body(12.0)).color(TEXT2));
+                for a in km_core::project::TextAlign::ALL {
+                    if ui.selectable_label(*align == a, RichText::new(format!("{a:?}")).font(theme::body(11.0))).clicked() {
+                        *align = a;
+                    }
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("Spacing").font(theme::body(12.0)).color(TEXT2));
+                hot_value(ui, ("tracking", id), tracking, 0.2, 1, " px");
             });
         }
         LayerKind::Solid { color, width, height } => {

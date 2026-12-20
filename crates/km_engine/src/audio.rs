@@ -19,8 +19,20 @@ pub struct Decoded {
     pub peaks: Arc<Vec<f32>>,
 }
 
-/// Decode any file's sound track to 48 kHz stereo float with FFmpeg.
+/// Decode any file's sound track to 48 kHz stereo float (FFmpeg; on Android the phone's decoder).
 pub fn decode(path: &Path) -> Result<Decoded, String> {
+    let samples = decode_samples(path)?;
+    let peaks = samples.chunks(PEAK_FRAMES * 2).map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+    Ok(Decoded { samples: Arc::new(samples), peaks: Arc::new(peaks) })
+}
+
+#[cfg(target_os = "android")]
+fn decode_samples(path: &Path) -> Result<Vec<f32>, String> {
+    crate::media_android::decode_audio(path, RATE)
+}
+
+#[cfg(not(target_os = "android"))]
+fn decode_samples(path: &Path) -> Result<Vec<f32>, String> {
     let mut cmd = crate::media::tool_cmd("ffmpeg").ok_or("FFmpeg not found")?;
     let out = cmd
         .args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -31,9 +43,28 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
     if !out.status.success() && out.stdout.is_empty() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
-    let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    let peaks = samples.chunks(PEAK_FRAMES * 2).map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
-    Ok(Decoded { samples: Arc::new(samples), peaks: Arc::new(peaks) })
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+/// Interleaved stereo from rate `from` to rate `to` (straight lines between samples).
+pub fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
+    let n = src.len() / 2;
+    if from == to || from == 0 || n < 2 {
+        return src.to_vec();
+    }
+    let out_n = (n as u64 * to as u64 / from as u64) as usize;
+    let step = from as f64 / to as f64;
+    let mut out = Vec::with_capacity(out_n * 2);
+    for i in 0..out_n {
+        let pos = i as f64 * step;
+        let (i0, k) = (pos as usize, pos.fract() as f32);
+        let i1 = (i0 + 1).min(n - 1);
+        for ch in 0..2 {
+            let (a, b) = (src[i0 * 2 + ch], src[i1 * 2 + ch]);
+            out.push(a + (b - a) * k);
+        }
+    }
+    out
 }
 
 /// One sound on the timeline: `samples` start playing at comp time `start`, cut at `end`.
@@ -392,6 +423,17 @@ fn open_stream(live: Arc<Mutex<Live>>, monitor: Arc<Mutex<VecDeque<f32>>>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resamples_44k_to_48k() {
+        // 1 s of a ramp at 44.1 kHz, left rising, right falling
+        let src: Vec<f32> = (0..44_100).flat_map(|f| [f as f32 / 44_100.0, 1.0 - f as f32 / 44_100.0]).collect();
+        let out = resample(&src, 44_100, RATE);
+        assert_eq!(out.len(), RATE as usize * 2);
+        let mid = (RATE as usize / 2) * 2;
+        assert!((out[mid] - 0.5).abs() < 1e-3 && (out[mid + 1] - 0.5).abs() < 1e-3, "{} {}", out[mid], out[mid + 1]);
+        assert_eq!(resample(&src, RATE, RATE).len(), src.len());
+    }
 
     #[test]
     fn mixes_clips_in_time() {

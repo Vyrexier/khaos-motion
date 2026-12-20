@@ -79,6 +79,154 @@ pub struct HandleGrab {
     r0: f64,
 }
 
+/// The Pen: drawing a path point by point on the preview. Tap to add a point, drag right away to
+/// pull its curve handles, tap the first point to close it (it fills), Done to keep it open.
+#[derive(Clone, Debug, Default)]
+pub struct Pen {
+    /// the path's layer, once the first point is down
+    layer: Option<uuid::Uuid>,
+    /// the point whose handles the finger is pulling
+    pull: Option<usize>,
+}
+
+/// The path of a Pen layer (its first shape), where the layer stands, and the shape's fill.
+fn pen_path(project: &mut Project, id: uuid::Uuid) -> Option<(&mut km_core::path::Path, [f64; 2], &mut Option<km_core::shape::Fill>)> {
+    let l = project.comp_mut().layers.iter_mut().find(|l| l.id == id)?;
+    let at = [l.transform.x.v, l.transform.y.v];
+    let km_core::project::LayerKind::Vector(v) = &mut l.kind else { return None };
+    let km_core::shape::Item { geom, fill, .. } = v.items.first_mut()?;
+    let km_core::shape::Geom::Path { path } = geom else { return None };
+    Some((path, at, fill))
+}
+
+/// Stand a drawn shape's layer in the middle of its path (the box and turning go around the
+/// shape, not around the first point), keeping the drawing where it is.
+fn recenter(project: &mut Project, id: uuid::Uuid) {
+    let Some(l) = project.comp_mut().layers.iter_mut().find(|l| l.id == id) else { return };
+    let km_core::project::LayerKind::Vector(v) = &mut l.kind else { return };
+    let Some((lo, hi)) = km_core::shape::bounds(v, 0.0) else { return };
+    let m = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    if let Some(km_core::shape::Item { geom: km_core::shape::Geom::Path { path }, .. }) = v.items.first_mut() {
+        for pt in &mut path.points {
+            pt.p = [pt.p[0] - m[0], pt.p[1] - m[1]];
+        }
+    }
+    l.transform.x.v += m[0];
+    l.transform.y.v += m[1];
+}
+
+fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mut Ctx) {
+    use km_core::path::{Path, Vertex};
+    let presp = ui.interact(stage, ui.scope_id().with("pen"), Sense::click_and_drag());
+    let to_comp = |q: Pos2| [((q.x - view.min.x) / s) as f64, ((q.y - view.min.y) / s) as f64];
+    let to_scr = |p: [f64; 2]| view.min + vec2(p[0] as f32, p[1] as f32) * s;
+    let mut pen = c.st.pen.clone().unwrap_or_default();
+    let done_r = Rect::from_center_size(pos2(stage.center().x, stage.min.y + 26.0), vec2(92.0, 34.0));
+    let press = if presp.drag_started() {
+        ctx.input(|i| i.pointer.press_origin())
+    } else if presp.clicked() {
+        presp.interact_pointer_pos()
+    } else {
+        None
+    };
+    let mut end = false;
+    match press {
+        Some(q) if done_r.contains(q) => end = true,
+        Some(q) => {
+            let cp = to_comp(q);
+            let pulling = presp.drag_started();
+            match pen.layer {
+                Some(id) if pen_path(c.project, id).is_some() => {
+                    if let Some((path, at, fill)) = pen_path(c.project, id) {
+                        let first = path.points[0].p;
+                        if path.points.len() >= 3 && (to_scr([first[0] + at[0], first[1] + at[1]]) - q).length() < 20.0 {
+                            path.closed = true;
+                            *fill = Some(km_core::shape::Fill { color: [0x1C, 0x4F, 0xFD], opacity: km_core::anim::Prop::new(100.0) });
+                            end = true;
+                        } else {
+                            path.points.push(Vertex { p: [cp[0] - at[0], cp[1] - at[1]], i: [0.0; 2], o: [0.0; 2] });
+                            pen.pull = pulling.then_some(path.points.len() - 1);
+                        }
+                    }
+                }
+                _ => {
+                    // the first point: a new shape layer standing on it, the path drawn around it
+                    let mut item = km_core::shape::Item::new(km_core::shape::Geom::Path { path: Path { points: vec![Vertex { p: [0.0; 2], i: [0.0; 2], o: [0.0; 2] }], closed: false } }, [0x1C, 0x4F, 0xFD]);
+                    item.fill = None;
+                    item.stroke = Some(km_core::shape::Stroke { color: [0x1C, 0x4F, 0xFD], width: km_core::anim::Prop::new(8.0), opacity: km_core::anim::Prop::new(100.0), cap: km_core::shape::Cap::Round, join: km_core::shape::Join::Round });
+                    let comp = c.project.comp_mut();
+                    let n = comp.layers.iter().filter(|l| matches!(l.kind, km_core::project::LayerKind::Vector(_))).count() + 1;
+                    let id = comp.add_layer(km_core::project::LayerKind::Vector(km_core::shape::Vector { items: vec![item], ..Default::default() }), &format!("Path {n}"));
+                    if let Some(l) = comp.layers.iter_mut().find(|l| l.id == id) {
+                        l.transform.x = km_core::anim::Prop::new(cp[0]);
+                        l.transform.y = km_core::anim::Prop::new(cp[1]);
+                    }
+                    pen.layer = Some(id);
+                    pen.pull = pulling.then_some(0);
+                }
+            }
+        }
+        None => {}
+    }
+    // pulling the new point's handles: out where the finger is, in the opposite way (smooth)
+    if let (Some(k), Some(id)) = (pen.pull, pen.layer)
+        && presp.dragged()
+        && let Some(q) = presp.interact_pointer_pos()
+        && let Some((path, at, _)) = pen_path(c.project, id)
+        && let Some(v) = path.points.get_mut(k)
+    {
+        let cq = to_comp(q);
+        let h = [cq[0] - at[0] - v.p[0], cq[1] - at[1] - v.p[1]];
+        v.o = h;
+        v.i = [-h[0], -h[1]];
+    }
+    if presp.drag_stopped() {
+        pen.pull = None;
+    }
+    // draw the points over the picture
+    let p = ui.painter().with_clip_rect(stage);
+    if let Some(id) = pen.layer
+        && let Some((path, at, _)) = pen_path(c.project, id)
+    {
+        for (k, v) in path.points.iter().enumerate() {
+            let q = to_scr([v.p[0] + at[0], v.p[1] + at[1]]);
+            if pen.pull == Some(k) || v.o != [0.0; 2] {
+                for h in [v.i, v.o] {
+                    let hq = to_scr([v.p[0] + h[0] + at[0], v.p[1] + h[1] + at[1]]);
+                    p.line_segment([q, hq], Stroke::new(1.0, BRAND_LINE));
+                    p.circle_filled(hq, 3.5, BRAND_LINE);
+                }
+            }
+            // the first point is where tapping closes the shape
+            let r = if k == 0 && path.points.len() >= 3 { 8.0 } else { 5.0 };
+            p.circle(q, r, if k == 0 { BRAND } else { Color32::WHITE }, Stroke::new(1.5, BRAND));
+        }
+    }
+    let hint = match pen.layer {
+        None => "Tap to place the first point",
+        Some(_) => "Tap to add · drag to curve · tap the first point to close",
+    };
+    p.text(pos2(stage.center().x, done_r.max.y + 14.0), Align2::CENTER_TOP, hint, theme::body(12.0), TEXT);
+    p.rect_filled(done_r, 17.0, BRAND);
+    p.text(done_r.center(), Align2::CENTER_CENTER, "Done", theme::medium(14.0), Color32::WHITE);
+    if end {
+        // a path of one point is no shape: take it away again
+        if let Some(id) = pen.layer {
+            let short = pen_path(c.project, id).is_some_and(|(path, _, _)| path.points.len() < 2);
+            if short {
+                c.project.comp_mut().layers.retain(|l| l.id != id);
+            } else {
+                recenter(c.project, id);
+                c.st.selected = Some(id);
+            }
+        }
+        c.st.pen = None;
+    } else {
+        c.st.pen = Some(pen);
+    }
+    ctx.request_repaint();
+}
+
 /// `rect` holds the picture and, at its bottom, the 36 pt viewer bar.
 pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let ctx = ui.ctx().clone();
@@ -100,14 +248,15 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let s = view.width() / comp.width as f32;
     let to_screen = |x: f64, y: f64| view.min + vec2(x as f32, y as f32) * s;
     let ppp = ctx.pixels_per_point();
-    let res = match env.quality {
+    let res = match c.st.quality {
         1 => 1.0,
         2 => 0.5,
+        3 => 0.25,
         _ => (size.x * ppp / comp.width as f32).clamp(0.05, 1.0),
     };
     let renderer_ref = match (env.renderer, env.rs) {
         (Some(r), Some(rs)) => {
-            let (tex, _) = r.render(rs, &comp, &c.project.comps, &c.project.media, t, res, env.quality == 0 && touching && !*c.playing);
+            let (tex, _) = r.render(rs, &comp, &c.project.comps, &c.project.media, t, res, c.st.quality == 0 && touching && !*c.playing);
             p.image(tex, view, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             Some(&*r)
         }
@@ -168,6 +317,10 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         }
     }
     let resp = ui.interact(stage, ui.scope_id().with("stage"), Sense::click_and_drag());
+    // drawing with the Pen: its own touch area on top takes taps and drags (two fingers still zoom)
+    if c.st.pen.is_some() {
+        pen(ui, &ctx, stage, view, s, c);
+    }
     // the box's handles: corners scale, side middles stretch, the knob above turns it
     let handles = sel_corners.map(|cs| box_handles(&cs)).unwrap_or_default();
     if resp.double_clicked() {
@@ -365,5 +518,12 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     }
     bp.text(pos2(bar.min.x + 12.0, y), Align2::LEFT_CENTER, if zoomed { format!("{:.0}%", s * 100.0) } else { format!("Fit {:.0}%", s * 100.0) }, theme::body(12.0), if zoomed { BRAND_TEXT } else { TEXT2 });
     bp.text(pos2(bar.min.x + 76.0, y), Align2::LEFT_CENTER, crate::timecode_long(t, comp.fps), theme::mono(12.0), BRAND_TEXT);
-    bp.text(pos2(bar.max.x - 12.0, y), Align2::RIGHT_CENTER, crate::QUALITY[env.quality.min(2)], theme::body(12.0), TEXT2);
+    // preview resolution: tap to pick
+    let qr = Rect::from_min_max(pos2(bar.max.x - 104.0, bar.min.y + 1.0), pos2(bar.max.x - 6.0, bar.max.y - 1.0));
+    let mut qu = ui.new_child(egui::UiBuilder::new().max_rect(qr).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let opts: Vec<String> = crate::QUALITY.iter().map(|s| s.to_string()).collect();
+    let q = c.st.quality.min(opts.len() - 1);
+    if let Some(k) = ui::dropdown(&mut qu, egui::Id::unique("preview_res"), &opts[q], 96.0, &opts, Some(q)) {
+        c.st.quality = k;
+    }
 }

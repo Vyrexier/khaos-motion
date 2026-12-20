@@ -8,6 +8,7 @@ pub mod expr;
 pub mod file;
 pub mod fx;
 pub mod mcp;
+pub mod mcp_edit;
 pub mod memory;
 pub mod mesh;
 pub mod motion;

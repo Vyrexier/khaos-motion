@@ -625,10 +625,10 @@ pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &
 }
 
 /// The small turning arrow drawn in the rotate knob.
-/// An open circle going clockwise (from the upper right, round, to the top), its head at the top
+/// An open circle going clockwise (from the right, round, to the top), its head at the top
 /// pointing the way it turns.
 pub fn icon_turn(p: &egui::Painter, c: Pos2, color: Color32) {
-    let (a0, a1, r) = (-0.5f32, std::f32::consts::PI * 1.5, 4.2);
+    let (a0, a1, r) = (0.35f32, std::f32::consts::PI * 1.5, 4.2);
     let pts: Vec<Pos2> = (0..=12).map(|i| {
         let a = a0 + (a1 - a0) * i as f32 / 12.0;
         c + vec2(a.cos(), a.sin()) * r

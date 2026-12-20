@@ -28,6 +28,8 @@ fn dirs() -> Vec<PathBuf> {
         );
     }
     d.push(PathBuf::from("/usr/share/fonts"));
+    // Android's own fonts (Roboto, Noto for every script)
+    d.push(PathBuf::from("/system/fonts"));
     d.push(PathBuf::from("/Library/Fonts"));
     d
 }

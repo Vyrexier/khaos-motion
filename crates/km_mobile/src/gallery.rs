@@ -124,6 +124,11 @@ mod platform {
     pub fn copy(uri: &str, to: &Path) -> Result<(), String> {
         std::fs::copy(uri, to).map(|_| ()).map_err(|e| e.to_string())
     }
+
+    /// Off Android the exported file just stays where it was written.
+    pub fn publish(path: &Path, _mime: &str, _folder: &str) -> Result<String, String> {
+        Ok(path.display().to_string())
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -318,9 +323,56 @@ mod platform {
             Ok(())
         })
     }
+
+    /// Put a finished export in the phone's gallery: a new MediaStore entry in `folder` (like
+    /// "Movies/Khaos Motion"), the file's bytes copied in, then shown. Returns where it went.
+    pub fn publish(path: &Path, mime: &str, folder: &str) -> Result<String, String> {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("export").to_owned();
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        with_env(|env, act| {
+            if sdk(env)? < 29 {
+                // no RELATIVE_PATH before Android 10: the file stays in the app's folder
+                return Ok(path.display().to_string());
+            }
+            let cr = resolver(env, act)?;
+            let values = env.new_object("android/content/ContentValues", "()V", &[])?;
+            let put = |env: &mut JNIEnv, k: &str, v: &str| -> jni::errors::Result<()> {
+                let (k, v) = (env.new_string(k)?, env.new_string(v)?);
+                env.call_method(&values, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&k), JValue::Object(&v)])?;
+                Ok(())
+            };
+            let put_int = |env: &mut JNIEnv, k: &str, v: i32| -> jni::errors::Result<()> {
+                let k = env.new_string(k)?;
+                let v = env.call_static_method("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[JValue::Int(v)])?.l()?;
+                env.call_method(&values, "put", "(Ljava/lang/String;Ljava/lang/Integer;)V", &[JValue::Object(&k), JValue::Object(&v)])?;
+                Ok(())
+            };
+            put(env, "_display_name", &name)?;
+            put(env, "mime_type", mime)?;
+            put(env, "relative_path", folder)?;
+            put_int(env, "is_pending", 1)?;
+            let table = parse_uri(env, if mime.starts_with("video/") { "content://media/external/video/media" } else { "content://media/external/images/media" })?;
+            let uri = env.call_method(&cr, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", &[JValue::Object(&table), JValue::Object(&values)])?.l()?;
+            if uri.is_null() {
+                return Ok(path.display().to_string());
+            }
+            let out = env.call_method(&cr, "openOutputStream", "(Landroid/net/Uri;)Ljava/io/OutputStream;", &[JValue::Object(&uri)])?.l()?;
+            for chunk in bytes.chunks(1 << 20) {
+                let arr = env.byte_array_from_slice(chunk)?;
+                env.call_method(&out, "write", "([B)V", &[JValue::Object(&arr)])?;
+                env.delete_local_ref(arr)?;
+            }
+            env.call_method(&out, "close", "()V", &[])?;
+            env.call_method(&values, "clear", "()V", &[])?;
+            put_int(env, "is_pending", 0)?;
+            let none = JObject::null();
+            env.call_method(&cr, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I", &[JValue::Object(&uri), JValue::Object(&values), JValue::Object(&none), JValue::Object(&none)])?;
+            Ok(format!("{folder}/{name}"))
+        })
+    }
 }
 
-pub use platform::{granted, request};
+pub use platform::{granted, publish, request};
 #[cfg(target_os = "android")]
 pub use platform::set_app;
 

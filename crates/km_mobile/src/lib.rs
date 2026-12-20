@@ -4,8 +4,10 @@
 //! `cargo run -p km_mobile` shows it in a phone-sized window on the PC.
 mod editor;
 mod gallery;
+mod mcp;
 mod motion;
 mod screens;
+mod store;
 mod ui;
 
 use egui::{Rect, Stroke, StrokeKind, pos2, vec2};
@@ -25,7 +27,8 @@ const ASPECTS: [(&str, Option<(u32, u32)>); 6] = [("9:16", Some((9, 16))), ("16:
 const RESOLUTIONS: [(&str, u32); 4] = [("720p", 720), ("1080p", 1080), ("1440p", 1440), ("4K", 2160)];
 const FPS: [u32; 3] = [24, 30, 60];
 const BACKGROUNDS: [(&str, [u8; 3]); 4] = [("Black", [0x00, 0x00, 0x00]), ("White", [0xFF, 0xFF, 0xFF]), ("Khaos blue", [0x1C, 0x4F, 0xFD]), ("Night", [0x16, 0x1A, 0x2E])];
-const QUALITY: [&str; 3] = ["Auto", "Full", "Half"];
+/// Preview resolution: Auto (the screen's own pixels), or a share of the comp's size.
+const QUALITY: [&str; 4] = ["Auto", "Full", "Half", "Quarter"];
 
 /// The sample project: a card and a title that animate in.
 pub fn demo_project() -> Project {
@@ -111,6 +114,13 @@ pub struct MobileApp {
     /// a project's Open / Rename / Duplicate / Delete sheet
     actions: Option<screens::actions::Actions>,
     gallery_target: screens::gallery::Target,
+    /// AI tools over USB / Wi-Fi, and what they wait for (a screenshot, a touch being played)
+    mcp: Option<mcp::Bridge>,
+    mcp_pending: mcp::Pending,
+    /// sound out (made when an editor first opens, so the app doesn't hold the speaker before)
+    audio: Option<km_engine::audio::Audio>,
+    /// projects kept on the phone's storage
+    store: store::Store,
 }
 
 fn unix_now() -> u64 {
@@ -163,10 +173,17 @@ impl MobileApp {
     pub fn new(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Self {
         let renderer = cc.wgpu_render_state.as_ref().map(|rs| Renderer::new(rs, theme::DISPLAY_FONT));
         theme::install_fonts(&cc.egui_ctx);
-        let sample = demo_project();
+        // saved projects; the sample only on a first run
+        let (store, loaded) = store::Store::open(&data_dir);
+        let now_s = unix_now();
+        let saved: Vec<(Project, u64, u64)> = if loaded.is_empty() {
+            vec![(demo_project(), now_s, now_s)]
+        } else {
+            loaded.into_iter().map(|l| (l.project, l.created, l.edited)).collect()
+        };
         let settings = Settings::default();
         Self::style(&cc.egui_ctx, &settings);
-        let now = unix_now();
+        let data_dir_for_mcp = data_dir.clone();
         MobileApp {
             settings,
             desktop_mode: false,
@@ -178,9 +195,9 @@ impl MobileApp {
             first_visit: true,
             kick_screen: false,
             since: 0.0,
-            created: [(sample.id, now)].into_iter().collect(),
-            edited: [(sample.id, now)].into_iter().collect(),
-            projects: vec![sample],
+            created: saved.iter().map(|(p, c, _)| (p.id, *c)).collect(),
+            edited: saved.iter().map(|(p, _, e)| (p.id, *e)).collect(),
+            projects: saved.into_iter().map(|(p, _, _)| p).collect(),
             sheet: None,
             renderer,
             time: 0.0,
@@ -197,6 +214,16 @@ impl MobileApp {
             gallery: Default::default(),
             actions: None,
             gallery_target: screens::gallery::Target::NewProject,
+            mcp: match mcp::Bridge::start(cc.egui_ctx.clone(), &data_dir_for_mcp) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!("AI tools: {e}");
+                    None
+                }
+            },
+            mcp_pending: Default::default(),
+            audio: None,
+            store,
         }
     }
 
@@ -263,21 +290,37 @@ fn ease_out(t: f64) -> f32 {
 }
 
 impl eframe::App for MobileApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.mcp_touch(ctx, raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.mcp_pump(&ctx, frame);
         let now = ctx.input(|i| i.time);
         if self.playing {
             if let Some(last) = self.last {
-                let dur = match self.screen {
-                    Screen::Editor(i) | Screen::Export(i) => self.projects.get(i).map(|p| p.comp().duration),
-                    _ => self.projects.first().map(|p| p.comp().duration),
+                // play loops inside the work area (the sound clock below does the same while it runs)
+                let (wa, wb) = match self.screen {
+                    Screen::Editor(i) | Screen::Export(i) => self.projects.get(i).map(|p| p.comp().work()),
+                    _ => self.projects.first().map(|p| p.comp().work()),
                 }
-                .unwrap_or(1.0);
-                self.time = (self.time + now - last) % dur.max(0.1);
+                .unwrap_or((0.0, 1.0));
+                let len = (wb - wa).max(0.05);
+                let t = if self.time < wa || self.time >= wb { wa } else { self.time + now - last };
+                self.time = wa + (t - wa).rem_euclid(len);
             }
             ctx.request_repaint();
         }
         self.last = Some(now);
+        self.sync_audio();
+        // keep projects on storage; at once when the app goes to the background
+        let leaving = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        let written = if leaving { self.store.flush(now, &self.projects) } else { self.store.tick(now, &self.projects, false) };
+        let stamp = unix_now();
+        for id in written {
+            self.edited.insert(id, stamp);
+        }
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::BG);
@@ -354,12 +397,51 @@ impl MobileApp {
         add(self, &mut child);
     }
 
+    /// The open project's sound goes to the mixer, and while it plays the sound clock moves the
+    /// playhead (as on the desktop). Anywhere but the editor it stays quiet.
+    fn sync_audio(&mut self) {
+        let project = match self.screen {
+            Screen::Editor(i) => self.projects.get(i),
+            _ => None,
+        };
+        let Some(project) = project else {
+            if let Some(a) = &mut self.audio {
+                a.sync(false, self.time, (0.0, f64::MAX), Vec::new());
+            }
+            return;
+        };
+        let a = self.audio.get_or_insert_with(km_engine::audio::Audio::new);
+        for m in project.media.iter().filter(|m| m.info.is_some_and(|i| i.has_audio)) {
+            a.want(&m.path);
+        }
+        if a.collect() {
+            for (p, e) in &a.errors {
+                log::warn!("sound of {}: {e}", p.display());
+            }
+        }
+        let comp = project.comp();
+        let fx = &mut a.fx;
+        let mut clips = km_engine::audio::clips(comp, &project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
+        fx.collect();
+        // the timeline's speaker button: picture keeps playing, sound off
+        if self.edit.muted {
+            clips.clear();
+        }
+        if let Some(t) = a.sync(self.playing, self.time, comp.work(), clips) {
+            self.time = t;
+        }
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, i: usize, now: f64) {
         let area = ui.max_rect();
         let desktop = self.desktop_mode && area.width() > area.height();
         let Some(project) = self.projects.get_mut(i) else { return };
-        let env = editor::Env { renderer: self.renderer.as_mut(), rs: frame.wgpu_render_state(), quality: self.quality, desktop };
-        match editor::show(ui, area, project, &mut self.edit, env, &mut self.time, &mut self.playing) {
+        self.edit.quality = self.quality;
+        let env = editor::Env { renderer: self.renderer.as_mut(), rs: frame.wgpu_render_state(), desktop };
+        let out = editor::show(ui, area, project, &mut self.edit, env, &mut self.time, &mut self.playing);
+        // picked in the viewer bar or Composition settings
+        self.quality = self.edit.quality;
+        match out {
             editor::Out::Back => {
                 let id = project.id;
                 self.edited.insert(id, unix_now());
@@ -386,7 +468,8 @@ fn options() -> eframe::NativeOptions {
 pub fn run_desktop() -> eframe::Result {
     let mut o = options();
     o.viewport = egui::ViewportBuilder::default().with_title("Khaos Motion (phone preview)").with_inner_size([412.0, 860.0]);
-    let dir = std::env::temp_dir().join("khaos-motion-mobile");
+    // KHAOS_MOTION_HOME keeps a test run's projects apart, as on the desktop app
+    let dir = km_core::home_override().map(|h| h.join("mobile")).unwrap_or_else(|| std::env::temp_dir().join("khaos-motion-mobile"));
     eframe::run_native("Khaos Motion Mobile", o, Box::new(move |cc| Ok(Box::new(MobileApp::new(cc, dir)))))
 }
 

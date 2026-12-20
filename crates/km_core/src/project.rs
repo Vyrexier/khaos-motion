@@ -156,6 +156,12 @@ pub struct Layer {
     /// font file of a text layer (`None` = the app's font); a missing file falls back to it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<PathBuf>,
+    /// how a text layer's lines line up with each other (AE Paragraph)
+    #[serde(default, skip_serializing_if = "TextAlign::is_left")]
+    pub align: TextAlign,
+    /// extra space between a text layer's letters, px (AE Tracking)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tracking: f64,
     /// how the layer mixes with what's under it (AE Mode)
     #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
     pub blend: BlendMode,
@@ -336,6 +342,34 @@ impl FrameBlend {
     pub fn is_off(&self) -> bool {
         *self == FrameBlend::Off
     }
+}
+
+/// How the lines of a text layer line up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub const ALL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+    pub fn is_left(&self) -> bool {
+        *self == TextAlign::Left
+    }
+    /// Share of a line's spare width that goes before it.
+    pub fn share(self) -> f32 {
+        match self {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => 0.5,
+            TextAlign::Right => 1.0,
+        }
+    }
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn levels_untouched(l: &[Prop; 2]) -> bool {
@@ -758,6 +792,8 @@ impl Comp {
             frame_blend: FrameBlend::Off,
             tracks: Vec::new(),
             font: None,
+            align: TextAlign::Left,
+            tracking: 0.0,
             blend: BlendMode::Normal,
             matte: None,
             adjustment: false,
@@ -782,6 +818,37 @@ impl Project {
 
     pub fn comp(&self) -> &Comp {
         self.comps.iter().find(|c| c.id == self.active_comp).unwrap_or(&self.comps[0])
+    }
+
+    /// Move layers `ids` of the active comp into a new comp and put one comp layer where the
+    /// topmost of them was (AE Pre-compose). Links to layers left outside are dropped. The new
+    /// layer's id, or None when no id is in the comp.
+    pub fn precompose(&mut self, ids: &[Uuid]) -> Option<Uuid> {
+        let outer = self.comp();
+        if !outer.layers.iter().any(|l| ids.contains(&l.id)) {
+            return None;
+        }
+        let n = self.comps.len();
+        let mut inner = Comp::new(&format!("{} Comp {n}", ids.len().max(1)), outer.width, outer.height, outer.fps, outer.duration);
+        inner.background = outer.background;
+        // keep their stack order
+        inner.layers = outer.layers.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
+        for l in inner.layers.iter_mut() {
+            if l.parent.is_some_and(|p| !ids.contains(&p)) {
+                l.parent = None;
+            }
+        }
+        let top = outer.layers.iter().position(|l| ids.contains(&l.id)).unwrap_or(0);
+        let (inner_id, name) = (inner.id, inner.name.clone());
+        self.comps.push(inner);
+        let c = self.comp_mut();
+        c.layers.retain(|l| !ids.contains(&l.id));
+        let new = c.add_layer(LayerKind::Comp { comp: inner_id }, &name);
+        if let Some(i) = c.layers.iter().position(|l| l.id == new) {
+            let l = c.layers.remove(i);
+            c.layers.insert(top.min(c.layers.len()), l);
+        }
+        Some(new)
     }
 
     pub fn comp_mut(&mut self) -> &mut Comp {
@@ -853,6 +920,24 @@ mod tests {
         l.transform.x.keys = vec![crate::anim::Key::new(1.0, 0.0)];
         l.shift_time(2.0);
         assert_eq!((l.start, l.end, l.transform.x.keys[0].t), (2.0, 12.0, 3.0));
+    }
+
+    #[test]
+    fn precompose_moves_layers_into_a_new_comp() {
+        let mut p = Project::new("p", Comp::new("Main", 1080, 1920, 30.0, 4.0));
+        let c = p.comp_mut();
+        let a = c.add_layer(LayerKind::Null, "A");
+        let b = c.add_layer(LayerKind::Null, "B");
+        let keep = c.add_layer(LayerKind::Null, "Keep");
+        c.layers.iter_mut().find(|l| l.id == a).unwrap().parent = Some(keep);
+        let new = p.precompose(&[a, b]).unwrap();
+        let outer = p.comp();
+        assert_eq!(outer.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Keep", "2 Comp 1"]);
+        let LayerKind::Comp { comp } = outer.layers.iter().find(|l| l.id == new).unwrap().kind else { panic!() };
+        let inner = p.comps.iter().find(|c| c.id == comp).unwrap();
+        assert_eq!(inner.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        assert_eq!(inner.layers[1].parent, None, "a link to a layer left outside is dropped");
+        assert!(p.precompose(&[uuid::Uuid::new_v4()]).is_none());
     }
 
     #[test]

@@ -9,6 +9,61 @@ use std::time::{Duration, Instant};
 
 type Conn = (BufReader<TcpStream>, TcpStream);
 
+/// `--phone`: the phone app over USB (adb). `--phone <address> --code <code>`: over Wi-Fi, with
+/// the address and code from the phone's Settings › AI tools.
+#[derive(Clone)]
+struct Phone {
+    addr: Option<String>,
+    code: Option<String>,
+}
+
+fn phone_arg() -> Option<Phone> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let i = args.iter().position(|a| a == "--phone")?;
+    let addr = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned();
+    let code = args.iter().position(|a| a == "--code").and_then(|j| args.get(j + 1)).cloned();
+    Some(Phone { addr, code })
+}
+
+const PHONE_PORT: u16 = 47820;
+const PHONE_FILE: &str = "/sdcard/Android/data/com.khaosclip.khaosmotion/files/mcp.json";
+
+/// adb from PATH or the usual Android SDK folders.
+fn adb() -> std::process::Command {
+    let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
+    let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().filter_map(std::env::var_os).map(std::path::PathBuf::from)
+        .chain(std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Android").join("Sdk")))
+        .chain(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|d| std::path::PathBuf::from(d).join("Android").join("Sdk")))
+        .map(|d| d.join("platform-tools").join(exe))
+        .find(|p| p.exists());
+    let mut c = std::process::Command::new(sdk.unwrap_or_else(|| exe.into()));
+    c.stdin(std::process::Stdio::null());
+    c
+}
+
+fn connect_phone(p: &Phone) -> Result<Conn, String> {
+    let (host, token) = match &p.addr {
+        Some(a) => (a.clone(), p.code.clone().ok_or("over Wi-Fi give --code (Settings › AI tools on the phone)")?),
+        None => {
+            let fwd = adb().args(["forward", &format!("tcp:{PHONE_PORT}"), &format!("tcp:{PHONE_PORT}")]).output()
+                .map_err(|e| format!("adb isn't installed or not found ({e})"))?;
+            if !fwd.status.success() {
+                return Err(format!("adb: {} (is the phone plugged in with USB debugging on?)", String::from_utf8_lossy(&fwd.stderr).trim()));
+            }
+            let cat = adb().args(["shell", "cat", PHONE_FILE]).output().map_err(|e| e.to_string())?;
+            let ep: mcp::Endpoint = serde_json::from_slice(&cat.stdout).map_err(|_| "open Khaos Motion on the phone first".to_string())?;
+            ("127.0.0.1".into(), p.code.clone().unwrap_or(ep.token))
+        }
+    };
+    let host = if host.contains(':') { host } else { format!("{host}:{PHONE_PORT}") };
+    let addr: SocketAddr = host.parse().map_err(|e| format!("bad address {host}: {e}"))?;
+    let mut w = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("the phone didn't answer at {addr} ({e}); is Khaos Motion open, with AI tools on?"))?;
+    w.set_read_timeout(Some(Duration::from_secs(90))).ok();
+    writeln!(w, "{}", json!({ "token": token })).map_err(|e| e.to_string())?;
+    Ok((BufReader::new(w.try_clone().map_err(|e| e.to_string())?), w))
+}
+
 fn connect() -> Result<Conn, String> {
     let text = std::fs::read_to_string(mcp::endpoint_path())
         .map_err(|_| "Khaos Motion isn't running".to_string())?;
@@ -67,12 +122,16 @@ fn tool_error(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
-fn call(conn: &mut Option<Conn>, params: &Value) -> Value {
+fn call(conn: &mut Option<Conn>, phone: &Option<Phone>, params: &Value) -> Value {
     let req = json!({ "name": params["name"], "arguments": params.get("arguments").cloned().unwrap_or(json!({})) });
     // a closed app (or a new window) drops the connection: reconnect once
     for _ in 0..2 {
         if conn.is_none() {
-            match connect_or_launch() {
+            let c = match phone {
+                Some(p) => connect_phone(p),
+                None => connect_or_launch(),
+            };
+            match c {
                 Ok(c) => *conn = Some(c),
                 Err(e) => return tool_error(e),
             }
@@ -93,6 +152,7 @@ fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut conn: Option<Conn> = None;
+    let phone = phone_arg();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -120,10 +180,16 @@ fn main() {
             }
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
             "tools/list" => {
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": mcp::tools() } })
+                let mut tools = mcp::tools();
+                if phone.is_some()
+                    && let (Some(list), Some(extra)) = (tools.as_array_mut(), mcp::phone_tools().as_array())
+                {
+                    list.extend(extra.iter().cloned());
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
             }
             "tools/call" => {
-                json!({ "jsonrpc": "2.0", "id": id, "result": call(&mut conn, &msg["params"]) })
+                json!({ "jsonrpc": "2.0", "id": id, "result": call(&mut conn, &phone, &msg["params"]) })
             }
             m => {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {m}") } })

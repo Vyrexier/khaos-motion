@@ -414,6 +414,11 @@ footer a:hover { color: var(--t1) }
           <p data-th="ตัวแอป, FFmpeg และไฟล์ license ใน zip แตกไฟล์ไว้ที่ไหนก็ได้แล้วเปิดเลย">The app, FFmpeg and licenses in a zip. Unzip anywhere and run</p>
           <a class="btn btn-ghost" id="dl-zip" href="https://github.com/Vyrexier/khaos-motion/releases/download/v0.4.0/khaos-motion-0.4.0-windows-x64.zip">.zip</a>
         </div>
+        <div class="file">
+          <h3>Android <span class="mono" id="size-apk">beta</span></h3>
+          <p data-th="แอปมือถือสำหรับ Android 8 ขึ้นไป ตอนติดตั้งให้อนุญาต &lt;b&gt;ติดตั้งแอปที่ไม่รู้จัก&lt;/b&gt; สำหรับเบราว์เซอร์ที่ใช้โหลด">The phone app, for Android 8 and newer. When you install it, allow <b>Install unknown apps</b> for the browser you downloaded it with</p>
+          <a class="btn btn-ghost" id="dl-apk" href="https://github.com/Vyrexier/khaos-motion/releases/latest/download/khaos-motion.apk">khaos-motion.apk</a>
+        </div>
         <div class="note" data-th="ครั้งแรก Windows อาจขึ้นว่า &lt;b&gt;Unknown publisher&lt;/b&gt; ให้กด &lt;kbd&gt;More info&lt;/kbd&gt; แล้วกด &lt;kbd&gt;Run anyway&lt;/kbd&gt;">Windows may say <b>Unknown publisher</b> the first time. Click <kbd>More info</kbd> then <kbd>Run anyway</kbd></div>
       </div>
       <details>
@@ -454,7 +459,7 @@ footer a:hover { color: var(--t1) }
       </details>
       <details>
         <summary><span data-th="มีเวอร์ชัน Mac, Linux หรือมือถือไหม">Is there a Mac, Linux or phone version?</span></summary>
-        <div class="a" data-th="&lt;p&gt;ตอนนี้มีแค่ Windows ส่วนเวอร์ชัน Android กำลังทดสอบบนมือถือจริงอยู่&lt;/p&gt;"><p>Windows only for now. An Android version is being tested on real phones.</p></div>
+        <div class="a" data-th="&lt;p&gt;Windows และ Android (beta) ส่วน Mac และ Linux ยังไม่มี แอป Android โหลดได้จาก &lt;a href=&quot;#download&quot;&gt;ส่วนดาวน์โหลด&lt;/a&gt; ด้านบน และเปิดไฟล์ &lt;span class=&quot;mono&quot;&gt;.kmo&lt;/span&gt; แบบเดียวกับบนคอม&lt;/p&gt;"><p>Windows, and Android as a beta. No Mac or Linux yet. Get the Android app from the <a href="#download">download section</a> above. It saves the same <span class="mono">.kmo</span> projects as the PC app.</p></div>
       </details>
       <details>
         <summary><span data-th="ฟรีจริงไหม">Is it really free?</span></summary>
@@ -536,6 +541,7 @@ fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases/latest").then
   const mb = b => (b / 1e6).toFixed(1) + " MB";
   for (const a of rel.assets) {
     if (a.name === "khaos-motion-setup.exe") document.getElementById("size-setup").textContent = mb(a.size);
+    if (a.name === "khaos-motion.apk") document.getElementById("size-apk").textContent = "beta · " + mb(a.size);
     if (a.name.endsWith("-windows-x64.zip")) { const z = document.getElementById("dl-zip"); z.href = a.browser_download_url; document.getElementById("size-zip").textContent = mb(a.size); }
   }
   renderNotes(rel.body || "");

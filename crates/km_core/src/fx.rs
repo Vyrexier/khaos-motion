@@ -1321,6 +1321,24 @@ pub const TEXT_PRESETS: &[(&str, &[(usize, f64)], f64)] = &[
     ("Wave", &[(13, 30.0), (14, 1.5)], 0.0),
 ];
 
+/// A fresh Text Animator set to preset `k` of TEXT_PRESETS, Start keyed 0 → 100 % from `t`.
+pub fn text_preset(k: usize, t: f64) -> Effect {
+    let (_, vals, secs) = TEXT_PRESETS[k];
+    let mut fresh = Effect::new(EffectKind::TextAnimator);
+    for &(i, v) in vals {
+        fresh.params[slots(EffectKind::TextAnimator, i).start] = Prop::new(v);
+    }
+    if secs > 0.0 {
+        let start = &mut fresh.params[0];
+        start.set_key(t, 0.0);
+        start.set_key(t + secs, 100.0);
+        for k in start.keys.iter_mut() {
+            crate::anim::Ease::Easy.apply(k);
+        }
+    }
+    fresh
+}
+
 /// A layer's own clock with Frame Lock applied (AE Posterize Time): held to steps of 1/fps.
 pub fn lock_time(effects: &[Effect], t: f64) -> f64 {
     effects

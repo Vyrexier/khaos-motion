@@ -33,6 +33,17 @@ fn obj(props: Value, required: &[&str]) -> Value {
 const PROPERTY_DOC: &str = "x, y (position), scale, scale_y, rotation, opacity, start, end, name, text, size (text), color (text/solid, [r,g,b] or \"#rrggbb\"), blend (Normal, Add, Screen, Multiply, Overlay, Soft Light …), matte (null or {layer, mode: alpha|alpha_inverted|luma|luma_inverted}), three_d (bool), adjustment (bool: an adjustment layer, its effects change everything under it), motion_path (smooth curves the path through the position keys, straight undoes it), orient (bool: Auto-Orient along the path), z, rot_x, rot_y, zoom (3D / camera), focus, blur (camera depth of field: focus distance px, 0 = zoom; blur %), thickness (3D text/solid/image extrusion px), look_at (camera/light: layer id or null), shadow (light: shadow darkness %), font (text: an installed font name from list_fonts, a .ttf/.otf path, or null), visible, parent (layer id or null), \
 a shape layer value as shape.<row name> (e.g. shape.Trim Paths › End, shape.Rectangle 1 › Width) or a particle value as particles.<name> (particles.Birth rate); get_state lists them, or an effect value as fx.<index>.<param name> (e.g. fx.0.Blurriness, fx.1.Color) and fx.<index>.enabled";
 
+/// Extra tools the phone app answers: look at its screen and touch it (MCP over USB / Wi-Fi).
+pub fn phone_tools() -> Value {
+    let xy = json!({ "type": "array", "items": {"type":"number"}, "description": "[x, y] in the screenshot's pixels" });
+    json!([
+        { "name": "screenshot", "description": "A picture of the phone app's screen as it is now. Its pixel coordinates are what tap, hold and drag take.", "inputSchema": obj(json!({}), &[]) },
+        { "name": "tap", "description": "Tap the phone screen at x, y (screenshot pixels).", "inputSchema": obj(json!({ "x": {"type":"number"}, "y": {"type":"number"} }), &["x","y"]) },
+        { "name": "hold", "description": "Press and hold at x, y for ms (default 700): menus, lifting things.", "inputSchema": obj(json!({ "x": {"type":"number"}, "y": {"type":"number"}, "ms": {"type":"number"} }), &["x","y"]) },
+        { "name": "drag", "description": "Drag from one point to another over ms (default 400), first holding still for hold_ms (to lift an effect or a layer).", "inputSchema": obj(json!({ "from": xy, "to": xy, "ms": {"type":"number"}, "hold_ms": {"type":"number"} }), &["from","to"]) },
+    ])
+}
+
 /// The tools, in MCP `tools/list` form.
 pub fn tools() -> Value {
     let id = json!({ "type": "string", "description": "layer id from get_state" });

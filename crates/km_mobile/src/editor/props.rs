@@ -98,6 +98,8 @@ fn pick_row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn swatches(ui: &mut Ui, color: &mut [u8; 3]) {
+    let open_id = ui.next_auto_id().with("free_color");
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     ui.horizontal_wrapped(|ui| {
         ui.add_space(34.0);
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -110,7 +112,224 @@ fn swatches(ui: &mut Ui, color: &mut [u8; 3]) {
                 *color = sw;
             }
         }
+        // any colour: a hue ring with the current colour in it
+        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+        let custom = !SWATCHES.contains(color);
+        let c = r.center();
+        for k in 0..24 {
+            let a0 = k as f32 / 24.0 * std::f32::consts::TAU;
+            let a1 = (k + 1) as f32 / 24.0 * std::f32::consts::TAU;
+            let hue: Color32 = egui::ecolor::Hsva::new(k as f32 / 24.0, 0.85, 1.0, 1.0).into();
+            ui.painter().add(egui::Shape::convex_polygon(vec![c, c + vec2(a0.cos(), a0.sin()) * 14.0, c + vec2(a1.cos(), a1.sin()) * 14.0], hue, Stroke::NONE));
+        }
+        ui.painter().circle(c, 8.0, Color32::from_rgb(color[0], color[1], color[2]), Stroke::new(1.5, theme::BG));
+        if custom || open {
+            ui.painter().circle_stroke(c, 15.5, Stroke::new(2.0, BRAND_TEXT));
+        }
+        if resp.clicked() {
+            open = !open;
+        }
     });
+    if open {
+        ui.horizontal(|ui| {
+            ui.add_space(34.0);
+            free_color(ui, open_id, color);
+        });
+        ui.add_space(4.0);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+}
+
+/// Any colour: a saturation / brightness square over a hue bar (the hue is kept while the
+/// colour is grey, so dragging back out of white or black keeps it).
+fn free_color(ui: &mut Ui, id: egui::Id, color: &mut [u8; 3]) {
+    use egui::ecolor::Hsva;
+    let w = (ui.available_width() - 16.0).clamp(160.0, 360.0);
+    let hid = id.with("hue");
+    let mut hsv = Hsva::from_srgb(*color);
+    let kept: Option<f32> = ui.ctx().data(|d| d.get_temp(hid));
+    if hsv.s < 0.01 || hsv.v < 0.01 {
+        hsv.h = kept.unwrap_or(hsv.h);
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let (sq, sresp) = ui.allocate_exact_size(vec2(w, w * 0.56), Sense::click_and_drag());
+        let (bar, bresp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click_and_drag());
+        if let Some(q) = sresp.interact_pointer_pos().filter(|_| sresp.is_pointer_button_down_on() || sresp.clicked()) {
+            hsv.s = ((q.x - sq.min.x) / sq.width()).clamp(0.0, 1.0);
+            hsv.v = 1.0 - ((q.y - sq.min.y) / sq.height()).clamp(0.0, 1.0);
+        }
+        if let Some(q) = bresp.interact_pointer_pos().filter(|_| bresp.is_pointer_button_down_on() || bresp.clicked()) {
+            hsv.h = ((q.x - bar.min.x) / bar.width()).clamp(0.0, 0.9999);
+        }
+        let p = ui.painter();
+        // the square: a grid of cells with their corner colours (smooth enough, no texture)
+        let n = 12;
+        let mut mesh = egui::Mesh::default();
+        for j in 0..=n {
+            for i in 0..=n {
+                let (u, v) = (i as f32 / n as f32, j as f32 / n as f32);
+                let c: Color32 = Hsva::new(hsv.h, u, 1.0 - v, 1.0).into();
+                mesh.colored_vertex(sq.min + vec2(u * sq.width(), v * sq.height()), c);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let k = (j * (n + 1) + i) as u32;
+                let row = (n + 1) as u32;
+                mesh.add_triangle(k, k + 1, k + row);
+                mesh.add_triangle(k + 1, k + row + 1, k + row);
+            }
+        }
+        p.add(mesh);
+        p.rect_stroke(sq, 0.0, Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
+        let dot = pos2(sq.min.x + hsv.s * sq.width(), sq.min.y + (1.0 - hsv.v) * sq.height());
+        p.circle(dot, 9.0, Color32::from_rgb(color[0], color[1], color[2]), Stroke::new(2.0, Color32::WHITE));
+        // the hue bar
+        let seg = 24;
+        for k in 0..seg {
+            let x0 = bar.min.x + bar.width() * k as f32 / seg as f32;
+            let x1 = bar.min.x + bar.width() * (k + 1) as f32 / seg as f32;
+            let c: Color32 = Hsva::new((k as f32 + 0.5) / seg as f32, 1.0, 1.0, 1.0).into();
+            p.rect_filled(Rect::from_min_max(pos2(x0, bar.min.y), pos2(x1 + 0.5, bar.max.y)), 0.0, c);
+        }
+        let hx = bar.min.x + hsv.h * bar.width();
+        p.rect_stroke(Rect::from_center_size(pos2(hx, bar.center().y), vec2(8.0, bar.height() + 6.0)), 3.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Middle);
+        if sresp.dragged() || bresp.dragged() || sresp.clicked() || bresp.clicked() {
+            *color = hsv.to_srgb();
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(hid, hsv.h));
+}
+
+/// A text layer's font (the phone's own fonts), how its lines line up, and its letter spacing.
+fn text_style(ui: &mut Ui, id: Uuid, font: &mut Option<std::path::PathBuf>, align: &mut km_core::project::TextAlign, tracking: &mut f64) {
+    pick_row(ui, "Font", |ui| match km_engine::fonts::list(Some(ui.ctx())) {
+        // shortcut: one long list without search; add a search field if people have many fonts
+        Some(list) => {
+            let mut names = vec!["App font".to_owned()];
+            names.extend(list.iter().map(|f| f.name.clone()));
+            let sel = match font {
+                None => Some(0),
+                Some(p) => list.iter().position(|f| &f.path == p).map(|i| i + 1),
+            };
+            let cur = sel.map(|i| names[i].clone()).unwrap_or_else(|| font.as_deref().map(km_engine::fonts::display_name).unwrap_or_default());
+            if let Some(k) = ui::dropdown(ui, egui::Id::unique(("font", id)), &cur, 190.0, &names, sel) {
+                *font = (k > 0).then(|| list[k - 1].path.clone());
+            }
+        }
+        None => {
+            ui.label(RichText::new("Finding fonts…").font(theme::body(13.0)).color(MUTED));
+        }
+    });
+    pick_row(ui, "Align", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for a in km_core::project::TextAlign::ALL.into_iter().rev() {
+            if ui::chip(ui, &format!("{a:?}"), *align == a).clicked() {
+                *align = a;
+            }
+        }
+    });
+    pick_row(ui, "Letter spacing", |ui| {
+        ui::drag_number(ui, tracking, 0.2, 1, " px", Some((-200.0, 2000.0)));
+    });
+}
+
+/// Ready-made letter-by-letter moves: one tap sets the layer's Text Animator (adds one if needed),
+/// starting at the playhead.
+fn letter_presets(ui: &mut Ui, effects: &mut Vec<km_core::fx::Effect>, t: f64) {
+    use km_core::fx::{EffectKind, TEXT_PRESETS, text_preset};
+    sub_caption(ui, "Animate letters");
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(40.0);
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (k, (name, _, _)) in TEXT_PRESETS.iter().enumerate() {
+            if ui::chip(ui, name, false).clicked() {
+                let fresh = text_preset(k, t);
+                match effects.iter_mut().find(|e| e.kind == EffectKind::TextAnimator) {
+                    Some(e) => e.params = fresh.params,
+                    None => effects.push(fresh),
+                }
+            }
+        }
+    });
+}
+
+/// A small grey heading inside a section.
+fn sub_caption(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(40.0);
+        ui.label(RichText::new(text).font(theme::medium(12.0)).color(MUTED));
+    });
+    ui.add_space(2.0);
+}
+
+/// A shape layer's controls: fill and stroke (with colours) per shape, the modifiers to switch on,
+/// then every value as a keyframable row, grouped as the engine names them ("Star › Points").
+fn shape_rows(ui: &mut Ui, v: &mut km_core::shape::Vector, t: f64, time: &mut f64, playing: &mut bool) {
+    use km_core::shape::{Repeater, Stroke as Line, Trim, Wiggle};
+    for it in &mut v.items {
+        sub_caption(ui, &it.name);
+        pick_row(ui, "Fill", |ui| {
+            let mut on = it.fill.is_some();
+            if ui::toggle(ui, &mut on) {
+                it.fill = on.then(|| km_core::shape::Fill { color: [0x1C, 0x4F, 0xFD], opacity: Prop::new(100.0) });
+            }
+        });
+        if let Some(f) = &mut it.fill {
+            swatches(ui, &mut f.color);
+        }
+        pick_row(ui, "Stroke", |ui| {
+            let mut on = it.stroke.is_some();
+            if ui::toggle(ui, &mut on) {
+                it.stroke = on.then(|| Line { color: [255, 255, 255], width: Prop::new(8.0), opacity: Prop::new(100.0), cap: Default::default(), join: Default::default() });
+            }
+        });
+        if let Some(st) = &mut it.stroke {
+            swatches(ui, &mut st.color);
+        }
+    }
+    sub_caption(ui, "Add to the shape");
+    let switch = |ui: &mut Ui, name: &str, on: bool| -> Option<bool> {
+        let mut v = on;
+        let mut changed = false;
+        pick_row(ui, name, |ui| changed = ui::toggle(ui, &mut v));
+        changed.then_some(v)
+    };
+    if let Some(on) = switch(ui, "Trim Paths", v.trim.is_some()) {
+        v.trim = on.then(Trim::new);
+    }
+    if let Some(on) = switch(ui, "Repeater", v.repeater.is_some()) {
+        v.repeater = on.then(Repeater::new);
+    }
+    if let Some(on) = switch(ui, "Wiggle", v.wiggle.is_some()) {
+        v.wiggle = on.then(Wiggle::new);
+    }
+    if let Some(on) = switch(ui, "Offset Paths", v.offset.is_some()) {
+        v.offset = on.then(|| Prop::new(0.0));
+    }
+    let names: Vec<(String, &'static str)> = v.props().into_iter().map(|(n, u, _)| (n, u)).collect();
+    let mut group = String::new();
+    for ((name, unit), p) in names.iter().zip(v.props_mut()) {
+        let (head, label) = name.split_once(" › ").unwrap_or(("", name.as_str()));
+        if head != group {
+            group = head.to_owned();
+            sub_caption(ui, head);
+        }
+        // how fast a drag changes it, decimals, and the range that makes sense
+        let (speed, dec, range) = match (label, unit.trim()) {
+            ("Points", _) => (0.05, 0, Some((3.0, 64.0))),
+            ("Copies", _) => (0.05, 0, Some((1.0, 200.0))),
+            ("Detail", _) => (0.05, 0, Some((1.0, 10.0))),
+            ("Scale", _) => (0.5, 0, None),
+            (_, "%") => (0.5, 0, Some((0.0, 100.0))),
+            (_, "°") => (0.5, 1, None),
+            ("Width" | "Height" | "Roundness" | "Outer radius" | "Inner radius" | "Radius" | "Stroke width" | "Size", _) => (1.0, 0, Some((0.0, 100_000.0))),
+            _ => (1.0, 0, None),
+        };
+        prop_row(ui, label, &mut [p], t, time, playing, unit, speed, dec, range);
+    }
 }
 
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
@@ -161,6 +380,30 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             prop_row(ui, "Scale", &mut [&mut tf.scale], t, time, playing, "%", 0.5, 0, None);
             prop_row(ui, "Rotation", &mut [&mut tf.rotation], t, time, playing, "°", 0.5, 1, None);
             prop_row(ui, "Opacity", &mut [&mut tf.opacity], t, time, playing, "%", 0.5, 0, Some((0.0, 100.0)));
+            // 3D: the switch sits with the values it brings (depth and the two extra turns)
+            pick_row(ui, "3D layer", |ui| {
+                let mut on = l.three.is_some();
+                if ui::toggle(ui, &mut on) {
+                    l.three = on.then(Three::new);
+                }
+            });
+            if let Some(th) = &mut l.three {
+                prop_row(ui, "Position Z", &mut [&mut th.z], t, time, playing, "", 1.0, 0, None);
+                prop_row(ui, "X Rotation", &mut [&mut th.rot_x], t, time, playing, "°", 0.5, 1, None);
+                prop_row(ui, "Y Rotation", &mut [&mut th.rot_y], t, time, playing, "°", 0.5, 1, None);
+                pick_row(ui, "Thickness", |ui| {
+                    ui::drag_number(ui, &mut th.depth, 0.5, 0, " px", Some((0.0, 2000.0)));
+                });
+            }
+        }
+        if matches!(c.project.comp().layers[li].kind, LayerKind::Vector(_)) {
+            divider(ui);
+            if section(ui, st, "p.shape", "Shape", |_| {}) {
+                let l = &mut c.project.comp_mut().layers[li];
+                if let LayerKind::Vector(v) = &mut l.kind {
+                    shape_rows(ui, v, t, time, playing);
+                }
+            }
         }
         divider(ui);
         if section(ui, st, "p.layer", "Layer", |_| {}) {
@@ -184,17 +427,12 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     l.matte = if k == 0 { None } else { Some(Matte { layer: others[k - 1].0, mode: MatteMode::Alpha }) };
                 }
             });
-            pick_row(ui, "3D layer", |ui| {
-                let mut on = l.three.is_some();
-                if ui::toggle(ui, &mut on) {
-                    l.three = on.then(Three::new);
-                }
-            });
+            let (font, align, tracking, effects) = (&mut l.font, &mut l.align, &mut l.tracking, &mut l.effects);
             match &mut l.kind {
                 LayerKind::Text { text, size, color } => {
                     ui.horizontal(|ui| {
                         ui.add_space(40.0);
-                        ui.add(egui::TextEdit::singleline(text).font(theme::body(16.0)).desired_width(ui.available_width() - 14.0).margin(vec2(10.0, 8.0)));
+                        ui.add(egui::TextEdit::multiline(text).desired_rows(1).font(theme::body(16.0)).desired_width(ui.available_width() - 14.0).margin(vec2(10.0, 8.0)));
                     });
                     pick_row(ui, "Size", |ui| {
                         let mut v = *size as f64;
@@ -203,6 +441,8 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                         }
                     });
                     swatches(ui, color);
+                    text_style(ui, id, font, align, tracking);
+                    letter_presets(ui, effects, t);
                     ui.add_space(8.0);
                 }
                 LayerKind::Solid { color, .. } => {
@@ -334,6 +574,19 @@ fn comp_settings(ui: &mut Ui, c: &mut Ctx) {
                     }
                 }
             });
+            // resolution: the short side at 720 / 1080 / 1440 / 2160, same shape
+            ui.horizontal(|ui| {
+                label(ui, "Resolution");
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (name, px) in [("720p", 720.0), ("1080p", 1080.0), ("2K", 1440.0), ("4K", 2160.0)] {
+                    let short = w.min(h);
+                    if ui::chip(ui, name, (short - px).abs() < 0.5).clicked() {
+                        let k = px / short;
+                        let even = |v: f64| ((v / 2.0).round() * 2.0).max(2.0);
+                        (w, h) = (even(w * k), even(h * k));
+                    }
+                }
+            });
             let (nw, nh) = ((w.round() as u32).max(2), (h.round() as u32).max(2));
             if (nw, nh) != (comp.width, comp.height) {
                 // keep the picture centered, as AE does when the comp size changes
@@ -347,6 +600,16 @@ fn comp_settings(ui: &mut Ui, c: &mut Ctx) {
                 comp.width = nw;
                 comp.height = nh;
             }
+            // how sharp the viewer draws while working (not the export)
+            ui.horizontal(|ui| {
+                label(ui, "Preview");
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (k, name) in crate::QUALITY.iter().enumerate() {
+                    if ui::chip(ui, name, c.st.quality == k).clicked() {
+                        c.st.quality = k;
+                    }
+                }
+            });
             ui.horizontal(|ui| {
                 label(ui, "Frame rate");
                 ui.spacing_mut().item_spacing.x = 6.0;

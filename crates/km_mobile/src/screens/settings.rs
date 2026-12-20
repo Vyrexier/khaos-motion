@@ -45,6 +45,25 @@ impl MobileApp {
                         ui::seg(ui, &QUALITY, &mut self.quality, seg_w, &|_| true);
                     });
                 });
+                if let Some(b) = &self.mcp {
+                    use std::sync::atomic::Ordering;
+                    ui::group(ui, "AI tools (MCP)", |ui| {
+                        let mut usb = b.usb.load(Ordering::Relaxed);
+                        ui::row(ui, "Over USB", Some("An AI on your PC edits here: khaos-motion-mcp --phone"), true, |ui| {
+                            if ui::toggle(ui, &mut usb) {
+                                b.usb.store(usb, Ordering::Relaxed);
+                            }
+                        });
+                        let mut wifi = b.wifi.load(Ordering::Relaxed);
+                        let addr = crate::mcp::lan_ip().map(|ip| format!("{ip}:{}", crate::mcp::PORT)).unwrap_or_else(|| "not on Wi-Fi".into());
+                        let note = if wifi { format!("{addr} · code {}-{}", &b.code[..4], &b.code[4..]) } else { "Same Wi-Fi as the PC; shows the address and code".to_owned() };
+                        ui::row(ui, "Over Wi-Fi", Some(&note), false, |ui| {
+                            if ui::toggle(ui, &mut wifi) {
+                                b.wifi.store(wifi, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                }
                 ui::group(ui, "About", |ui| {
                     ui::row(ui, &format!("Version {VERSION}"), Some("Free software (GNU GPL v3) by KHAOS CLIP"), true, |_| {});
                 });

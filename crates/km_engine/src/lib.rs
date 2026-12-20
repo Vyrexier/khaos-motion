@@ -8,8 +8,11 @@ pub mod fonts;
 pub mod fxgpu;
 pub mod media;
 #[cfg(target_os = "android")]
+pub mod encode_android;
+#[cfg(target_os = "android")]
 mod media_android;
 pub mod model;
 pub mod render;
 /// colors, fonts and motion shared by the desktop and the mobile UI
 pub mod theme;
+mod yuv;
