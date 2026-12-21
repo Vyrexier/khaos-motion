@@ -134,7 +134,8 @@ fn video_encoder(w: i32, h: i32, fps: f64) -> Result<(MediaCodec, i32), String> 
         f.set_i32("height", h);
         f.set_i32("color-format", color);
         f.set_i32("bitrate", bitrate);
-        f.set_i32("frame-rate", fps.round().max(1.0) as i32);
+        // some encoders refuse 120+ fps at this size; the frames' own times carry the real rate
+        f.set_i32("frame-rate", fps.round().clamp(1.0, 60.0) as i32);
         f.set_i32("i-frame-interval", 1);
         if codec.configure(&f, None, MediaCodecDirection::Encoder).is_ok() {
             codec.start().map_err(|e| format!("{e:?}"))?;

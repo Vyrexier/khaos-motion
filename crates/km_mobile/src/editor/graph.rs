@@ -7,7 +7,8 @@ use crate::ui;
 use egui::{Align2, Color32, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use km_core::anim::{Ease, Prop};
 use km_core::project::Layer;
-use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::LINE;
 
 /// Flatten a layer's keyframable properties into individual scalar curves: (label, prop).
 fn graph_props(l: &Layer) -> Vec<(String, &Prop)> {
@@ -40,7 +41,7 @@ fn graph_prop_mut(l: &mut Layer, idx: usize) -> Option<&mut Prop> {
 }
 
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let Some(id) = c.st.selected else {
         hint(ui, r, "Pick a layer to see its curves");
         return;
@@ -121,7 +122,15 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         to_screen(tt, pr.value_at(tt))
     }).collect();
     pa.add(Shape::line(samples, Stroke::new(2.0, BRAND_TEXT)));
-    pa.vline(to_screen(c.t, lo).x, area.y_range(), Stroke::new(1.0, BRAND));
+    // the playhead, with a knob on top to grab (its line and the seconds row drag it too)
+    let head_x = to_screen(c.t, lo).x;
+    let grabbed = matches!(c.st.graph_grab, Some(GraphGrab::Head));
+    pa.vline(head_x, area.y_range(), Stroke::new(if grabbed { 2.0 } else { 1.5 }, BRAND));
+    if area.x_range().contains(head_x) {
+        let kn = Rect::from_center_size(pos2(head_x, area.min.y + 2.0), vec2(14.0, 14.0) * if grabbed { 1.25 } else { 1.0 });
+        pa.rect_filled(kn, 4.0, BRAND);
+        pa.vline(head_x, kn.shrink(4.0).y_range(), Stroke::new(1.2, Color32::WHITE));
+    }
 
     // the picked key's handles (bezier, like the desktop): its in-handle on the curve that
     // arrives, its out-handle on the curve that leaves; each in that curve's own 0..1 box
@@ -138,7 +147,10 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         }
     }
 
-    let resp = ui.interact(area.expand(10.0), ui.scope_id().with("graph"), Sense::click_and_drag());
+    // reaches down over the seconds row (a place to scrub)
+    let resp = ui.interact(Rect::from_min_max(area.min - vec2(10.0, 10.0), pos2(area.max.x + 10.0, area.max.y + 14.0)), ui.scope_id().with("graph"), Sense::click_and_drag());
+    let on_head = |q: egui::Pos2| (q.x - head_x).abs() < 18.0 || q.y > area.max.y;
+    let frame = 1.0 / comp.fps;
     let near_key = |q: egui::Pos2| pr.keys.iter().enumerate().map(|(i, k)| (i, (to_screen(k.t, k.v) - q).length())).filter(|(_, d)| *d < 22.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
     let near_handle = |q: egui::Pos2| handles.iter().enumerate().map(|(j, h)| (j, (h.2 - q).length())).filter(|(_, d)| *d < 22.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(j, _)| j);
     let pinch = ctx.input(|i| i.multi_touch()).filter(|m| area.contains(m.center_pos));
@@ -153,6 +165,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 *c.playing = false;
                 Some(GraphGrab::Key(i))
             }
+            _ if on_head(q) => Some(GraphGrab::Head),
             _ => Some(GraphGrab::Pan),
         };
     }
@@ -162,6 +175,10 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         c.st.graph_key = near_key(q);
         if let Some(i) = c.st.graph_key {
             *c.time = pr.keys[i].t;
+            *c.playing = false;
+        } else if q.y > area.max.y {
+            // a tap on the seconds row puts the playhead there
+            *c.time = comp.snap(to_tv(q).0).clamp(0.0, (comp.duration - frame).max(0.0));
             *c.playing = false;
         }
     }
@@ -179,6 +196,11 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         && let Some(q) = resp.interact_pointer_pos()
     {
         match c.st.graph_grab {
+            Some(GraphGrab::Head) => {
+                *c.time = comp.snap(to_tv(q).0).clamp(0.0, (comp.duration - frame).max(0.0));
+                *c.playing = false;
+                c.st.scrubbing = true;
+            }
             Some(GraphGrab::Pan) => {
                 let d = resp.drag_delta();
                 let (dt_, dv_) = (-(d.x / area.width()) as f64 * span, (d.y / area.height()) as f64 * (hi - lo));
@@ -222,6 +244,12 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         }
     }
     if resp.drag_stopped() {
+        // the finger's last spot (its last move can fall between frames)
+        if matches!(c.st.graph_grab, Some(GraphGrab::Head))
+            && let Some(q) = ctx.input(|i| i.pointer.latest_pos())
+        {
+            *c.time = comp.snap(to_tv(q).0).clamp(0.0, (comp.duration - frame).max(0.0));
+        }
         c.st.graph_grab = None;
     }
     // draw the handles, then the keys over them
@@ -231,13 +259,13 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let base = to_screen(k.t, k.v);
         pa.line_segment([base, *spot], Stroke::new(1.2, Color32::from_rgb(0xC8, 0xC8, 0xCC)));
         let held = matches!(c.st.graph_grab, Some(GraphGrab::Handle(_)));
-        pa.circle(*spot, if held { 7.0 } else { 5.5 }, theme::DEEP, Stroke::new(1.5, if *out { TEXT } else { TEXT2 }));
+        pa.circle(*spot, if held { 7.0 } else { 5.5 }, crate::ui::DEEP, Stroke::new(1.5, if *out { TEXT } else { TEXT2 }));
     }
     for (i, k) in pr.keys.iter().enumerate() {
         let at = to_screen(k.t, k.v);
         let on = picked == Some(i);
         let rr = if on { 7.0 } else { 5.0 };
-        pa.add(Shape::convex_polygon(vec![at + vec2(0.0, -rr), at + vec2(rr, 0.0), at + vec2(0.0, rr), at + vec2(-rr, 0.0)], if on { BRAND_TEXT } else { TEXT }, Stroke::new(1.0, theme::DEEP)));
+        pa.add(Shape::convex_polygon(vec![at + vec2(0.0, -rr), at + vec2(rr, 0.0), at + vec2(0.0, rr), at + vec2(-rr, 0.0)], if on { BRAND_TEXT } else { TEXT }, Stroke::new(1.0, crate::ui::DEEP)));
     }
     if let Some(i) = picked {
         let k = &pr.keys[i];
@@ -275,6 +303,8 @@ pub enum GraphGrab {
     Key(usize),
     /// one of the picked key's handles (index into that frame's handle list)
     Handle(usize),
+    /// the playhead (its knob, its line or the seconds row)
+    Head,
     Pan,
 }
 

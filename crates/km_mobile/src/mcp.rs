@@ -222,6 +222,25 @@ impl MobileApp {
                 self.open_project(i, now);
                 Ok(text(format!("created and opened {name}")))
             }
+            "add_layer" if a["type"].as_str() == Some("media") => {
+                // a video, picture or sound file already on the phone (testing; people use the gallery)
+                let (p, st, _) = self.cur()?;
+                let path = std::path::PathBuf::from(a["path"].as_str().ok_or("path is needed for a media layer")?);
+                let info = km_engine::media::probe(&path, km_core::project::MediaKind::from_path(&path))?;
+                let id = p.import(path.clone());
+                if let Some(m) = p.media.iter_mut().find(|m| m.id == id) {
+                    m.info = Some(info);
+                }
+                let name = a["name"].as_str().map(str::to_owned).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Media".into()));
+                let c = p.comp_mut();
+                let end = if info.duration > 0.0 { info.duration } else { c.duration };
+                let lid = c.add_layer(LayerKind::Media { media: id }, &name);
+                if let Some(l) = c.layers.iter_mut().find(|l| l.id == lid) {
+                    (l.start, l.end) = (0.0, end);
+                }
+                st.selected = Some(lid);
+                Ok(text(format!("added {name} ({}x{}, {:.2}s, {} fps)", info.width, info.height, info.duration, info.fps)))
+            }
             "add_layer" => {
                 let (p, st, t) = self.cur()?;
                 let c = p.comp_mut();
@@ -367,7 +386,12 @@ impl MobileApp {
                 return json!("none");
             }
             match &self.audio {
-                Some(a) if a.cache.contains_key(&m.path) => json!(if l.audio_on { "ready" } else { "ready, muted" }),
+                Some(a) if a.cache.contains_key(&m.path) => json!(match (l.audio_on, km_core::dsp::has_audio(&l.effects), a.fx.has(l.id)) {
+                    (false, ..) => "ready, muted",
+                    (true, false, _) => "ready",
+                    (true, true, true) => "ready, with its sound effects",
+                    (true, true, false) => "ready, sound effects still being made (plays dry)",
+                }),
                 Some(a) if a.errors.contains_key(&m.path) => json!(format!("error: {}", a.errors[&m.path])),
                 _ => json!("loading"),
             }

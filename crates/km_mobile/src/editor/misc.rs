@@ -4,7 +4,8 @@ use super::{Ctx, Out};
 use crate::ui::{self, Icon};
 use egui::{Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use km_core::project::{LayerKind, Marker, Project, Slider};
-use km_engine::theme::{self, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::LINE;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -14,7 +15,7 @@ fn list_row(ui: &mut Ui, ic: Icon, name: &str, meta: &str, on: bool) -> egui::Re
     let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
     let p = ui.painter();
     if on {
-        p.rect_filled(r, 0.0, theme::SELECTED);
+        p.rect_filled(r, 0.0, crate::ui::SELECTED);
     }
     ui::icon(p, Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(16.0, 16.0)), ic, TEXT2);
     ui::text_fit(p, pos2(r.min.x + 42.0, r.center().y), name, theme::body(13.0), TEXT, w - 150.0);
@@ -119,7 +120,7 @@ pub fn audio_to_keyframes(project: &mut Project, cache: Option<&HashMap<PathBuf,
 }
 
 pub fn project(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let mut pick_comp: Option<Uuid> = None;
     let mut add_comp = false;
     egui::ScrollArea::vertical().id_salt("project_panel").auto_shrink(false).show(ui, |ui| {
@@ -163,7 +164,7 @@ pub fn project(ui: &mut Ui, r: Rect, c: &mut Ctx) {
 }
 
 pub fn audio(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let t = c.t;
     let mut act: Option<(Uuid, u8)> = None;
     egui::ScrollArea::vertical().id_salt("audio_panel").auto_shrink(false).show(ui, |ui| {

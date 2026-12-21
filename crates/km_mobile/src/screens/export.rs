@@ -4,7 +4,8 @@
 use crate::ui::{self, Icon};
 use crate::{MobileApp, RESOLUTIONS, Screen};
 use egui::{Align2, Rect, RichText, Sense, Stroke, pos2, vec2};
-use km_engine::theme::{self, BRAND, LINE, MUTED, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 use std::path::PathBuf;
 
 const FORMATS: [&str; 3] = ["MP4", "GIF", "PNG seq"];

@@ -3,7 +3,8 @@ use crate::ui::{self, Icon, R, TOUCH};
 use crate::{ASPECTS, BACKGROUNDS, FPS, MobileApp, RESOLUTIONS, frame_size};
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use km_core::project::{Comp, Project};
-use km_engine::theme::{self, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, RAISED, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_LINE, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL, RAISED};
 
 pub struct Sheet {
     name: String,
@@ -142,7 +143,7 @@ impl MobileApp {
 fn aspect_tile(ui: &mut egui::Ui, label: &str, ratio: Option<f32>, on: bool, width: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, R, if on { theme::SELECTED } else { RAISED });
+    p.rect_filled(rect, R, if on { crate::ui::SELECTED } else { RAISED });
     if on {
         p.rect_stroke(rect, R, Stroke::new(1.0, BRAND_LINE), StrokeKind::Inside);
     }

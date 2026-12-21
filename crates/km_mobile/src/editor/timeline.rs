@@ -11,13 +11,14 @@ use crate::ui::{self, Icon};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use km_core::anim::{Ease, Prop};
 use km_core::project::{Layer, LayerKind};
-use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, RAISED2, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, RAISED2};
 
 const ROW: f32 = 34.0;
 const SUB: f32 = 28.0;
 
 fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
-    p.add(Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, Stroke::new(1.0, theme::DEEP)));
+    p.add(Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, Stroke::new(1.0, crate::ui::DEEP)));
 }
 
 /// The rows that have keyframes, with their key times.
@@ -244,17 +245,39 @@ pub enum WorkGrab {
 }
 
 /// A text button for the transport row (In / Out / Multi).
-fn text_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let w = (label.len() as f32 * 6.5 + 18.0).max(38.0);
+fn text_button(ui: &mut Ui, label: &str, active: bool, narrow: bool) -> egui::Response {
+    let w = (label.len() as f32 * 6.5 + 18.0).max(if narrow { 32.0 } else { 38.0 });
     let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
     let k = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
     let pill = Rect::from_center_size(r.center(), vec2(w - 6.0, 24.0) * k);
     if active {
-        ui.painter().rect_filled(pill, 6.0, theme::SELECTED);
+        ui.painter().rect_filled(pill, 6.0, crate::ui::SELECTED);
     }
     ui.painter().rect_stroke(pill, 6.0, Stroke::new(1.0, if active { theme::BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
     ui.painter().text(pill.center(), Align2::CENTER_CENTER, label, theme::medium(11.0), if active { BRAND_TEXT } else { TEXT2 });
     resp
+}
+
+/// Level lines of a sound inside `bar`: one line per point, as tall as the loudest peak in the
+/// time that point covers (`src` maps a screen x to the sound's own seconds), scaled to the
+/// loudest peak of the whole sound so quiet recordings still show their beats.
+fn wave(p: &egui::Painter, bar: Rect, peaks: &[f32], src: impl Fn(f32) -> f64, ink: Color32) {
+    use km_engine::audio::{PEAK_FRAMES, RATE};
+    if bar.width() < 1.0 || peaks.is_empty() {
+        return;
+    }
+    let per_sec = RATE as f64 / PEAK_FRAMES as f64;
+    let top = peaks.iter().fold(0.0f32, |a, b| a.max(*b)).max(0.05);
+    let half = (bar.height() - 3.0).max(1.0) / 2.0;
+    let mut x = bar.min.x.floor();
+    while x < bar.max.x {
+        let (a, b) = (src(x) * per_sec, src(x + 1.0) * per_sec);
+        let (i0, i1) = (a.min(b).max(0.0) as usize, (a.max(b).max(0.0) as usize + 1).min(peaks.len()));
+        let v = peaks.get(i0..i1).map(|s| s.iter().fold(0.0f32, |m, v| m.max(*v))).unwrap_or(0.0) / top;
+        let h = (half * v.min(1.0)).max(0.5);
+        p.vline(x + 0.5, bar.center().y - h..=bar.center().y + h, Stroke::new(1.0, ink));
+        x += 1.0;
+    }
 }
 
 fn has_sound(l: &Layer) -> bool {
@@ -266,30 +289,49 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     let frame = 1.0 / comp.fps;
     let t = c.t;
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, 0.0, theme::BG);
+    p.rect_filled(r, 0.0, crate::ui::BG);
 
     // ---- transport
     let tr = Rect::from_min_size(r.min, vec2(r.width(), 42.0));
-    p.text(pos2(tr.min.x + 10.0, tr.center().y), Align2::LEFT_CENTER, crate::timecode_long(t, comp.fps), theme::mono(16.0), BRAND_TEXT);
-    p.text(pos2(tr.min.x + 122.0, tr.center().y), Align2::LEFT_CENTER, format!("{} fps", comp.fps), theme::body(11.0), MUTED);
-    let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(tr.min.x + 160.0, tr.min.y), tr.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // narrow phones: the short timecode, so Playhead and Marker fit beside play
+    let narrow = tr.width() < 450.0;
+    let tc = if narrow { crate::timecode(t, comp.fps) } else { crate::timecode_long(t, comp.fps) };
+    let tc_w = p.text(pos2(tr.min.x + 10.0, tr.center().y), Align2::LEFT_CENTER, tc, theme::mono(16.0), BRAND_TEXT).width();
+    let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(tr.min.x + tc_w + 16.0, tr.min.y), tr.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
     tu.spacing_mut().item_spacing.x = 0.0;
-    let small = vec2(38.0, 40.0);
+    let small = vec2(if narrow { 34.0 } else { 38.0 }, 40.0);
     if ui::icon_button_sized(&mut tu, if *c.playing { Icon::Pause } else { Icon::Play }, TEXT, small, 16.0).clicked() {
         *c.playing = !*c.playing;
     }
     if ui::icon_button_sized(&mut tu, if c.st.muted { Icon::Mute } else { Icon::Speaker }, if c.st.muted { BRAND_TEXT } else { TEXT2 }, small, 18.0).on_hover_text("Preview sound").clicked() {
         c.st.muted = !c.st.muted;
     }
+    // the playhead's tools (cut / move to it, marker hops, lock) and a marker at it
+    let open = super::head_strip_open(c.st);
+    let hb = ui::icon_button_sized(&mut tu, Icon::Playhead, if open { BRAND_TEXT } else { TEXT2 }, small, 18.0).on_hover_text("Playhead tools");
+    if hb.clicked() {
+        super::toggle_head_strip(c, hb.rect.center_top());
+    }
+    let on_marker = {
+        let cp = c.project.comp();
+        let ms = match c.st.selected.and_then(|id| cp.layers.iter().find(|l| l.id == id)) {
+            Some(l) => &l.markers,
+            None => &cp.markers,
+        };
+        ms.iter().any(|m| (m.t - t).abs() < 0.5 / comp.fps)
+    };
+    if ui::icon_button_sized(&mut tu, Icon::Marker, if on_marker { theme::AMBER } else { TEXT2 }, small, 18.0).on_hover_text("Marker at the playhead").clicked() {
+        super::toggle_marker(c);
+    }
     tu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         // the work area's ends at the playhead (AE's B and N)
         let (wa, wb) = comp.work();
         let mut work = None;
-        if text_button(ui, "Out", false).on_hover_text("Work area ends here").clicked() {
+        if text_button(ui, "Out", false, narrow).on_hover_text("Work area ends here").clicked() {
             work = Some((wa, (t + frame).max(wa + frame)));
         }
-        if text_button(ui, "In", false).on_hover_text("Work area starts here").clicked() {
+        if text_button(ui, "In", false, narrow).on_hover_text("Work area starts here").clicked() {
             work = Some((t.min(wb - frame), wb));
         }
         if let Some((a, b)) = work {
@@ -297,7 +339,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             *c.out = super::Out::Toast(format!("Work area {} – {}", crate::timecode_long(a, comp.fps), crate::timecode_long(b, comp.fps)));
         }
         // multi-select toggle (select multiple layers for Group / Pre-comp / Copy / Delete)
-        if text_button(ui, "Multi", c.st.multi_mode).on_hover_text("Select multiple layers").clicked() {
+        if text_button(ui, "Multi", c.st.multi_mode, narrow).on_hover_text("Select multiple layers").clicked() {
             c.st.multi_mode = !c.st.multi_mode;
             if c.st.multi_mode {
                 if let Some(id) = c.st.selected
@@ -328,12 +370,14 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         }
     });
 
+    super::head_strip(ui, r.x_range(), c);
+
     // ---- multi-select action bar when Multi mode is active
     let mut top_y = tr.max.y;
     if c.st.multi_mode {
         let mbar = Rect::from_min_size(pos2(r.min.x, top_y), vec2(r.width(), 34.0));
         top_y = mbar.max.y;
-        p.rect_filled(mbar, 0.0, theme::PANEL);
+        p.rect_filled(mbar, 0.0, crate::ui::PANEL);
         p.hline(mbar.x_range(), mbar.max.y - 0.5, Stroke::new(1.0, LINE));
         let sel_ids = super::selected_ids(c.st, &comp);
         let cnt = sel_ids.len();
@@ -344,7 +388,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         for (idx, lbl, ok) in [(0u8, "Group", cnt >= 1), (1, "Pre-comp", cnt >= 1), (2, "Copy", cnt >= 1), (3, "Del", cnt >= 1), (4, "Done", true)] {
             let bw = (lbl.len() as f32 * 6.5 + 16.0).max(40.0);
             let (br, bresp) = mu.allocate_exact_size(vec2(bw, 26.0), Sense::click());
-            let fill = if idx == 4 { BRAND } else if ok { theme::RAISED } else { theme::BG };
+            let fill = if idx == 4 { BRAND } else if ok { crate::ui::RAISED } else { crate::ui::BG };
             let col = if idx == 4 { Color32::WHITE } else if idx == 3 && ok { Color32::from_rgb(0xFF, 0x6B, 0x6B) } else if ok { TEXT } else { MUTED.gamma_multiply(0.5) };
             mu.painter().rect_filled(br, 6.0, fill);
             mu.painter().text(br.center(), Align2::CENTER_CENTER, lbl, theme::medium(11.0), col);
@@ -410,10 +454,15 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     // (the ends are kept by the momentum scroller below, which lets them stretch and spring back)
     // keep the playhead in view while playing
     let span = (lanes.width() / pps) as f64;
-    if *c.playing && (t < c.st.view_t0 || t > c.st.view_t0 + span * 0.95) {
-        c.st.view_t0 = (t - span * 0.1).clamp(0.0, max_t0);
+    if c.st.lock_head {
+        // the playhead sits in the middle; the comp's ends may scroll up to it
+        c.st.view_t0 = *c.time - span * 0.5;
+        crate::motion::stop(ui.ctx(), ui.scope_id().with("tl_x"));
+    } else if (*c.playing || c.st.reveal) && (t < c.st.view_t0 || t > c.st.view_t0 + span * 0.95) {
+        c.st.view_t0 = (t - span * if c.st.reveal { 0.5 } else { 0.1 }).clamp(0.0, max_t0);
         crate::motion::stop(ui.ctx(), ui.scope_id().with("tl_x"));
     }
+    c.st.reveal = false;
     let t0 = c.st.view_t0;
     let x_of = |tt: f64| lanes.min.x + ((tt - t0) as f32) * pps;
     p.hline(r.x_range(), ruler.max.y - 0.5, Stroke::new(1.0, LINE));
@@ -432,6 +481,14 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             lp.text(pos2(x + 2.0, ruler.min.y + 22.0), Align2::LEFT_CENTER, format!("{}s", tick), theme::mono(10.0), MUTED);
         }
         tick += step;
+    }
+    // comp markers: small flags on the ruler (tap Marker with no layer picked)
+    for m in &comp.markers {
+        let x = x_of(m.t);
+        if x >= lanes.min.x - 6.0 && x <= lanes.max.x + 6.0 {
+            let top = pos2(x, ruler.max.y - 13.0);
+            lp.add(egui::Shape::convex_polygon(vec![top, top + vec2(7.0, 0.0), top + vec2(7.0, 6.0), top + vec2(3.5, 9.0), top + vec2(0.0, 6.0)], theme::AMBER, Stroke::NONE));
+        }
     }
     // ---- work area: drag an end to set it, the middle to slide it, double-tap for the whole comp
     let dnd_active = c.st.dnd.is_some();
@@ -517,7 +574,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let g2 = fp.layout_no_wrap(txt, theme::mono(12.0), Color32::WHITE);
         let tip = Rect::from_center_size(pos2(x.clamp(lanes.min.x + 50.0, lanes.max.x - 50.0), ruler.min.y - 14.0), g2.size() + vec2(14.0, 8.0));
         ui::shadow(&fp, tip, 6.0, 6.0, 1.0);
-        fp.rect_filled(tip, 6.0, theme::RAISED2);
+        fp.rect_filled(tip, 6.0, crate::ui::RAISED2);
         fp.galley(tip.center() - g2.size() / 2.0, g2, Color32::WHITE);
     }
 
@@ -856,8 +913,17 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     }
     // sideways and up/down with momentum and a rubber band at the ends (one axis per drag)
     let finger = drag.is_pointer_button_down_on() && c.st.grab.is_none() && !pinching;
-    let vx = crate::motion::kinetic(ui.ctx(), ui.scope_id().with("tl_x"), c.st.view_t0 as f32 * pps, -pan.x, finger && c.st.drag_axis == Some(true), 0.0, max_t0 as f32 * pps, lanes.width());
-    c.st.view_t0 = (vx / pps) as f64;
+    if c.st.lock_head {
+        // locked: a sideways drag moves time under the fixed playhead (CapCut's timeline)
+        if finger && c.st.drag_axis == Some(true) && pan.x != 0.0 {
+            *c.time = (*c.time - (pan.x / pps) as f64).clamp(0.0, comp.duration - frame);
+            *c.playing = false;
+            c.st.scrubbing = true;
+        }
+    } else {
+        let vx = crate::motion::kinetic(ui.ctx(), ui.scope_id().with("tl_x"), c.st.view_t0 as f32 * pps, -pan.x, finger && c.st.drag_axis == Some(true), 0.0, max_t0 as f32 * pps, lanes.width());
+        c.st.view_t0 = (vx / pps) as f64;
+    }
     c.st.row_off = crate::motion::kinetic(ui.ctx(), ui.scope_id().with("tl_y"), c.st.row_off, -pan.y, finger && c.st.drag_axis == Some(false), 0.0, max_off, rows_area.height());
     // still holding (no drag yet): keep the frames coming so the hold can be noticed
     if drag.is_pointer_button_down_on() && c.st.grab.is_none() {
@@ -943,7 +1009,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         if lifted == Some(lid) {
             // keep a recessed drop-slot placeholder instead of hiding the layer completely
             let slot = row.shrink2(vec2(6.0, 3.0));
-            rp.rect(slot, 6.0, theme::SELECTED.gamma_multiply(0.35), Stroke::new(1.0, BRAND.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+            rp.rect(slot, 6.0, crate::ui::SELECTED.gamma_multiply(0.35), Stroke::new(1.0, BRAND.gamma_multiply(0.55)), egui::StrokeKind::Inside);
             continue;
         }
         match kind {
@@ -951,7 +1017,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 let is_multi = c.st.multi.contains(&l.id);
                 let on = c.st.selected == Some(l.id) || is_multi;
                 if on {
-                    rp.rect_filled(row, 0.0, theme::SELECTED);
+                    rp.rect_filled(row, 0.0, crate::ui::SELECTED);
                 }
                 rp.hline(row.x_range(), row.max.y - 0.5, Stroke::new(1.0, Color32::from_white_alpha(8)));
                 // twirl (or checkbox in multi-select mode)
@@ -1029,7 +1095,9 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 let sliding = matches!(c.st.grab, Some(Grab::BarSlide { layer, .. }) if layer == l.id);
                 let slide_k = crate::motion::spring(&ctx, egui::Id::unique(("bar_lift", l.id)), if sliding { 1.0 } else { 0.0 }, crate::motion::POP);
                 let sway_y = if slide_k > 0.01 { (ctx.input(|i| i.time) as f32 * 7.0).sin() * 1.1 * slide_k - 1.5 * slide_k } else { 0.0 };
-                let bar = Rect::from_min_max(pos2(x_of(l.start), row.min.y + 8.0), pos2(x_of(l.end), row.max.y - 8.0))
+                // a layer with sound gets a taller bar: its level lines need the room
+                let inset = if has_sound(l) { 4.0 } else { 8.0 };
+                let bar = Rect::from_min_max(pos2(x_of(l.start), row.min.y + inset), pos2(x_of(l.end), row.max.y - inset))
                     .expand2(vec2(0.0, 1.5 * slide_k))
                     .translate(vec2(0.0, sway_y));
                 let col = label_color(l);
@@ -1040,6 +1108,14 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     bp.rect_filled(bar, 4.0, col.gamma_multiply(0.35));
                 } else {
                     bp.rect_filled(bar, 4.0, if on { col } else { col.gamma_multiply(0.8) });
+                }
+                // the layer's sound as thin level lines inside its bar (to find the beats by eye)
+                if let LayerKind::Media { media } = l.kind
+                    && let Some(m) = c.project.media.iter().find(|m| m.id == media)
+                    && let Some(pk) = c.audio_cache.and_then(|ac| ac.get(&m.path)).map(|d| &d.peaks)
+                {
+                    let ink = if l.audio_on { Color32::from_white_alpha(170) } else { Color32::from_white_alpha(60) };
+                    wave(&bp, bar.intersect(lanes), pk, |x| l.source_time(time_at(x)), ink);
                 }
                 if on {
                     bp.rect_stroke(bar, 4.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);
@@ -1058,7 +1134,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                         bp.add(Shape::convex_polygon(
                             vec![mq + vec2(0.0, -3.5), mq + vec2(3.5, 0.0), mq + vec2(0.0, 4.5), mq + vec2(-3.5, 0.0)],
                             Color32::from_rgb(0xFF, 0xC8, 0x45),
-                            Stroke::new(0.8, theme::DEEP),
+                            Stroke::new(0.8, crate::ui::DEEP),
                         ));
                     }
                 }
@@ -1100,9 +1176,9 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 let col = if e.enabled { TEXT2 } else { MUTED };
                 let badge = Rect::from_center_size(pos2(row.min.x + 56.0, row.center().y), vec2(22.0, 16.0));
                 if e.enabled {
-                    rp.rect_filled(badge, 3.0, theme::SELECTED);
+                    rp.rect_filled(badge, 3.0, crate::ui::SELECTED);
                 }
-                rp.rect_stroke(badge, 3.0, Stroke::new(1.0, if e.enabled { BRAND_TEXT } else { theme::LINE }), egui::StrokeKind::Inside);
+                rp.rect_stroke(badge, 3.0, Stroke::new(1.0, if e.enabled { BRAND_TEXT } else { crate::ui::LINE }), egui::StrokeKind::Inside);
                 rp.text(badge.center(), Align2::CENTER_CENTER, "fx", theme::mono(9.0), if e.enabled { BRAND_TEXT } else { MUTED });
                 ui::text_fit(&rp, pos2(row.min.x + 72.0, row.center().y), e.kind.name(), theme::body(11.0), col, (lanes.min.x - row.min.x - 78.0).max(16.0));
                 let fx_key = format!("__fx__:{k}");
@@ -1132,7 +1208,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let g2 = fp.layout_no_wrap(txt, theme::mono(12.0), Color32::WHITE);
         let tip = Rect::from_center_size(pos2(x.clamp(lanes.min.x + 56.0, lanes.max.x - 56.0), ruler.min.y - 14.0), g2.size() + vec2(14.0, 8.0));
         ui::shadow(&fp, tip, 6.0, 6.0, 1.0);
-        fp.rect_filled(tip, 6.0, theme::RAISED2);
+        fp.rect_filled(tip, 6.0, crate::ui::RAISED2);
         fp.galley(tip.center() - g2.size() / 2.0, g2, Color32::WHITE);
     }
     if let Some((lid, idx)) = toggle_fx
@@ -1166,7 +1242,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let row = Rect::from_center_size(pos2(r.center().x + sway_x, lf.y + bob), vec2(r.width() - 8.0, ROW) * (1.0 + 0.04 * k));
         let fp = top_p.with_clip_rect(rows_area.expand2(vec2(16.0, ROW + 24.0)));
         ui::shadow(&fp, row, 8.0, 14.0 * k.max(0.1), k);
-        fp.rect(row, 8.0, theme::RAISED2, Stroke::new(1.5, BRAND), egui::StrokeKind::Inside);
+        fp.rect(row, 8.0, crate::ui::RAISED2, Stroke::new(1.5, BRAND), egui::StrokeKind::Inside);
         fp.rect_filled(Rect::from_center_size(pos2(row.min.x + 18.0, row.center().y), vec2(8.0, 8.0)), 2.0, label_color(l));
         ui::text_fit(&fp, pos2(row.min.x + 32.0, row.center().y), &l.name, theme::medium(13.0), TEXT, lanes.min.x - row.min.x - 36.0);
         let bar = Rect::from_min_max(pos2(x_of(l.start).max(lanes.min.x), row.min.y + 8.0), pos2(x_of(l.end).min(lanes.max.x), row.max.y - 8.0));

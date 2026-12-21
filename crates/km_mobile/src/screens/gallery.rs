@@ -155,7 +155,7 @@ impl MobileApp {
                         let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
                         let r = theme::scaled(r, press);
                         let p = ui.painter();
-                        p.rect_filled(r, 2.0, theme::RAISED);
+                        p.rect_filled(r, 2.0, crate::ui::RAISED);
                         if !self.gallery.thumbs.contains_key(&i)
                             && self.gallery.asked_thumbs.insert(i)
                             && let Some(w) = &self.gallery.worker

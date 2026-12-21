@@ -4,7 +4,8 @@ use super::Ctx;
 use crate::ui::{self, Icon};
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use km_core::expr::{self, Expr};
-use km_engine::theme::{self, BRAND_TEXT, LINE, MUTED, RAISED2, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, RAISED2};
 use uuid::Uuid;
 
 const ERR_COL: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);

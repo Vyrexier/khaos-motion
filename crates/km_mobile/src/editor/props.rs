@@ -8,7 +8,8 @@ use km_core::anim::Prop;
 use km_core::fx::ParamUi;
 use km_core::path::{Mask, MaskMode, Path, Vertex};
 use km_core::project::{BlendMode, LayerKind, LightKind, Material, Matte, MatteMode, Primitive, Three};
-use km_engine::theme::{self, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_LINE, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 use uuid::Uuid;
 
 const ERR_COL: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x6B);
@@ -77,7 +78,7 @@ fn prop_row(ui: &mut Ui, name: &str, props: &mut [&mut Prop], t: f64, time: &mut
         MUTED.gamma_multiply(0.55)
     };
     if expr_on || expr_err {
-        ru.painter().rect_filled(Rect::from_center_size(er.center(), vec2(18.0, 18.0)), 4.0, if expr_err { ERR_COL.gamma_multiply(0.2) } else { theme::SELECTED });
+        ru.painter().rect_filled(Rect::from_center_size(er.center(), vec2(18.0, 18.0)), 4.0, if expr_err { ERR_COL.gamma_multiply(0.2) } else { crate::ui::SELECTED });
     }
     ru.painter().text(er.center(), Align2::CENTER_CENTER, "=", theme::mono(13.0), ecol);
     let open_expr = eresp.on_hover_text("Expression (wiggle, loop)").clicked();
@@ -146,7 +147,7 @@ fn swatches(ui: &mut Ui, color: &mut [u8; 3]) {
             let hue: Color32 = egui::ecolor::Hsva::new(k as f32 / 24.0, 0.85, 1.0, 1.0).into();
             ui.painter().add(egui::Shape::convex_polygon(vec![c, c + vec2(a0.cos(), a0.sin()) * 14.0, c + vec2(a1.cos(), a1.sin()) * 14.0], hue, Stroke::NONE));
         }
-        ui.painter().circle(c, 8.0, Color32::from_rgb(color[0], color[1], color[2]), Stroke::new(1.5, theme::BG));
+        ui.painter().circle(c, 8.0, Color32::from_rgb(color[0], color[1], color[2]), Stroke::new(1.5, crate::ui::BG));
         if custom || open {
             ui.painter().circle_stroke(c, 15.5, Stroke::new(2.0, BRAND_TEXT));
         }
@@ -255,7 +256,7 @@ fn free_color(ui: &mut Ui, id: egui::Id, color: &mut [u8; 3]) {
         ui.painter().text(pos2(sw_r.max.x + 10.0, hr.center().y), Align2::LEFT_CENTER, "HEX", theme::mono(11.0), MUTED);
         let box_r = Rect::from_min_max(pos2(sw_r.max.x + 42.0, hr.min.y + 1.0), pos2(hr.max.x, hr.max.y - 1.0));
         let hex_focus = ui.ctx().data(|d| d.get_temp::<bool>(id.with("hex_foc"))).unwrap_or(false);
-        ui.painter().rect(box_r, 8.0, theme::DEEP, Stroke::new(1.0, if hex_focus { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+        ui.painter().rect(box_r, 8.0, crate::ui::DEEP, Stroke::new(1.0, if hex_focus { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
         let te = ui::field_text(ui, box_r.shrink2(vec2(10.0, 0.0)), &mut hex_str, "#RRGGBB", theme::mono(13.0));
         let hex_is_foc = te.has_focus();
         ui.ctx().data_mut(|d| d.insert_temp(id.with("hex_foc"), hex_is_foc));
@@ -286,7 +287,7 @@ fn free_color(ui: &mut Ui, id: egui::Id, color: &mut [u8; 3]) {
             if last_rgb != Some(*color) && !was_foc {
                 buf = color[ch].to_string();
             }
-            ui.painter().rect(cell, 8.0, theme::DEEP, Stroke::new(1.0, if was_foc { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
+            ui.painter().rect(cell, 8.0, crate::ui::DEEP, Stroke::new(1.0, if was_foc { BRAND_LINE } else { LINE }), egui::StrokeKind::Inside);
             ui.painter().text(pos2(cell.min.x + 10.0, cell.center().y), Align2::LEFT_CENTER, CH_LABELS[ch].0, theme::mono(11.0), CH_LABELS[ch].1);
             let vr = Rect::from_min_max(pos2(cell.min.x + 24.0, cell.min.y), pos2(cell.max.x - 6.0, cell.max.y));
             let rresp = ui::field_text(ui, vr, &mut buf, "0", theme::mono(13.0));
@@ -375,6 +376,99 @@ fn letter_presets(ui: &mut Ui, effects: &mut Vec<km_core::fx::Effect>, t: f64) {
             }
         }
     });
+}
+
+/// Frame blending of a video layer (AE Frame Blending): Off repeats frames where it plays slow,
+/// Mix cross-fades the two nearest, Optical flow and AI make real in-between frames once (a
+/// copy with 2, 4 or 8 times the frames, kept in the cache).
+fn frame_blend_rows(ui: &mut Ui, l: &mut km_core::project::Layer, path: &std::path::Path, info: km_core::project::MediaInfo, fps: f64) {
+    use km_core::project::FrameBlend;
+    let factor = match l.frame_blend {
+        FrameBlend::Flow { factor } | FrameBlend::Ai { factor } => factor,
+        _ => 4,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(40.0);
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (label, fb) in [("Off", FrameBlend::Off), ("Mix", FrameBlend::Mix), ("Optical flow", FrameBlend::Flow { factor }), ("AI", FrameBlend::Ai { factor })] {
+            let on = std::mem::discriminant(&l.frame_blend) == std::mem::discriminant(&fb);
+            if ui::chip(ui, label, on).clicked() && !on {
+                l.frame_blend = fb;
+            }
+        }
+    });
+    let (FrameBlend::Flow { factor } | FrameBlend::Ai { factor }) = &mut l.frame_blend else {
+        sub_caption(ui, "For slow motion: Mix fades between frames, Optical flow and AI draw new ones");
+        return;
+    };
+    pick_row(ui, "Frames ×", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for f in [8u32, 4, 2] {
+            if ui::chip(ui, &format!("{f}×"), *factor == f).clicked() {
+                *factor = f;
+            }
+        }
+    });
+    let factor = *factor;
+    // new frames are made only for the part the layer plays slowly
+    let Some(span) = km_engine::flow::slow_span(l, fps, info.duration) else {
+        sub_caption(ui, "Slow the layer down (Time remap) and the new frames are made for the slow part");
+        return;
+    };
+    let status = match l.frame_blend {
+        FrameBlend::Flow { .. } => {
+            km_engine::flow::ensure(path, info, factor, span);
+            match km_engine::flow::state(path, factor, span) {
+                Some(km_engine::flow::State::Ready) => format!("Ready: smooth down to {}% speed", 100 / factor),
+                Some(km_engine::flow::State::Building(k)) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    format!("Making the in-between frames… {:.0}%  (plays with Mix until done)", k * 100.0)
+                }
+                Some(km_engine::flow::State::Failed(e)) => format!("Couldn't make them: {e}"),
+                None => String::new(),
+            }
+        }
+        _ => {
+            use km_engine::ai::{self, RIFE, State};
+            if ai::model_ready(&RIFE) {
+                ai::ensure_rife(path, info, factor, span);
+                match ai::rife_state(path, factor, span) {
+                    Some(State::Ready) => format!("Ready: smooth down to {}% speed", 100 / factor),
+                    Some(State::Building(k)) => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                        format!("RIFE is drawing the in-between frames… {:.0}%  (plays with Mix until done)", k * 100.0)
+                    }
+                    Some(State::Failed(e)) => format!("RIFE couldn't make them: {e}"),
+                    None => String::new(),
+                }
+            } else {
+                match ai::model_state(&RIFE) {
+                    Some(State::Building(k)) => {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                        format!("Downloading RIFE… {:.0}%", k * 100.0)
+                    }
+                    state => {
+                        // nothing is fetched before the person taps the button
+                        if let Some(State::Failed(e)) = state {
+                            sub_caption(ui, &format!("The download failed: {e}"));
+                        }
+                        sub_caption(ui, &format!("AI frames need the RIFE 4.25 model: a {} MB download, once", ai::download_mb(&RIFE)));
+                        ui.horizontal(|ui| {
+                            ui.add_space(40.0);
+                            if ui::button(ui, &format!("Download RIFE ({} MB)", ai::download_mb(&RIFE)), true, vec2(200.0, 36.0), None).clicked() {
+                                ai::start_model_download(&RIFE, || {});
+                            }
+                        });
+                        sub_caption(ui, RIFE.credit);
+                        String::new()
+                    }
+                }
+            }
+        }
+    };
+    if !status.is_empty() {
+        sub_caption(ui, &status);
+    }
 }
 
 /// A small grey heading inside a section.
@@ -512,7 +606,7 @@ fn make_mask_path(hw: f64, hh: f64, ellipse: bool) -> Path {
 }
 
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let Some(id) = c.st.selected else {
         comp_settings(ui, c);
         return;
@@ -740,6 +834,18 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 if let LayerKind::Particles(ps) = &mut l.kind {
                     particle_rows(ui, ps, t, time, playing, &mut expr_hit);
                 }
+            }
+        }
+        // a video's slow parts: how the frames between its own frames are made
+        let video = match c.project.comp().layers[li].kind {
+            LayerKind::Media { media } => c.project.media.iter().find(|m| m.id == media && m.kind == km_core::project::MediaKind::Video).and_then(|m| m.info.map(|i| (m.path.clone(), i))),
+            _ => None,
+        };
+        if let Some((path, info)) = video {
+            divider(ui);
+            if section(ui, st, "p.blend", "Frame blending", |_| {}) {
+                let fps = c.project.comp().fps;
+                frame_blend_rows(ui, &mut c.project.comp_mut().layers[li], &path, info, fps);
             }
         }
         divider(ui);

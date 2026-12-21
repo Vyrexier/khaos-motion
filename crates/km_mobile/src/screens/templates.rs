@@ -303,7 +303,7 @@ fn draw_art(p: &egui::Painter, r: Rect, k: usize) {
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
     match k {
         0 => {
-            clip.rect_filled(r, ui::R, theme::SELECTED);
+            clip.rect_filled(r, ui::R, crate::ui::SELECTED);
             let card = |dx: f32, ang: f32, c: Color32| {
                 let ctr = r.center() + vec2(dx, -r.height() * 0.08);
                 let (hw, hh) = (r.width() * 0.28, r.height() * 0.31);
@@ -319,7 +319,7 @@ fn draw_art(p: &egui::Painter, r: Rect, k: usize) {
             }
         }
         1 => {
-            clip.rect_filled(r, ui::R, theme::DEEP);
+            clip.rect_filled(r, ui::R, crate::ui::DEEP);
             for (i, c) in [Color32::from_rgb(0x0E, 0x2A, 0x99), BRAND, Color32::from_rgb(0x7C, 0x9B, 0xFF)].into_iter().enumerate() {
                 let y = r.min.y + r.height() * (0.38 + 0.16 * i as f32);
                 let s = r.width() * 0.28;
@@ -327,7 +327,7 @@ fn draw_art(p: &egui::Painter, r: Rect, k: usize) {
             }
         }
         2 => {
-            clip.rect_filled(r, ui::R, theme::PANEL);
+            clip.rect_filled(r, ui::R, crate::ui::PANEL);
             clip.text(pos2(r.min.x + 14.0, r.center().y - 12.0), Align2::LEFT_CENTER, "say it", theme::medium(22.0), TEXT);
             clip.text(pos2(r.min.x + 14.0, r.center().y + 12.0), Align2::LEFT_CENTER, "louder", theme::medium(22.0), BRAND_TEXT);
         }
@@ -354,7 +354,7 @@ fn draw_art(p: &egui::Painter, r: Rect, k: usize) {
             clip.hline(r.center().x - 36.0..=r.center().x + 36.0, r.center().y + 14.0, Stroke::new(3.0, BRAND));
         }
         5 => {
-            clip.rect_filled(r, ui::R, theme::DEEP);
+            clip.rect_filled(r, ui::R, crate::ui::DEEP);
             clip.circle_filled(r.center(), r.width() * 0.32, BRAND);
             clip.circle_stroke(r.center(), r.width() * 0.36, Stroke::new(1.5, Color32::from_rgb(0xF5, 0xB8, 0x41)));
             clip.text(r.center(), Align2::CENTER_CENTER, "REVEAL", theme::medium(14.0), Color32::WHITE);

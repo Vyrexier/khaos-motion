@@ -11,7 +11,8 @@ mod templates;
 use crate::ui::{self, Icon, TOUCH};
 use crate::{MobileApp, Screen, Tab, VERSION, unix_now};
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, pos2, vec2};
-use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 
 /// Page padding of the app screens.
 pub const PAD: i8 = 20;
@@ -24,7 +25,7 @@ impl MobileApp {
         self.intro_t += ui.ctx().input(|i| i.stable_dt).min(1.0 / 30.0) as f64;
         let age = self.intro_t;
         let p = ui.painter().with_clip_rect(area);
-        p.rect_filled(area, 0.0, theme::DEEP);
+        p.rect_filled(area, 0.0, crate::ui::DEEP);
         // stripes slide in from the left, one after another
         for (k, c) in [Color32::from_rgb(0x0E, 0x2A, 0x99), BRAND, Color32::from_rgb(0x7C, 0x9B, 0xFF)].into_iter().enumerate() {
             let s = theme::expo_out(((age - 0.05 * k as f64) / 0.6) as f32);
@@ -44,7 +45,7 @@ impl MobileApp {
         p.text(c + vec2(0.0, 76.0 + (1.0 - a) * 8.0), Align2::CENTER_CENTER, "Khaos Motion", theme::medium(32.0), TEXT.gamma_multiply(a));
         p.text(c + vec2(0.0, 110.0), Align2::CENTER_CENTER, format!("v{VERSION} · open source"), theme::mono(12.0), MUTED.gamma_multiply(a));
         let bar = Rect::from_center_size(c + vec2(0.0, 156.0), vec2(area.width() - 192.0, 3.0));
-        p.rect_filled(bar, 2.0, theme::RAISED);
+        p.rect_filled(bar, 2.0, crate::ui::RAISED);
         p.rect_filled(bar.with_max_x(bar.min.x + bar.width() * theme::expo_out((age / 1.3) as f32)), 2.0, BRAND);
         p.text(bar.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Loading effects", theme::body(13.0), TEXT2.gamma_multiply(a));
         ui.ctx().request_repaint();
@@ -65,7 +66,7 @@ impl MobileApp {
         // a pill slides under the picked tab (spring), and a tapped icon gives a little bounce
         let cur = tabs.iter().position(|(t, _, _)| *t == tab).unwrap_or(0);
         let px = crate::motion::spring(ui.ctx(), egui::Id::unique("nav_pill"), x0 + (cur as f32 + 0.5) * w, crate::motion::POP);
-        ui.painter().rect_filled(Rect::from_center_size(pos2(px, rect.min.y + 24.0), vec2(56.0, 30.0)), 15.0, theme::SELECTED);
+        ui.painter().rect_filled(Rect::from_center_size(pos2(px, rect.min.y + 24.0), vec2(56.0, 30.0)), 15.0, crate::ui::SELECTED);
         for (k, (t, ic, label)) in tabs.iter().enumerate() {
             let cell = Rect::from_min_size(pos2(x0 + k as f32 * w, rect.min.y), vec2(w, rect.height()));
             let resp = ui.interact(cell, ui.scope_id().with(("nav", k)), Sense::click());

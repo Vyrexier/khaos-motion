@@ -83,7 +83,12 @@ fn rotation(f: &MediaFormat) -> i32 {
 pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     let ex = Extractor::open(path)?;
     let has_audio = ex.tracks().into_iter().any(|mut f| f.str("mime").is_some_and(|m| m.starts_with("audio/")));
-    let (_, f) = ex.video().ok_or("no video stream")?;
+    let Some((_, f)) = ex.video() else {
+        // a sound file (music, voice): only its length
+        let (_, a) = ex.first("audio/").ok_or("no picture or sound in this file")?;
+        let duration = a.i64("durationUs").unwrap_or(0) as f64 / 1e6;
+        return Ok(MediaInfo { width: 0, height: 0, fps: 0.0, duration, has_audio: true });
+    };
     let (w, h) = (f.i32("width").ok_or("no width")?, f.i32("height").ok_or("no height")?);
     // phones film portrait as landscape + a rotation flag: report the size as it is seen
     let (w, h) = if rotation(&f) % 180 == 90 { (h, w) } else { (w, h) };

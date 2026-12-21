@@ -5,6 +5,49 @@ Target device tested: Android arm64-v8a (`Vulkan · Mali-G57 MC2`) via ADB + bui
 
 ---
 
+## 2026-12-21 — Session 6: User Feedback Round (RIFE Speed, Pads, Playhead Tools, Covers, Colours, Effect Pictures, Tune)
+
+### Completed Changes
+- **RIFE 3× faster (`km_engine/src/ai.rs`)**: our own multithreaded warp replaces ONNX Runtime's GridSample (it used one core per channel; 56% of the time), and a fast mode runs every block at half the size (scale constants ×2, last block's flow ×2), patched into the model bytes at load. PC CPU per 720p frame: 1.40 s → 0.75 s (same picture) → 0.46 s (fast). `set_rife_mode(fast, npu)`; `rife_benchmark()` times CPU and NNAPI.
+- **Only the slow part (`flow.rs`, `ai.rs`, `render.rs`, `km_app/editor.rs`)**: `flow::slow_span` finds where time remap/speed is ≤ 0.95 (widened to whole seconds); optical-flow and RIFE copies cover just that span (`{stem}-{from}-{to}s.mp4`), and the renderer looks up the copy that covers the frame. Layers that aren't slowed say so instead of making a copy.
+- **Release APK (`scripts/android.ps1 -Release`)**: 21 MB, signed with the debug key so it installs over earlier builds; the APKs shipped so far were debug builds (opt-level 1).
+- **Covers from the project (`lib.rs`)**: no gallery photos; the cover is the frame at the pinned time (More › "Use this frame as the cover") or the middle of the work area.
+- **Lighter palette (`ui.rs`, `style()`)**: phone greys lifted a step; the viewer stage is a lighter grey with a shadow and 1 px outline round the frame, so the preview stands apart from the panels.
+- **Effect pictures (`lib.rs` `fx_thumbs`, `editor/effects.rs`)**: each effect rendered on a sample scene (sky, sun, card, "Fx") on the GPU, three a frame while the library is open, cached in `fxthumbs/v2`; outline/shadow/motion effects go on the text, the rest on an adjustment layer; sound effects show a speaker. Rows show the picture, name and a short description.
+- **Pad (`editor/pad.rs`)**: replaces the panels while open. Move = touchpad (+ Z strip on 3D layers), Rotate = dial (2D) or trackball with a Z ring (3D: sideways turns Y, up/down turns X), Scale = drag up / pinch; Fine ×¼; "Key here". With the Pen tool the pad moves a cursor on the preview: Add point, Curve pulls the handles.
+- **Playhead tools (`editor/mod.rs`, `timeline.rs`)**: Marker (selected layer or the comp; amber flags on the ruler), Playhead strip (cut start/end at the playhead, move start/end to it, previous/next marker), Lock (the playhead stays in the middle; dragging the timeline scrubs under it).
+- **Tune for this phone (Settings)**: times the preview at Full/Half/Quarter on the sample + Glow (GPU work waited for), picks the sharpest that keeps up with the default fps, sets the RAM cache to an eighth of the phone's RAM, tests AI frames on CPU vs NPU and keeps the faster; the findings stay listed. "Sharper AI frames" toggle.
+- **MCP**: a layer's `sound` says whether its sound effects have arrived ("with its sound effects" / "still being made").
+- **Music files on the phone (`media.rs`, `media_android.rs`)**: sound-only files were probed with FFprobe (not on Android) and failed with "FFmpeg not found"; now Android's extractor reads their length.
+- **RIFE threads**: `RifeWay { npu, threads }`; the tune also tries 4 and 2 CPU threads; our warp splits over the same count.
+
+- **Round 2 of feedback**:
+  - Tools in two rows (Settings › Editor › "Tools in two rows"): all 12 tools in view, no scrolling.
+  - Playhead and Marker moved from the tool strip to the timeline bar, beside play; the Playhead strip opens above its button and now holds Lock too. Narrow phones (< 450 pt) show the short timecode so they fit.
+  - Pad + Snap: the Pad's move goes through the viewer (`EditState::pad_raw` → `snap_spot`, shared with finger drags), so it sticks to the comp's edges and middle with the pink guides; turns stick at 15°, scale at 25%, Z at 0 (`pad::moved` keeps the unsnapped value while the finger is down).
+  - Graph editor: the playhead has a knob; dragging it, its line or the seconds row scrubs (`GraphGrab::Head`); a tap on the seconds row jumps there.
+  - 3D Custom view in the preview: Camera / Custom switch in the viewer bar when the comp has 3D layers; one finger orbits, two pinch/pan, double tap resets; 3D layers only (like the PC), floor grid, comp frame and the comp camera drawn (`Renderer::render_view`).
+
+### Tested on the Redmi Note 13 5G (release APK, arm64)
+- Tune: preview Full 110 ms / Half 26 ms / Quarter 10 ms a frame on the sample + drop shadow (1080×1920); export ≈ 9 fps; RAM 7.4 GB → cache 947 MB; AI frames at 720×1280: CPU every core 1.53 s, 4 threads 1.58 s, 2 threads 1.86 s, NNAPI 4.85 s → CPU every core (the old debug build took ~4.7 s).
+- Real RIFE job (×2, 30 new frames) took ~220 s ≈ 7 s a frame: under sustained load the phone throttles (big cores 1.84 → 0.84–1.4 GHz, little 1.75 → 0.65–1.3 GHz), so long jobs run 2–3× slower than the cool-phone test.
+- Sound effects: Echo processed in ~2 s and played with the effect (MCP status). Five effects are nearly neutral at defaults (Equalizer, Pitch Shift 0 st, Limiter, Compressor, Noise Reduction).
+- Camera: the top visible camera renders; hiding it falls back to the next.
+- The release APK must be built with `-Phone -Release` (without `-Phone` it's x86_64: INSTALL_FAILED_NO_MATCHING_ABIS).
+
+---
+
+## 2026-12-21 — Session 5: Sound Level Lines, Optical Flow and RIFE on the Phone
+
+### Completed Changes
+- **Sound level lines in layer bars (`editor/timeline.rs` `wave()`)**: layers with sound (video, separated audio) draw white level lines like the PC, one per point, as tall as the loudest peak the point covers (short hits survive zooming out), scaled to the file's loudest peak, following time remap. Sound layers get a taller bar. Uses the peaks the audio player already decoded (`audio_cache`).
+- **Frame blending section (`editor/props.rs`)** for video layers: Off / Mix / Optical flow / AI, Frames × 2/4/8, live status.
+- **Optical flow without FFmpeg (`km_engine/src/interp.rs`, `flow.rs`)**: block motion on a 3-level grey pyramid measured from the middle moment, neighbour seeds + propagation, per-pixel choice of the best-matching motion (sharp edges), covered/uncovered handling; Android builds the `factor`× copy with the phone's decoder and encoder (max 1920 px). Encoder frame-rate key capped at 60.
+- **RIFE on the phone (`km_engine/src/ai.rs`)**: ONNX Runtime 1.31 for Android (`ort` `nnapi`), NNAPI fp16 then CPU; Android `build_rife` (max 1280 px); model download through Android's HTTP (`gallery::fetch` via JNI, registered with `ai::set_fetch`) behind a Download button.
+- **Phone MCP**: `add_layer` with `type: "media"` and a `path` on the phone (for tests).
+
+---
+
 ## 2026-12-20 — Session 4: Critical Deadlock Crash Fix (Color Picker & Settings) + Clean Liquid-Glass Playhead
 
 ### Completed Changes

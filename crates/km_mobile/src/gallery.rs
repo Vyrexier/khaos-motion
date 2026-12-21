@@ -164,6 +164,43 @@ mod platform {
         r.map_err(|e| e.to_string())
     }
 
+    /// Download `url` into `to` with Android's own HTTP (it follows GitHub's redirect to its file
+    /// host, and brings its own certificates); `progress` gets the bytes so far.
+    pub fn fetch(url: &str, to: &Path, progress: &dyn Fn(u64)) -> Result<(), String> {
+        let mut file = std::fs::File::create(to).map_err(|e| e.to_string())?;
+        with_env(|env, _| {
+            let u = env.new_string(url)?;
+            let jurl = env.new_object("java/net/URL", "(Ljava/lang/String;)V", &[JValue::Object(&u)])?;
+            let conn = env.call_method(&jurl, "openConnection", "()Ljava/net/URLConnection;", &[])?.l()?;
+            env.call_method(&conn, "setConnectTimeout", "(I)V", &[JValue::Int(15_000)])?;
+            env.call_method(&conn, "setReadTimeout", "(I)V", &[JValue::Int(30_000)])?;
+            let code = env.call_method(&conn, "getResponseCode", "()I", &[])?.i()?;
+            if code / 100 != 2 {
+                return Ok(Err(format!("the server answered {code}")));
+            }
+            let input = env.call_method(&conn, "getInputStream", "()Ljava/io/InputStream;", &[])?.l()?;
+            let buf = env.new_byte_array(1 << 16)?;
+            let mut chunk = vec![0i8; 1 << 16];
+            let mut got = 0u64;
+            loop {
+                let n = env.call_method(&input, "read", "([B)I", &[JValue::Object(&buf)])?.i()?;
+                if n < 0 {
+                    break;
+                }
+                env.get_byte_array_region(&buf, 0, &mut chunk[..n as usize])?;
+                let bytes: Vec<u8> = chunk[..n as usize].iter().map(|b| *b as u8).collect();
+                if let Err(e) = file.write_all(&bytes) {
+                    return Ok(Err(e.to_string()));
+                }
+                got += n as u64;
+                progress(got);
+            }
+            env.call_method(&input, "close", "()V", &[])?;
+            env.call_method(&conn, "disconnect", "()V", &[])?;
+            Ok(Ok(()))
+        })?
+    }
+
     fn sdk(env: &mut JNIEnv) -> jni::errors::Result<i32> {
         env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()
     }
@@ -374,7 +411,7 @@ mod platform {
 
 pub use platform::{granted, publish, request};
 #[cfg(target_os = "android")]
-pub use platform::set_app;
+pub use platform::{fetch, set_app};
 
 /// Open a web page: the phone's browser on Android, the system's elsewhere.
 pub fn open_url(ctx: &egui::Context, url: &str) {

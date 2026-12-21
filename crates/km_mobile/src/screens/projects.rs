@@ -4,7 +4,8 @@ use crate::ui::{self, Icon, TOUCH};
 use crate::{MobileApp, unix_now};
 use egui::{Align2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use km_core::project::Project;
-use km_engine::theme::{self, LINE, MUTED, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 
 fn size_kb(p: &Project) -> f64 {
     serde_json::to_vec(p).map(|v| v.len()).unwrap_or(0) as f64 / 1024.0
@@ -53,7 +54,7 @@ impl MobileApp {
                     let mut pa = ui.painter().with_clip_rect(ui.clip_rect());
                     pa.set_opacity(a);
                     if resp.is_pointer_button_down_on() {
-                        pa.rect_filled(r, ui::R, theme::RAISED);
+                        pa.rect_filled(r, ui::R, crate::ui::RAISED);
                     }
                     pa.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
                     let comp = p.comp();

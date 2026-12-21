@@ -3,7 +3,8 @@
 use crate::ui::{self, Icon, TOUCH};
 use crate::MobileApp;
 use egui::{Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
-use km_engine::theme::{self, LINE, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 
 pub struct Actions {
     index: usize,
@@ -80,7 +81,7 @@ impl MobileApp {
                 let danger = id == 3;
                 let c = if danger && a.confirm_delete { Color32::from_rgb(0xFF, 0x6B, 0x6B) } else if danger { TEXT2 } else { TEXT };
                 if resp.is_pointer_button_down_on() {
-                    su.painter().rect_filled(r, ui::R, theme::RAISED);
+                    su.painter().rect_filled(r, ui::R, crate::ui::RAISED);
                 }
                 ui::icon(su.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(20.0, 20.0)), ic, c);
                 su.painter().text(pos2(r.min.x + 40.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::body(16.0), c);

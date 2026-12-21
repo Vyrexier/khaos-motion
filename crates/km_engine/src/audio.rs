@@ -246,6 +246,11 @@ impl FxCache {
         self.last.get(&l.id).cloned().unwrap_or_else(|| Arc::clone(raw))
     }
 
+    /// The layer's sound with its effects has arrived at least once (it plays that one).
+    pub fn has(&self, layer: uuid::Uuid) -> bool {
+        self.last.contains_key(&layer)
+    }
+
     /// Take finished renders; forget the ones no layer asked for this time. True if any arrived.
     pub fn collect(&mut self) -> bool {
         let mut any = false;

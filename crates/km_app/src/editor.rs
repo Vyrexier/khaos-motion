@@ -1471,7 +1471,7 @@ type Source = (std::path::PathBuf, km_core::project::MediaInfo);
 #[derive(Clone)]
 enum AiAsk {
     Depth(Source),
-    Rife(Source, u32),
+    Rife(Source, u32, crate::flow::Span),
 }
 
 fn ask_for_model(ui: &egui::Ui, ask: AiAsk) {
@@ -1559,7 +1559,7 @@ fn ai_consent_dialog(ui: &mut egui::Ui) {
             if ui.button(format!("Download {} MB", crate::ai::download_mb(m))).clicked() {
                 match ask.clone() {
                     AiAsk::Depth((path, info)) => crate::ai::start_model_download(m, move || crate::ai::ensure_depth(&path, info)),
-                    AiAsk::Rife((path, info), factor) => crate::ai::start_model_download(m, move || crate::ai::ensure_rife(&path, info, factor)),
+                    AiAsk::Rife((path, info), factor, span) => crate::ai::start_model_download(m, move || crate::ai::ensure_rife(&path, info, factor, span)),
                 }
                 close = true;
             }
@@ -3001,7 +3001,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
             ui.label(RichText::new(format!("Speed here {:.0}%  ·  ease the keys in the graph editor to ramp it", layer.speed_at(t))).font(theme::body(11.0)).color(MUTED));
         }
         if is_video {
-            frame_blend_ui(ui, layer, media_info);
+            frame_blend_ui(ui, layer, media_info, comp_fps);
         }
     }
     // path: ride along another layer's mask, or set text along this layer's own mask
@@ -3250,7 +3250,9 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
 }
 
 /// Frame blending for a video layer (AE): Off, Frame Mix, or optical flow (Pixel Motion / Twixtor-like).
-fn frame_blend_ui(ui: &mut egui::Ui, layer: &mut Layer, media: Option<(std::path::PathBuf, Option<km_core::project::MediaInfo>)>) {
+fn frame_blend_ui(ui: &mut egui::Ui, layer: &mut Layer, media: Option<(std::path::PathBuf, Option<km_core::project::MediaInfo>)>, fps: f64) {
+    // copies cover only the part the layer plays slowly
+    let span = media.as_ref().and_then(|(_, i)| *i).and_then(|i| crate::flow::slow_span(layer, fps, i.duration));
     use km_core::project::FrameBlend;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Frame blending").font(theme::body(12.0)).color(TEXT2));
@@ -3276,10 +3278,12 @@ fn frame_blend_ui(ui: &mut egui::Ui, layer: &mut Layer, media: Option<(std::path
             }
         });
         let factor = *factor;
-        if let Some((path, Some(info))) = &media {
+        if let Some((path, Some(info))) = &media
+            && let Some(span) = span
+        {
             let (path, info) = (path.clone(), *info);
-            crate::flow::ensure(&path, info, factor);
-            let (text, col) = match crate::flow::state(&path, factor) {
+            crate::flow::ensure(&path, info, factor, span);
+            let (text, col) = match crate::flow::state(&path, factor, span) {
                 Some(crate::flow::State::Ready) => ("Optical flow ready".to_owned(), MUTED),
                 Some(crate::flow::State::Building(k)) => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
@@ -3301,13 +3305,15 @@ fn frame_blend_ui(ui: &mut egui::Ui, layer: &mut Layer, media: Option<(std::path
             }
         });
         let factor = *factor;
-        if let Some((path, Some(info))) = media {
+        if let Some((path, Some(info))) = media
+            && let Some(span) = span
+        {
             ui.horizontal(|ui| {
-                if !model_gate(ui, &crate::ai::RIFE, || AiAsk::Rife((path.clone(), info), factor)) {
+                if !model_gate(ui, &crate::ai::RIFE, || AiAsk::Rife((path.clone(), info), factor, span)) {
                     return;
                 }
-                crate::ai::ensure_rife(&path, info, factor);
-                match crate::ai::rife_state(&path, factor) {
+                crate::ai::ensure_rife(&path, info, factor, span);
+                match crate::ai::rife_state(&path, factor, span) {
                     Some(crate::ai::State::Ready) => {
                         ui.label(RichText::new("AI frames ready").font(theme::body(11.0)).color(MUTED));
                     }

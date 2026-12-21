@@ -5,7 +5,8 @@ use crate::ui;
 use crate::{FPS, MobileApp, QUALITY, VERSION};
 use egui::{Align2, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use km_core::settings::UiAnimation;
-use km_engine::theme::{self, BRAND_LINE, DEEP, LINE, MUTED, TEXT};
+use km_engine::theme::{self, BRAND_LINE, MUTED, TEXT};
+use crate::ui::{DEEP, LINE};
 
 const RAM_PRESETS: [(&str, u32); 4] = [("128M", 128), ("256M", 256), ("512M", 512), ("1 GB", 1024)];
 const DISK_PRESETS: [(&str, u32); 4] = [("Off", 0), ("512M", 512), ("1 GB", 1024), ("2 GB", 2048)];
@@ -122,6 +123,11 @@ impl MobileApp {
                     ui::row(ui, "Desktop mode", Some("PC layout in the editor when sideways"), false, |ui| {
                         ui::toggle(ui, &mut self.desktop_mode);
                     });
+                    ui::row(ui, "Tools in two rows", Some("Every tool in view, no sideways scrolling"), false, |ui| {
+                        if ui::toggle(ui, &mut self.tool_rows_two) {
+                            self.save_prefs();
+                        }
+                    });
                 });
 
                 ui::group(ui, "Performance & Memory", |ui| {
@@ -156,6 +162,32 @@ impl MobileApp {
                         ui.add_space(6.0);
                         if custom_mb_box(ui, egui::Id::unique("disk_custom_mb"), &mut self.disk_cache_mb, 0, 32768, w) {
                             cache_changed = true;
+                        }
+                    });
+                    stacked_row(ui, "Tune for this phone", Some("Times the preview and the AI frames here, then picks the fastest settings"), false, |ui, w| {
+                        match &self.tune {
+                            Some(t) => {
+                                let (r, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+                                ui.painter().rect_filled(r, 3.0, crate::ui::RAISED);
+                                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(r.width() * t.progress(), r.height())), 3.0, theme::BRAND);
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(if t.progress() >= 0.8 { "Testing the AI frames… (up to a minute)" } else { "Testing the preview…" }).font(theme::body(12.0)).color(MUTED));
+                            }
+                            None => {
+                                if ui::chip(ui, if self.tune_lines.is_empty() { "Run the test" } else { "Run it again" }, false).clicked() {
+                                    self.tune = Some(crate::Tune::new());
+                                }
+                            }
+                        }
+                        for l in &self.tune_lines {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(l).font(theme::body(12.5)).color(theme::TEXT2)).wrap());
+                        }
+                    });
+                    ui::row(ui, "Sharper AI frames", Some("Slower; the fast way looks the same on most clips"), false, |ui| {
+                        if ui::toggle(ui, &mut self.rife_sharp) {
+                            km_engine::ai::set_rife_mode(!self.rife_sharp, self.rife_way);
+                            self.save_prefs();
                         }
                     });
                     ui::row(ui, "Preview cache", Some("Free cached frames in RAM and disk"), false, |ui| {

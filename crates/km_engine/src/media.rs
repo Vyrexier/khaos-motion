@@ -64,7 +64,7 @@ pub fn probe(path: &Path, kind: MediaKind) -> Result<MediaInfo, String> {
             Ok(MediaInfo { width: w, height: h, fps: 0.0, duration: 0.0, has_audio: false })
         }
         #[cfg(target_os = "android")]
-        MediaKind::Video => crate::media_android::probe(path),
+        MediaKind::Video | MediaKind::Audio => crate::media_android::probe(path),
         MediaKind::Video | MediaKind::Audio => {
             let out = tool("ffprobe")
                 .ok_or("FFmpeg not found")?

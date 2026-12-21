@@ -9,6 +9,7 @@ mod expr;
 mod graph;
 mod menu;
 mod misc;
+mod pad;
 mod props;
 mod timeline;
 mod viewer;
@@ -18,7 +19,8 @@ use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2
 use km_core::anim::Prop;
 use km_core::project::{Layer, LayerKind, LightKind, Material, Primitive, Project};
 use km_engine::render::Renderer;
-use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, LINE, MUTED, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, PANEL};
 use uuid::Uuid;
 
 /// Label colors, the same as the desktop timeline.
@@ -218,6 +220,26 @@ pub struct EditState {
     /// the Shape tool's strip of shapes is open (its middle on screen), and the + Layer strip
     shape_menu: Option<f32>,
     add_menu: Option<f32>,
+    /// the To-playhead strip (cut / move a layer's ends to the playhead, jump between markers)
+    /// the Playhead strip, opened above this spot (the top of the timeline's Playhead button)
+    head_menu: Option<Pos2>,
+    /// the playhead stays in the middle of the timeline and a sideways drag moves time under it
+    pub lock_head: bool,
+    /// bring the playhead into the timeline's view once (after a jump)
+    reveal: bool,
+    /// the move / rotate pad in place of the panels
+    pub pad: Option<pad::Mode>,
+    /// the Pad's move while a finger is on it, before Snap (the viewer places the layer)
+    pub pad_raw: Option<(f64, f64)>,
+    /// the tool strip in one scrolling row or two rows (Settings)
+    pub tool_rows: u8,
+    /// the preview shows the 3D Custom view (a free camera) instead of the comp's camera
+    pub custom_view: bool,
+    pub orbit: viewer::Orbit,
+    /// the pad's cursor for the Pen, in comp px
+    pen_cursor: Option<[f64; 2]>,
+    /// the viewer's screen points per comp pixel (last frame)
+    view_scale: f32,
     /// the keyframe tapped in the timeline (its eases and copy / paste show over it), and the
     /// copied keys: (row name, prop of the row, key)
     key_pick: Option<timeline::KeyPick>,
@@ -302,6 +324,16 @@ impl Default for EditState {
             work_grab: None,
             shape_menu: None,
             add_menu: None,
+            head_menu: None,
+            lock_head: false,
+            reveal: false,
+            pad: None,
+            pad_raw: None,
+            tool_rows: 1,
+            custom_view: false,
+            orbit: Default::default(),
+            pen_cursor: None,
+            view_scale: 1.0,
             key_pick: None,
             key_clip: Vec::new(),
             pen: None,
@@ -385,12 +417,24 @@ pub struct Env<'a> {
     pub audio_cache: Option<&'a std::collections::HashMap<std::path::PathBuf, km_engine::audio::Decoded>>,
 }
 
+/// Where the app leaves the effect library's pictures (egui data, `Arc<HashMap<name, texture>>`).
+pub const FX_THUMBS: &str = "fx_thumbs";
+
+impl EditState {
+    /// The effect library is on screen (its pictures are being made).
+    pub fn shows_effects(&self) -> bool {
+        self.panels.contains(&Panel::Effects) || self.desk_right == Panel::Effects
+    }
+}
+
 pub enum Out {
     None,
     Back,
     Export,
     /// open the gallery to add a photo or video layer
     AddMedia,
+    /// the frame at the playhead becomes the project's cover
+    Cover,
     Toast(String),
 }
 
@@ -572,7 +616,7 @@ fn shape_strip(ui: &mut Ui, tools: Rect, cell: Option<Rect>, c: &mut Ctx) {
         let r = theme::scaled(r, 0.9 + 0.1 * k_open);
         let p = ui.painter();
         ui::shadow(p, r, 14.0, 12.0, k_open);
-        p.rect(r, 14.0, theme::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.rect(r, 14.0, crate::ui::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
         for (k, name) in SHAPES.iter().enumerate() {
             let cr = Rect::from_min_size(pos2(r.min.x + 6.0 + bw * k as f32, r.min.y), vec2(bw, r.height()));
             let resp = ui.interact(cr, ui.scope_id().with(("shape", k)), Sense::click());
@@ -696,7 +740,7 @@ fn add_strip(ui: &mut Ui, tools: Rect, cell: Option<Rect>, c: &mut Ctx) {
         let r = theme::scaled(r, 0.9 + 0.1 * k_open);
         let p = ui.painter();
         ui::shadow(p, r, 14.0, 12.0, k_open);
-        p.rect(r, 14.0, theme::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.rect(r, 14.0, crate::ui::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
         for (k, name) in ADD_LAYERS.iter().enumerate() {
             let cr = Rect::from_min_size(pos2(r.min.x + 6.0 + bw * (k % cols) as f32, r.min.y + 6.0 + 62.0 * (k / cols) as f32), vec2(bw, 62.0));
             let resp = ui.interact(cr, ui.scope_id().with(("add_layer", k)), Sense::click());
@@ -785,10 +829,32 @@ pub const TOOLS_H: f32 = 58.0;
 
 /// The tools row, every tool named: pick, add layer / text / shape / media, split, duplicate, delete,
 /// fit or stretch to the comp, snapping. Slides sideways when the screen is narrow.
+/// One tool: its icon over its name, lit while its menu or mode is on. True when tapped.
+fn tool_cell(ui: &Ui, cell: Rect, resp: &egui::Response, (ic, label, ok): (Icon, &str, bool), on: bool, named: bool) -> bool {
+    let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on() && ok);
+    let p = ui.painter();
+    if on {
+        p.rect_filled(theme::scaled(cell.shrink2(vec2(5.0, 5.0)), press), R, crate::ui::SELECTED);
+    }
+    let color = if !ok { MUTED.gamma_multiply(0.45) } else if on { BRAND_TEXT } else { TEXT2 };
+    let iy = if named { cell.min.y + 22.0 } else { cell.center().y };
+    let ir = theme::scaled(Rect::from_center_size(pos2(cell.center().x, iy), vec2(20.0, 20.0)), press);
+    ui::icon(p, ir, ic, color);
+    if named {
+        p.text(pos2(cell.center().x, cell.min.y + 43.0), Align2::CENTER_CENTER, label, theme::body(11.0), color);
+    }
+    resp.clicked() && ok
+}
+
+/// The tool strip's height: one row, or two (Settings › Tools in two rows) on the phone layout.
+pub fn tools_h(st: &EditState) -> f32 {
+    if st.tool_rows == 2 { TOOLS_H * 2.0 - 8.0 } else { TOOLS_H }
+}
+
 fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     ui.painter().hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, LINE));
     let sel = c.st.selected;
-    let items: [(Icon, &str, bool); 11] = [
+    let items: [(Icon, &str, bool); 12] = [
         (Icon::Select, "Select", true),
         (Icon::Plus, "Layer", true),
         (Icon::Text, "Text", true),
@@ -800,46 +866,56 @@ fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         (Icon::Fit, "Fit", sel.is_some()),
         (Icon::Stretch, "Stretch", sel.is_some()),
         (Icon::Magnet, "Snap", true),
+        (Icon::Pad, "Pad", sel.is_some() || c.st.pen.is_some()),
     ];
+    let lit = [sel.is_none(), c.st.add_menu.is_some(), false, c.st.shape_menu.is_some(), false, false, false, false, false, false, c.st.snap, c.st.pad.is_some()];
     // Desktop mode's top bar has no room for names: icons only (names on hover)
     let named = !c.compact;
-    let cell_w = if named { (r.width() / items.len() as f32).max(56.0) } else { r.width() / items.len() as f32 };
-    let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    tu.set_clip_rect(r.intersect(ui.clip_rect()));
     let mut hit = None;
     let mut add_cell = None;
     let mut shape_cell = None;
-    egui::ScrollArea::horizontal().id_salt("tools").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut tu, |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.horizontal(|ui| {
-            for (k, (ic, label, ok)) in items.iter().enumerate() {
-                let (cell, resp) = ui.allocate_exact_size(vec2(cell_w, r.height()), Sense::click());
-                let on = (k == 0 && sel.is_none()) || (k == 1 && c.st.add_menu.is_some()) || (k == 3 && c.st.shape_menu.is_some()) || (k == 10 && c.st.snap);
-                let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on() && *ok);
-                let p = ui.painter();
-                if on {
-                    p.rect_filled(theme::scaled(cell.shrink2(vec2(5.0, 5.0)), press), R, theme::SELECTED);
-                }
-                let color = if !ok { MUTED.gamma_multiply(0.45) } else if on { BRAND_TEXT } else { TEXT2 };
-                let iy = if named { cell.min.y + 22.0 } else { cell.center().y };
-                let ir = theme::scaled(Rect::from_center_size(pos2(cell.center().x, iy), vec2(20.0, 20.0)), press);
-                ui::icon(p, ir, *ic, color);
-                if named {
-                    p.text(pos2(cell.center().x, cell.min.y + 43.0), Align2::CENTER_CENTER, *label, theme::body(11.0), color);
-                }
-                let resp = if named { resp } else { resp.on_hover_text(*label) };
-                if resp.clicked() && *ok {
-                    hit = Some(k);
-                }
-                if k == 1 {
-                    add_cell = Some(cell);
-                }
-                if k == 3 {
-                    shape_cell = Some(cell);
-                }
+    if named && c.st.tool_rows == 2 {
+        // two rows, all in view
+        let cols = items.len().div_ceil(2);
+        let (cw, ch) = (r.width() / cols as f32, (r.height() - 1.0) / 2.0);
+        for (k, it) in items.iter().enumerate() {
+            let cell = Rect::from_min_size(pos2(r.min.x + cw * (k % cols) as f32, r.min.y + ch * (k / cols) as f32), vec2(cw, ch));
+            let resp = ui.interact(cell, ui.scope_id().with(("tool", k)), Sense::click());
+            if tool_cell(ui, cell, &resp, *it, lit[k], true) {
+                hit = Some(k);
             }
+            if k == 1 {
+                add_cell = Some(cell);
+            }
+            if k == 3 {
+                shape_cell = Some(cell);
+            }
+        }
+    } else {
+        let cell_w = if named { (r.width() / items.len() as f32).max(56.0) } else { r.width() / items.len() as f32 };
+        let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        tu.set_clip_rect(r.intersect(ui.clip_rect()));
+        egui::ScrollArea::horizontal().id_salt("tools").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut tu, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                for (k, it) in items.iter().enumerate() {
+                    let (cell, resp) = ui.allocate_exact_size(vec2(cell_w, r.height()), Sense::click());
+                    if tool_cell(ui, cell, &resp, *it, lit[k], named) {
+                        hit = Some(k);
+                    }
+                    if !named {
+                        resp.on_hover_text(it.1);
+                    }
+                    if k == 1 {
+                        add_cell = Some(cell);
+                    }
+                    if k == 3 {
+                        shape_cell = Some(cell);
+                    }
+                }
+            });
         });
-    });
+    }
     add_strip(ui, r, add_cell, c);
     shape_strip(ui, r, shape_cell, c);
     let Some(k) = hit else { return };
@@ -888,9 +964,191 @@ fn tools(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 *c.out = Out::Toast("This layer has no size to fit".into());
             }
         }
-        _ => {
+        10 => {
             c.st.snap = !c.st.snap;
             *c.out = Out::Toast(if c.st.snap { "Snap on: layers stick to the middle and the edges".into() } else { "Snap off".into() });
+        }
+        11 => {
+            c.st.pad = if c.st.pad.is_some() { None } else { Some(pad::Mode::Move) };
+            // the pad needs the picture in view
+            c.st.maximized = false;
+        }
+        _ => {}
+    }
+}
+
+/// The timeline's Marker button: a marker at the playhead on the picked layer, else on the
+/// comp; on a frame that has one already, it takes it away.
+pub(super) fn toggle_marker(c: &mut Ctx) {
+    let t = c.t;
+    let sel = c.st.selected;
+    let cp = c.project.comp_mut();
+    let fps = cp.fps;
+    let (markers, owner) = match sel.and_then(|id| cp.layers.iter_mut().find(|l| l.id == id)) {
+        Some(l) => (&mut l.markers, l.name.clone()),
+        None => (&mut cp.markers, "the comp".to_owned()),
+    };
+    if let Some(i) = markers.iter().position(|m| (m.t - t).abs() < 0.5 / fps) {
+        markers.remove(i);
+        *c.out = Out::Toast(format!("Marker removed from {owner}"));
+    } else {
+        markers.push(km_core::project::Marker { t, label: String::new() });
+        markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        *c.out = Out::Toast(format!("Marker on {owner} at {}", crate::timecode(t, fps)));
+    }
+}
+
+/// The timeline's Playhead button opens the Playhead strip above it.
+pub(super) fn toggle_head_strip(c: &mut Ctx, anchor: Pos2) {
+    c.st.add_menu = None;
+    c.st.shape_menu = None;
+    c.st.head_menu = if c.st.head_menu.is_some() { None } else { Some(anchor) };
+}
+
+/// The Playhead strip is open (its button is drawn lit).
+pub(super) fn head_strip_open(st: &EditState) -> bool {
+    st.head_menu.is_some()
+}
+
+const HEAD_ITEMS: [(&str, &str); 7] = [("Cut", "start"), ("Cut", "end"), ("Start", "here"), ("End", "here"), ("Prev", "marker"), ("Next", "marker"), ("Lock", "middle")];
+
+/// The To-playhead strip over the tools: a layer's start or end cut to the playhead (the picture
+/// stays where it was) or moved there whole, and the playhead to the previous / next marker.
+pub(super) fn head_strip(ui: &mut Ui, span: egui::Rangef, c: &mut Ctx) {
+    let Some(anchor) = c.st.head_menu else { return };
+    let ctx = ui.ctx().clone();
+    let k_open = crate::motion::spring(&ctx, egui::Id::unique("head_strip_k"), 1.0, crate::motion::POP);
+    let bw = ((span.span() - 24.0) / HEAD_ITEMS.len() as f32).min(62.0);
+    let size = vec2(bw * HEAD_ITEMS.len() as f32 + 12.0, 66.0);
+    let x0 = (anchor.x - size.x / 2.0).clamp(span.min + 6.0, (span.max - size.x - 6.0).max(span.min + 6.0));
+    let strip = Rect::from_min_size(pos2(x0, anchor.y - size.y - 6.0), size);
+    // the button under the anchor opens and closes it itself
+    let cell = Some(Rect::from_center_size(anchor + vec2(0.0, 20.0), vec2(40.0, 40.0)));
+    let has_layer = c.st.selected.is_some();
+    let mut pick = None;
+    egui::Area::new(egui::Id::unique("head_strip")).order(egui::Order::Foreground).fixed_pos(strip.min).show(&ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+        let r = theme::scaled(r, 0.9 + 0.1 * k_open);
+        let p = ui.painter();
+        ui::shadow(p, r, 14.0, 12.0, k_open);
+        p.rect(r, 14.0, crate::ui::RAISED2, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        for (k, (a, b)) in HEAD_ITEMS.iter().enumerate() {
+            let cr = Rect::from_min_size(pos2(r.min.x + 6.0 + bw * k as f32, r.min.y), vec2(bw, r.height()));
+            let ok = k >= 4 || has_layer;
+            let resp = ui.interact(cr, ui.scope_id().with(("head", k)), Sense::click());
+            let lit = k == 6 && c.st.lock_head;
+            if lit {
+                ui.painter().rect_filled(cr.shrink2(vec2(3.0, 6.0)), 10.0, crate::ui::SELECTED);
+            }
+            let col = if !ok { MUTED.gamma_multiply(0.5) } else if resp.is_pointer_button_down_on() || lit { BRAND_TEXT } else { TEXT2 };
+            if k == 6 {
+                ui::icon(ui.painter(), Rect::from_center_size(pos2(cr.center().x, cr.min.y + 20.0), vec2(18.0, 18.0)), Icon::Lock, col);
+            } else {
+                head_glyph(ui.painter(), Rect::from_center_size(pos2(cr.center().x, cr.min.y + 20.0), vec2(34.0_f32.min(bw - 8.0), 18.0)), k, col);
+            }
+            ui.painter().text(pos2(cr.center().x, cr.min.y + 40.0), Align2::CENTER_CENTER, *a, theme::body(10.5), col);
+            ui.painter().text(pos2(cr.center().x, cr.min.y + 53.0), Align2::CENTER_CENTER, *b, theme::body(10.5), col);
+            if resp.clicked() && ok {
+                pick = Some(k);
+            }
+        }
+    });
+    if pick.is_none()
+        && ctx.input(|i| i.pointer.any_pressed())
+        && let Some(q) = ctx.input(|i| i.pointer.interact_pos())
+        && !strip.contains(q)
+        && !cell.is_some_and(|cr| cr.contains(q))
+    {
+        c.st.head_menu = None;
+    }
+    let Some(k) = pick else { return };
+    let t = *c.time;
+    if k == 6 {
+        c.st.lock_head = !c.st.lock_head;
+        c.st.head_menu = None;
+        *c.out = Out::Toast(if c.st.lock_head { "Playhead locked in the middle: drag the timeline to move time".into() } else { "Playhead unlocked".into() });
+        return;
+    }
+    if k >= 4 {
+        // markers of the comp and of every layer (beats too)
+        let comp = c.project.comp();
+        let eps = 0.5 / comp.fps;
+        let times = comp.markers.iter().chain(comp.layers.iter().flat_map(|l| l.markers.iter())).map(|m| m.t);
+        let next = if k == 4 { times.filter(|m| *m < t - eps).max_by(f64::total_cmp) } else { times.filter(|m| *m > t + eps).min_by(f64::total_cmp) };
+        match next {
+            Some(m) => {
+                *c.time = m;
+                *c.playing = false;
+                c.st.reveal = true;
+            }
+            None => *c.out = Out::Toast(if k == 4 { "No marker before the playhead".into() } else { "No marker after the playhead".into() }),
+        }
+        return;
+    }
+    // marker hops keep the strip open for the next hop; a cut or move closes it
+    c.st.head_menu = None;
+    let comp = c.project.comp_mut();
+    let frame = 1.0 / comp.fps;
+    let ids = selected_ids(c.st, comp);
+    let mut done = 0;
+    for l in comp.layers.iter_mut().filter(|l| ids.contains(&l.id) && !l.locked) {
+        match k {
+            // cut: the picture stays put in time (AE Alt+[ / Alt+])
+            0 if t > l.start && t < l.end - frame => {
+                if l.source_origin.is_none() {
+                    l.source_origin = Some(l.start);
+                }
+                l.start = t;
+            }
+            1 if t > l.start + frame && t < l.end => l.end = t,
+            // move the whole layer so that end meets the playhead (AE [ / ])
+            2 => l.shift_time(t - l.start),
+            3 => l.shift_time(t - l.end),
+            _ => continue,
+        }
+        done += 1;
+    }
+    if done == 0 {
+        *c.out = Out::Toast(if k < 2 { "Put the playhead inside the layer to cut it there".into() } else { "Pick a layer first".into() });
+    }
+}
+
+/// Small drawings for the To-playhead strip: a layer bar and the playhead.
+fn head_glyph(p: &egui::Painter, r: Rect, k: usize, col: Color32) {
+    let st = Stroke::new(1.6, col);
+    let bar = |a: f32, b: f32, fill: bool| {
+        let br = Rect::from_min_max(pos2(r.min.x + a * r.width(), r.center().y - 4.0), pos2(r.min.x + b * r.width(), r.center().y + 4.0));
+        if fill { p.rect_filled(br, 2.0, col.gamma_multiply(0.55)) } else { p.rect_stroke(br, 2.0, Stroke::new(1.0, col.gamma_multiply(0.6)), egui::StrokeKind::Middle) }
+    };
+    let head = |x: f32| p.vline(r.min.x + x * r.width(), r.min.y..=r.max.y, st);
+    match k {
+        0 => {
+            bar(0.0, 0.5, false);
+            bar(0.5, 1.0, true);
+            head(0.5);
+        }
+        1 => {
+            bar(0.0, 0.5, true);
+            bar(0.5, 1.0, false);
+            head(0.5);
+        }
+        2 => {
+            bar(0.5, 0.95, true);
+            head(0.5);
+            p.arrow(pos2(r.min.x + 0.05 * r.width(), r.min.y + 2.0), vec2(r.width() * 0.3, 0.0), Stroke::new(1.2, col));
+        }
+        3 => {
+            bar(0.05, 0.5, true);
+            head(0.5);
+            p.arrow(pos2(r.max.x - 0.05 * r.width(), r.min.y + 2.0), vec2(-r.width() * 0.3, 0.0), Stroke::new(1.2, col));
+        }
+        _ => {
+            let x = if k == 4 { 0.25 } else { 0.75 };
+            let m = pos2(r.min.x + x * r.width(), r.min.y + 2.0);
+            p.add(egui::Shape::convex_polygon(vec![m, m + vec2(6.0, 0.0), m + vec2(6.0, 6.0), m + vec2(3.0, 9.0), m + vec2(0.0, 6.0)], col, Stroke::NONE));
+            head(if k == 4 { 0.75 } else { 0.25 });
+            let (from, to) = if k == 4 { (0.68, 0.36) } else { (0.32, 0.64) };
+            p.arrow(pos2(r.min.x + from * r.width(), r.max.y - 3.0), vec2((to - from) * r.width(), 0.0), Stroke::new(1.2, col));
         }
     }
 }
@@ -965,7 +1223,7 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
         let br = 28.0 + grow * 8.0;
         let bc = bin + vec2(0.0, (1.0 - show) * 80.0);
         ui::shadow(p, Rect::from_center_size(bc, vec2(br * 2.0, br * 2.0)), br, 10.0, show);
-        p.circle(bc, br, if over_bin { Color32::from_rgb(0xD9, 0x3B, 0x3B) } else { theme::RAISED2 }, Stroke::new(1.0, LINE));
+        p.circle(bc, br, if over_bin { Color32::from_rgb(0xD9, 0x3B, 0x3B) } else { crate::ui::RAISED2 }, Stroke::new(1.0, LINE));
         ui::icon(p, Rect::from_center_size(bc, vec2(20.0 + grow * 4.0, 20.0 + grow * 4.0)), Icon::Close, TEXT);
         p.text(bc + vec2(0.0, br + 14.0), Align2::CENTER_CENTER, if over_bin { "Let go to cancel" } else { "Drop here to cancel" }, theme::body(12.0), TEXT2.gamma_multiply(show.clamp(0.0, 1.0)));
         // card with real blurred shadow and lively tilt/sway
@@ -998,7 +1256,7 @@ fn drag_frame(ui: &mut Ui, area: Rect, c: &mut Ctx) {
         ui::shadow(p, card.translate(vec2(tilt * 14.0, 4.0)), 12.0 * k, 16.0, lift);
         p.add(egui::Shape::convex_polygon(
             poly,
-            if target.is_some() { BRAND } else { theme::RAISED2 },
+            if target.is_some() { BRAND } else { crate::ui::RAISED2 },
             Stroke::new(1.0, if target.is_some() { BRAND_LINE } else { LINE }),
         ));
         let ic_pos = rot(pos2(card.min.x + 22.0 * k, card.center().y));
@@ -1114,7 +1372,7 @@ fn panel_body(ui: &mut Ui, r: Rect, kind: Panel, c: &mut Ctx) {
 
 /// More: the other panels as big tiles; a tap shows that panel here.
 fn more(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let pad = 12.0;
     let w = (r.width() - pad * 3.0) / 2.0;
     for (k, kind) in Panel::MORE.iter().enumerate() {
@@ -1123,12 +1381,25 @@ fn more(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
         let cr = theme::scaled(cell, press);
         let p = ui.painter();
-        p.rect(cr, R, theme::RAISED, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.rect(cr, R, crate::ui::RAISED, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
         ui::icon(p, Rect::from_center_size(pos2(cr.min.x + 26.0, cr.min.y + 26.0), vec2(22.0, 22.0)), kind.icon(), TEXT2);
         p.text(pos2(cr.min.x + 14.0, cr.max.y - 18.0), Align2::LEFT_CENTER, kind.name(), theme::medium(14.0), TEXT);
         if resp.clicked() {
             open_panel(c.st, *kind);
         }
+    }
+    // the project's cover in Projects: this frame
+    let rows = Panel::MORE.len().div_ceil(2) as f32;
+    let cell = Rect::from_min_size(pos2(r.min.x + pad, r.min.y + pad + rows * 92.0), vec2(r.width() - pad * 2.0, 52.0));
+    let resp = ui.interact(cell, ui.scope_id().with("cover"), Sense::click());
+    let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+    let cr = theme::scaled(cell, press);
+    let p = ui.painter();
+    p.rect(cr, R, crate::ui::RAISED, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    ui::icon(p, Rect::from_center_size(pos2(cr.min.x + 26.0, cr.center().y), vec2(20.0, 20.0)), Icon::Image, TEXT2);
+    p.text(pos2(cr.min.x + 48.0, cr.center().y), Align2::LEFT_CENTER, "Use this frame as the cover", theme::medium(14.0), TEXT);
+    if resp.clicked() {
+        *c.out = Out::Cover;
     }
 }
 
@@ -1181,7 +1452,7 @@ fn panel_tabs(ui: &mut Ui, r: Rect, st: &mut EditState) {
     let tab_of = |p: Panel| Panel::TABS.iter().position(|t| *t == p || (*t == Panel::More && Panel::MORE.contains(&p)));
     if let Some(cur) = st.panels.get(st.active.min(st.panels.len().saturating_sub(1))).and_then(|p| tab_of(*p)) {
         let px = crate::motion::spring(ui.ctx(), ui.scope_id().with("tab_pill"), r.min.x + (cur as f32 + 0.5) * w, crate::motion::POP);
-        ui.painter().rect_filled(Rect::from_center_size(pos2(px, r.min.y + 21.0), vec2(52.0, 28.0)), 14.0, theme::SELECTED);
+        ui.painter().rect_filled(Rect::from_center_size(pos2(px, r.min.y + 21.0), vec2(52.0, 28.0)), 14.0, crate::ui::SELECTED);
     }
     for (k, kind) in Panel::TABS.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.min.x + k as f32 * w, r.min.y), vec2(w, r.height()));
@@ -1235,12 +1506,19 @@ fn phone_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditSta
             let vr = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), viewer_h + 36.0));
             viewer::show(ui, vr, &mut c, env);
             y = vr.max.y;
-            let tr = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), TOOLS_H));
+            let tr = Rect::from_min_size(pos2(area.min.x, y), vec2(area.width(), tools_h(c.st)));
             tools(ui, tr, &mut c);
             y = tr.max.y;
         }
     }
     let panels_r = Rect::from_min_max(pos2(area.min.x, y), pos2(area.max.x, tabs.min.y));
+    // the pad stands in for the panels while it's open
+    if st.pad.is_some() {
+        let mut c = Ctx { project, st, t, time, playing, out, compact: false, audio_cache };
+        pad::show(ui, panels_r, &mut c);
+        panel_tabs(ui, tabs, st);
+        return;
+    }
     let head = 32.0;
     let n = st.panels.len();
     let divider = if n == 2 { 18.0 } else { 0.0 };
@@ -1280,7 +1558,7 @@ fn phone_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditSta
             let dr = Rect::from_min_size(pos2(area.min.x, py), vec2(area.width(), divider));
             let resp = ui.interact(dr, ui.scope_id().with("divider"), Sense::drag());
             let p = ui.painter();
-            p.rect_filled(dr, 0.0, theme::DEEP);
+            p.rect_filled(dr, 0.0, crate::ui::DEEP);
             p.rect_filled(Rect::from_center_size(dr.center(), vec2(40.0, 4.0)), 2.0, if resp.dragged() { BRAND } else { BRAND_LINE });
             if resp.dragged() && room > 0.0 {
                 st.hidden = [false; 2];
@@ -1345,7 +1623,7 @@ fn desktop_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditS
         *out = Out::Back;
     }
     tui.label(RichText::new(&project.name).font(theme::medium(13.0)).color(TEXT));
-    egui::Frame::new().fill(theme::SELECTED).corner_radius(5).inner_margin(egui::Margin::symmetric(7, 3)).show(&mut tui, |ui| {
+    egui::Frame::new().fill(crate::ui::SELECTED).corner_radius(5).inner_margin(egui::Margin::symmetric(7, 3)).show(&mut tui, |ui| {
         ui.label(RichText::new("Desktop mode").font(theme::body(11.0)).color(BRAND_TEXT));
     });
     let (cu, cr) = (!st.undo.is_empty(), !st.redo.is_empty());
@@ -1356,7 +1634,7 @@ fn desktop_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditS
         redo(project, st);
     }
     let audio_cache = env.audio_cache;
-    let tools_w = 11.0 * 36.0;
+    let tools_w = 15.0 * 36.0;
     let (tr, _) = tui.allocate_exact_size(vec2(tools_w, 40.0), Sense::hover());
     {
         let mut c = Ctx { project, st, t, time, playing, out, compact: true, audio_cache };
@@ -1402,7 +1680,7 @@ fn desktop_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditS
         }
         panel_body(ui, Rect::from_min_max(pos2(r.min.x, head.max.y), r.max), cur, &mut c);
     }
-    ui.painter().rect_filled(bottom, 0.0, theme::BG);
+    ui.painter().rect_filled(bottom, 0.0, crate::ui::BG);
     ui.painter().hline(bottom.x_range(), bottom.min.y, Stroke::new(1.0, LINE));
     panel_body(ui, bottom, Panel::Timeline, &mut c);
 }

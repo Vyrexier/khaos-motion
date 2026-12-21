@@ -22,8 +22,8 @@ cpal = "0.18"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 uuid = "1"
 
-# AI depth / frame filling on the desktop only (Vault: 81 - AI Depth & Frame Interpolation):
-# ONNX Runtime with DirectML, so any graphics card on Windows runs it
+# AI depth / frame filling (Vault: 81 - AI Depth & Frame Interpolation): ONNX Runtime with
+# DirectML on Windows, so any graphics card runs it
 [target.'cfg(not(target_os = "android"))'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31", "directml"] }
 
@@ -31,3 +31,6 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { version = "0.9", default-features = false, features = ["media", "api-level-26"] }
 ndk-sys = { version = "0.6", features = ["media"] }
+# RIFE frames on the phone: ONNX Runtime 1.31 for Android, built in, with NNAPI (the phone's AI
+# chip) and its CPU
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31", "nnapi"] }

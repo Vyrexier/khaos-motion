@@ -5,7 +5,8 @@ use crate::ui;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use km_core::project::{Layer, Project};
 use km_engine::render::Renderer;
-use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, PANEL, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_LINE, BRAND_TEXT, TEXT, TEXT2};
+use crate::ui::PANEL;
 
 /// Corners of a layer on screen (comp px → screen through `to_screen`).
 fn layer_corners(p: &Project, l: &Layer, t: f64, r: Option<&Renderer>, to_screen: &dyn Fn(f64, f64) -> Pos2) -> Option<[Pos2; 4]> {
@@ -159,7 +160,6 @@ fn recenter(project: &mut Project, id: uuid::Uuid) {
 }
 
 fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mut Ctx) {
-    use km_core::path::{Path, Vertex};
     let presp = ui.interact(stage, ui.scope_id().with("pen"), Sense::click_and_drag());
     let to_comp = |q: Pos2| [((q.x - view.min.x) / s) as f64, ((q.y - view.min.y) / s) as f64];
     let to_scr = |p: [f64; 2]| view.min + vec2(p[0] as f32, p[1] as f32) * s;
@@ -175,40 +175,7 @@ fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mu
     let mut end = false;
     match press {
         Some(q) if done_r.contains(q) => end = true,
-        Some(q) => {
-            let cp = to_comp(q);
-            let pulling = presp.drag_started();
-            match pen.layer {
-                Some(id) if pen_path(c.project, id).is_some() => {
-                    if let Some((path, at, fill)) = pen_path(c.project, id) {
-                        let first = path.points[0].p;
-                        if path.points.len() >= 3 && (to_scr([first[0] + at[0], first[1] + at[1]]) - q).length() < 20.0 {
-                            path.closed = true;
-                            *fill = Some(km_core::shape::Fill { color: [0x1C, 0x4F, 0xFD], opacity: km_core::anim::Prop::new(100.0) });
-                            end = true;
-                        } else {
-                            path.points.push(Vertex { p: [cp[0] - at[0], cp[1] - at[1]], i: [0.0; 2], o: [0.0; 2] });
-                            pen.pull = pulling.then_some(path.points.len() - 1);
-                        }
-                    }
-                }
-                _ => {
-                    // the first point: a new shape layer standing on it, the path drawn around it
-                    let mut item = km_core::shape::Item::new(km_core::shape::Geom::Path { path: Path { points: vec![Vertex { p: [0.0; 2], i: [0.0; 2], o: [0.0; 2] }], closed: false } }, [0x1C, 0x4F, 0xFD]);
-                    item.fill = None;
-                    item.stroke = Some(km_core::shape::Stroke { color: [0x1C, 0x4F, 0xFD], width: km_core::anim::Prop::new(8.0), opacity: km_core::anim::Prop::new(100.0), cap: km_core::shape::Cap::Round, join: km_core::shape::Join::Round });
-                    let comp = c.project.comp_mut();
-                    let n = comp.layers.iter().filter(|l| matches!(l.kind, km_core::project::LayerKind::Vector(_))).count() + 1;
-                    let id = comp.add_layer(km_core::project::LayerKind::Vector(km_core::shape::Vector { items: vec![item], ..Default::default() }), &format!("Path {n}"));
-                    if let Some(l) = comp.layers.iter_mut().find(|l| l.id == id) {
-                        l.transform.x = km_core::anim::Prop::new(cp[0]);
-                        l.transform.y = km_core::anim::Prop::new(cp[1]);
-                    }
-                    pen.layer = Some(id);
-                    pen.pull = pulling.then_some(0);
-                }
-            }
-        }
+        Some(q) => end = pen_add_with(c, &mut pen, to_comp(q), 20.0 / s as f64, presp.drag_started()),
         None => {}
     }
     // pulling the new point's handles: out where the finger is, in the opposite way (smooth)
@@ -252,22 +219,97 @@ fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mu
     p.text(pos2(stage.center().x, done_r.max.y + 14.0), Align2::CENTER_TOP, hint, theme::body(12.0), TEXT);
     p.rect_filled(done_r, 17.0, BRAND);
     p.text(done_r.center(), Align2::CENTER_CENTER, "Done", theme::medium(14.0), Color32::WHITE);
-    if end {
-        // a path of one point is no shape: take it away again
-        if let Some(id) = pen.layer {
-            let short = pen_path(c.project, id).is_some_and(|(path, _, _)| path.points.len() < 2);
-            if short {
-                c.project.comp_mut().layers.retain(|l| l.id != id);
-            } else {
-                recenter(c.project, id);
-                c.st.selected = Some(id);
-            }
+    // the pad's cursor (Pad open with the Pen)
+    if c.st.pad.is_some()
+        && let Some(cur) = c.st.pen_cursor
+    {
+        let q = to_scr(cur);
+        let st = Stroke::new(1.5, Color32::WHITE);
+        p.circle_stroke(q, 9.0, Stroke::new(3.0, Color32::from_black_alpha(120)));
+        p.circle_stroke(q, 9.0, st);
+        for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
+            p.line_segment([q + d * 5.0, q + d * 16.0], st);
         }
-        c.st.pen = None;
+    }
+    if end {
+        pen_end(c, &pen);
     } else {
         c.st.pen = Some(pen);
     }
     ctx.request_repaint();
+}
+
+/// A point of the Pen at comp spot `cp` (the first one makes the shape layer). Near the first
+/// point (`close_r`, comp px) it closes the shape: true = the shape is done. `pulling`: the
+/// finger goes on to pull the point's handles.
+fn pen_add_with(c: &mut Ctx, pen: &mut Pen, cp: [f64; 2], close_r: f64, pulling: bool) -> bool {
+    use km_core::path::{Path, Vertex};
+    match pen.layer {
+        Some(id) if pen_path(c.project, id).is_some() => {
+            if let Some((path, at, fill)) = pen_path(c.project, id) {
+                let first = path.points[0].p;
+                if path.points.len() >= 3 && ((first[0] + at[0] - cp[0]).hypot(first[1] + at[1] - cp[1])) < close_r {
+                    path.closed = true;
+                    *fill = Some(km_core::shape::Fill { color: [0x1C, 0x4F, 0xFD], opacity: km_core::anim::Prop::new(100.0) });
+                    return true;
+                }
+                path.points.push(Vertex { p: [cp[0] - at[0], cp[1] - at[1]], i: [0.0; 2], o: [0.0; 2] });
+                pen.pull = pulling.then_some(path.points.len() - 1);
+            }
+        }
+        _ => {
+            // the first point: a new shape layer standing on it, the path drawn around it
+            let mut item = km_core::shape::Item::new(km_core::shape::Geom::Path { path: Path { points: vec![Vertex { p: [0.0; 2], i: [0.0; 2], o: [0.0; 2] }], closed: false } }, [0x1C, 0x4F, 0xFD]);
+            item.fill = None;
+            item.stroke = Some(km_core::shape::Stroke { color: [0x1C, 0x4F, 0xFD], width: km_core::anim::Prop::new(8.0), opacity: km_core::anim::Prop::new(100.0), cap: km_core::shape::Cap::Round, join: km_core::shape::Join::Round });
+            let comp = c.project.comp_mut();
+            let n = comp.layers.iter().filter(|l| matches!(l.kind, km_core::project::LayerKind::Vector(_))).count() + 1;
+            let id = comp.add_layer(km_core::project::LayerKind::Vector(km_core::shape::Vector { items: vec![item], ..Default::default() }), &format!("Path {n}"));
+            if let Some(l) = comp.layers.iter_mut().find(|l| l.id == id) {
+                l.transform.x = km_core::anim::Prop::new(cp[0]);
+                l.transform.y = km_core::anim::Prop::new(cp[1]);
+            }
+            pen.layer = Some(id);
+            pen.pull = pulling.then_some(0);
+        }
+    }
+    false
+}
+
+/// The Pen is done: a path of one point is no shape and goes away again.
+fn pen_end(c: &mut Ctx, pen: &Pen) {
+    if let Some(id) = pen.layer {
+        let short = pen_path(c.project, id).is_some_and(|(path, _, _)| path.points.len() < 2);
+        if short {
+            c.project.comp_mut().layers.retain(|l| l.id != id);
+        } else {
+            recenter(c.project, id);
+            c.st.selected = Some(id);
+        }
+    }
+    c.st.pen = None;
+    c.st.pad = None;
+}
+
+/// The pad's Add point: a point at its cursor.
+pub(super) fn pen_add(c: &mut Ctx, cp: [f64; 2], close_r: f64) {
+    let mut pen = c.st.pen.clone().unwrap_or_default();
+    if pen_add_with(c, &mut pen, cp, close_r, false) {
+        pen_end(c, &pen);
+    } else {
+        c.st.pen = Some(pen);
+    }
+}
+
+/// The pad with Curve on: pulls the newest point's handles by `d` comp px (smooth both ways).
+pub(super) fn pen_pull_by(c: &mut Ctx, d: [f64; 2]) {
+    let Some(id) = c.st.pen.as_ref().and_then(|p| p.layer) else { return };
+    if let Some((path, _, _)) = pen_path(c.project, id)
+        && let Some(v) = path.points.last_mut()
+    {
+        v.o = [v.o[0] + d[0], v.o[1] + d[1]];
+        v.i = [-v.o[0], -v.o[1]];
+    }
 }
 
 /// Draw a custom mask directly on the selected layer in the preview.
@@ -471,13 +513,13 @@ fn motion_path(p: &egui::Painter, ctx: &egui::Context, resp: &egui::Response, co
                     let hw = world([pt[0] + h[0], pt[1] + h[1], pt[2] + h[2]]);
                     let hs = to_screen(hw[0], hw[1]);
                     p.line_segment([sc, hs], Stroke::new(1.2, PATH_COL.gamma_multiply(0.7)));
-                    p.circle(hs, 5.5, theme::DEEP, Stroke::new(1.5, PATH_COL));
+                    p.circle(hs, 5.5, crate::ui::DEEP, Stroke::new(1.5, PATH_COL));
                     hits.push((hs, kt, part));
                 }
             }
         }
         let on_key = (kt - t).abs() < 1e-4;
-        p.rect(Rect::from_center_size(sc, vec2(9.0, 9.0)), 1.5, if on_key { PATH_COL } else { theme::DEEP }, Stroke::new(1.5, PATH_COL), egui::StrokeKind::Middle);
+        p.rect(Rect::from_center_size(sc, vec2(9.0, 9.0)), 1.5, if on_key { PATH_COL } else { crate::ui::DEEP }, Stroke::new(1.5, PATH_COL), egui::StrokeKind::Middle);
         if here.distance(sc) > 16.0 {
             hits.push((sc, kt, PathPart::Key));
         }
@@ -584,7 +626,7 @@ fn edit_masks(p: &egui::Painter, ctx: &egui::Context, resp: &egui::Response, com
                 if h != [0.0; 2] {
                     let hq = to_scr([v.p[0] + h[0], v.p[1] + h[1]]);
                     p.line_segment([q, hq], Stroke::new(1.0, MASK_COL.gamma_multiply(0.75)));
-                    p.circle(hq, 4.5, theme::DEEP, Stroke::new(1.3, MASK_COL));
+                    p.circle(hq, 4.5, crate::ui::DEEP, Stroke::new(1.3, MASK_COL));
                     hits.push((hq, mi, vi, part));
                 }
             }
@@ -626,6 +668,158 @@ fn edit_masks(p: &egui::Painter, ctx: &egui::Context, resp: &egui::Response, com
     false
 }
 
+/// Where layer `l` dragged to `(rx, ry)` lands with Snap on: its box (left, middle, right / top,
+/// middle, bottom) sticks to the comp's edges and middle within 10 screen points; the guide lines
+/// to draw go in `guides` (vertical?, at).
+#[allow(clippy::too_many_arguments)]
+fn snap_spot(project: &Project, l: &Layer, t: f64, r: Option<&Renderer>, to_screen: &dyn Fn(f64, f64) -> Pos2, view: Rect, s: f32, (rx, ry): (f64, f64), guides: &mut Vec<(bool, f64)>) -> (f64, f64) {
+    let (mut x, mut y) = (rx, ry);
+    let Some(cs) = layer_corners(project, l, t, r, to_screen) else { return (x, y) };
+    let to_comp = |q: Pos2| ((q - view.min) / s).to_pos2();
+    let pts = cs.map(to_comp);
+    let (cx0, cx1) = pts.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.x), a.1.max(q.x)));
+    let (cy0, cy1) = pts.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.y), a.1.max(q.y)));
+    let (px, py) = (l.transform.x.value_at(t), l.transform.y.value_at(t));
+    // where the box would be at the unsnapped spot
+    let (ox, oy) = (rx - px, ry - py);
+    let tol = 10.0 / s as f64;
+    let best = |edges: [f64; 3], targets: [f64; 3]| -> Option<(f64, f64)> {
+        let mut out: Option<(f64, f64)> = None;
+        for e in edges {
+            for tg in targets {
+                let dd = tg - e;
+                if dd.abs() < tol && out.is_none_or(|o| dd.abs() < o.0.abs()) {
+                    out = Some((dd, tg));
+                }
+            }
+        }
+        out
+    };
+    let comp = project.comp();
+    let (cw, ch) = (comp.width as f64, comp.height as f64);
+    let ex = [cx0 as f64 + ox, (cx0 + cx1) as f64 / 2.0 + ox, cx1 as f64 + ox];
+    let ey = [cy0 as f64 + oy, (cy0 + cy1) as f64 / 2.0 + oy, cy1 as f64 + oy];
+    if let Some((dd, g)) = best(ex, [0.0, cw / 2.0, cw]) {
+        x += dd;
+        guides.push((true, g));
+    }
+    if let Some((dd, g)) = best(ey, [0.0, ch / 2.0, ch]) {
+        y += dd;
+        guides.push((false, g));
+    }
+    (x, y)
+}
+
+/// The 3D Custom view's free camera (not saved in the project), like the PC's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Orbit {
+    target: [f64; 3],
+    yaw: f64,
+    pitch: f64,
+    dist: f64,
+    /// false until placed around the comp the first time (and after a double tap)
+    set: bool,
+}
+
+/// The 3D Custom view (like the PC's): the 3D layers seen from a free camera. One finger turns
+/// it around the scene, two fingers zoom and move it, a double tap puts it back. 2D layers belong
+/// to the comp camera's picture, so they're left out; a floor grid, the comp's frame and its
+/// camera show where things are.
+#[allow(clippy::too_many_arguments)]
+fn custom_view(ui: &mut Ui, ctx: &egui::Context, stage: Rect, gpu: Option<(&mut Renderer, &eframe::egui_wgpu::RenderState)>, c: &mut Ctx, comp: &km_core::project::Comp, t: f64, res: f32) {
+    use km_core::project::LayerKind;
+    use km_core::three::Camera;
+    let zoom0 = km_core::project::default_zoom(comp.width);
+    let (w, h) = (comp.width as f64, comp.height as f64);
+    if !c.st.orbit.set {
+        c.st.orbit = Orbit { target: [w / 2.0, h / 2.0, 0.0], yaw: -35.0, pitch: -20.0, dist: zoom0 * 2.4, set: true };
+    }
+    let fit_r = stage.shrink(10.0);
+    let fit = (fit_r.width() / comp.width as f32).min(fit_r.height() / comp.height as f32).max(0.01);
+    let frame = Rect::from_center_size(fit_r.center(), vec2(comp.width as f32, comp.height as f32) * fit);
+    let resp = ui.interact(stage, ui.scope_id().with("custom_view"), Sense::click_and_drag());
+    let o = &mut c.st.orbit;
+    let gesture = ctx.input(|i| i.multi_touch()).filter(|g| stage.contains(g.center_pos));
+    let wheel = if ui.rect_contains_pointer(stage) { ctx.input(|i| i.zoom_delta()) } else { 1.0 };
+    if let Some(g) = gesture {
+        // world units per screen point at the target's depth
+        let k = o.dist / zoom0 / fit as f64;
+        let now = Camera::orbit(o.target, o.yaw, o.pitch, o.dist, zoom0, [0.0; 2]);
+        let (ax, ay) = (now.axis(0), now.axis(1));
+        for i in 0..3 {
+            o.target[i] -= (ax[i] * g.translation_delta.x as f64 + ay[i] * g.translation_delta.y as f64) * k;
+        }
+        o.dist = (o.dist / g.zoom_delta.max(0.01) as f64).clamp(50.0, 1e6);
+    } else if resp.dragged() {
+        let d = resp.drag_delta();
+        o.yaw += d.x as f64 * 0.35;
+        o.pitch = (o.pitch - d.y as f64 * 0.35).clamp(-89.0, 89.0);
+    }
+    if wheel != 1.0 {
+        o.dist = (o.dist / wheel as f64).clamp(50.0, 1e6);
+    }
+    if resp.double_clicked() {
+        o.set = false;
+    }
+    let o = c.st.orbit;
+    let cam = Camera::orbit(o.target, o.yaw, o.pitch, o.dist, zoom0, [w / 2.0, h / 2.0]);
+    let mut vcomp = comp.clone();
+    vcomp.background = [0x22, 0x22, 0x26];
+    for l in vcomp.layers.iter_mut() {
+        if !km_core::three::is_3d(l) && !matches!(l.kind, LayerKind::Null | LayerKind::Group | LayerKind::Camera) {
+            l.visible = false;
+        }
+    }
+    let p = ui.painter().with_clip_rect(stage);
+    match gpu {
+        Some((r, rs)) => {
+            let (tex, _) = r.render_view(rs, &vcomp, &c.project.comps, &c.project.media, t, res, cam, 0);
+            p.image(tex, frame, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            p.rect_filled(frame, 0.0, PANEL);
+        }
+    }
+    let to_scr = |q: [f64; 3]| cam.project(q).map(|(pp, _)| frame.min + vec2(pp[0] as f32, pp[1] as f32) * fit);
+    // a 3D segment as a line on screen (sampled, so parts behind the camera just drop out)
+    let line3 = |a: [f64; 3], b: [f64; 3], st: Stroke| {
+        let pts: Vec<Option<Pos2>> = (0..=16).map(|k| {
+            let f = k as f64 / 16.0;
+            to_scr([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f])
+        }).collect();
+        for w in pts.windows(2) {
+            if let (Some(x), Some(y)) = (w[0], w[1]) {
+                p.line_segment([x, y], st);
+            }
+        }
+    };
+    // the floor under the comp
+    let grid = Stroke::new(1.0, Color32::from_white_alpha(22));
+    for k in 0..=12 {
+        let x = -w + k as f64 * w * 3.0 / 12.0;
+        line3([x, h, -zoom0 * 1.5], [x, h, zoom0 * 2.0], grid);
+        let z = -zoom0 * 1.5 + k as f64 * zoom0 * 3.5 / 12.0;
+        line3([-w, h, z], [2.0 * w, h, z], grid);
+    }
+    // the comp's frame, and the camera that films it
+    let edge = Stroke::new(1.0, Color32::from_white_alpha(60));
+    let corners = [[0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, h, 0.0], [0.0, h, 0.0]];
+    for i in 0..4 {
+        line3(corners[i], corners[(i + 1) % 4], edge);
+    }
+    let cc = Camera::of(comp, t);
+    let d = cc.zoom * 0.3;
+    let apex = cc.to_world([0.0, 0.0, 0.0]);
+    let face = [[-w, -h], [w, -h], [w, h], [-w, h]].map(|[x, y]| cc.to_world([x * 0.15, y * 0.15, d]));
+    let cam_st = Stroke::new(1.4, BRAND_TEXT);
+    for i in 0..4 {
+        line3(apex, face[i], cam_st);
+        line3(face[i], face[(i + 1) % 4], cam_st);
+    }
+    p.text(pos2(stage.min.x + 10.0, stage.min.y + 10.0), Align2::LEFT_TOP, "Custom view · drag to turn · pinch to zoom · double tap to reset", theme::body(11.0), Color32::from_white_alpha(150));
+    ctx.request_repaint();
+}
+
 /// `rect` holds the picture and, at its bottom, the 36 pt viewer bar.
 pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let ctx = ui.ctx().clone();
@@ -635,7 +829,7 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let comp = c.project.comp().clone();
     let t = c.t;
     let p = ui.painter().with_clip_rect(stage);
-    p.rect_filled(stage, 0.0, theme::DEEP);
+    p.rect_filled(stage, 0.0, crate::ui::STAGE);
     let aspect = comp.width as f32 / comp.height as f32;
     let fit = stage.shrink(10.0);
     let size = if fit.width() / fit.height() > aspect { vec2(fit.height() * aspect, fit.height()) } else { vec2(fit.width(), fit.width() / aspect) };
@@ -645,6 +839,7 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let pivot = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(fit.center()) - fit.center();
     let view = Rect::from_center_size(fit.center() + c.st.vpan, size * c.st.vzoom);
     let s = view.width() / comp.width as f32;
+    c.st.view_scale = s;
     let to_screen = |x: f64, y: f64| view.min + vec2(x as f32, y as f32) * s;
     let ppp = ctx.pixels_per_point();
     let res_base = match c.st.quality {
@@ -667,10 +862,31 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         c.st.scrub_t = t;
         (t, res_base, c.st.quality == 0 && touching && !*c.playing)
     };
+    // 3D: the Custom view instead of the comp's camera (Camera / Custom in the viewer bar)
+    let has3d = comp.layers.iter().any(km_core::three::is_3d);
+    if c.st.custom_view && has3d {
+        let gpu = match (env.renderer, env.rs) {
+            (Some(r), Some(rs)) => Some((r, rs)),
+            _ => None,
+        };
+        custom_view(ui, &ctx, stage, gpu, c, &comp, render_t, res);
+        // the Pad still moves the picked layer here (no snapping: the guides are 2D)
+        if let (Some((x, y)), Some(id)) = (c.st.pad_raw, c.st.selected)
+            && let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked)
+        {
+            l.transform.x.set_at(t, x);
+            l.transform.y.set_at(t, y);
+        }
+        viewer_bar(ui, bar, c, &comp, s, t, has3d);
+        return;
+    }
     let renderer_ref = match (env.renderer, env.rs) {
         (Some(r), Some(rs)) => {
             let (tex, _) = r.render(rs, &comp, &c.project.comps, &c.project.media, render_t, res, interactive);
+            // the frame lifts off the grey stage even when the comp is black
+            p.rect_filled(view.translate(vec2(0.0, 3.0)).expand(2.0), 2.0, Color32::from_black_alpha(70));
             p.image(tex, view, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            p.rect_stroke(view, 0.0, Stroke::new(1.0, Color32::from_white_alpha(46)), egui::StrokeKind::Outside);
             Some(&*r)
         }
         _ => {
@@ -847,43 +1063,11 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
                 let (rx, ry) = (rx + d.x as f64, ry + d.y as f64);
                 c.st.drag_raw = Some((rx, ry));
                 let id = c.st.selected.expect("checked");
-                // snap the layer's box (left, middle, right / top, middle, bottom) to the comp's
                 let (mut x, mut y) = (rx, ry);
                 if c.st.snap
                     && let Some(l) = c.project.comp().layers.iter().find(|l| l.id == id)
-                    && let Some(cs) = layer_corners(c.project, l, t, renderer_ref, &to_screen)
                 {
-                    let to_comp = |q: Pos2| ((q - view.min) / s).to_pos2();
-                    let pts = cs.map(to_comp);
-                    let (cx0, cx1) = pts.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.x), a.1.max(q.x)));
-                    let (cy0, cy1) = pts.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.y), a.1.max(q.y)));
-                    let (px, py) = (l.transform.x.value_at(t), l.transform.y.value_at(t));
-                    // where the box would be at the unsnapped spot
-                    let (ox, oy) = (rx - px, ry - py);
-                    let tol = 10.0 / s as f64;
-                    let best = |edges: [f64; 3], targets: [f64; 3]| -> Option<(f64, f64)> {
-                        let mut out: Option<(f64, f64)> = None;
-                        for e in edges {
-                            for tg in targets {
-                                let dd = tg - e;
-                                if dd.abs() < tol && out.is_none_or(|o| dd.abs() < o.0.abs()) {
-                                    out = Some((dd, tg));
-                                }
-                            }
-                        }
-                        out
-                    };
-                    let (cw, ch) = (comp.width as f64, comp.height as f64);
-                    let ex = [cx0 as f64 + ox, (cx0 + cx1) as f64 / 2.0 + ox, cx1 as f64 + ox];
-                    let ey = [cy0 as f64 + oy, (cy0 + cy1) as f64 / 2.0 + oy, cy1 as f64 + oy];
-                    if let Some((dd, g)) = best(ex, [0.0, cw / 2.0, cw]) {
-                        x += dd;
-                        guides.push((true, g));
-                    }
-                    if let Some((dd, g)) = best(ey, [0.0, ch / 2.0, ch]) {
-                        y += dd;
-                        guides.push((false, g));
-                    }
+                    (x, y) = snap_spot(c.project, l, t, renderer_ref, &to_screen, view, s, (rx, ry), &mut guides);
                 }
                 if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked) {
                     l.transform.x.set_at(t, x);
@@ -896,6 +1080,19 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     }
     if resp.drag_stopped() {
         c.st.drag_raw = None;
+    }
+    // the Pad moves the picked layer through here, so Snap and its guides work as for a finger
+    if let (Some(raw), Some(id)) = (c.st.pad_raw, c.st.selected) {
+        let (mut x, mut y) = raw;
+        if c.st.snap
+            && let Some(l) = c.project.comp().layers.iter().find(|l| l.id == id)
+        {
+            (x, y) = snap_spot(c.project, l, t, renderer_ref, &to_screen, view, s, raw, &mut guides);
+        }
+        if let Some(l) = c.project.comp_mut().layers.iter_mut().find(|l| l.id == id && !l.locked) {
+            l.transform.x.set_at(t, x);
+            l.transform.y.set_at(t, y);
+        }
     }
     for (vertical, at) in guides {
         let a = to_screen(if vertical { at } else { 0.0 }, if vertical { 0.0 } else { at });
@@ -940,7 +1137,11 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
         p.circle_stroke(ctr, 7.0 * a, Stroke::new(1.5, TEXT.gamma_multiply(a)));
     }
 
-    // viewer bar
+    viewer_bar(ui, bar, c, &comp, s, t, has3d);
+}
+
+/// The bar under the picture: fit / zoom, the time, Camera or Custom view (3D), preview quality.
+fn viewer_bar(ui: &mut Ui, bar: Rect, c: &mut Ctx, comp: &km_core::project::Comp, s: f32, t: f64, has3d: bool) {
     let bp = ui.painter();
     bp.rect_filled(bar, 0.0, PANEL);
     let y = bar.center().y;
@@ -959,5 +1160,24 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Ctx, env: Env) {
     let q = c.st.quality.min(opts.len() - 1);
     if let Some(k) = ui::dropdown(&mut qu, egui::Id::unique("preview_res"), &opts[q], 84.0, &opts, Some(q)) {
         c.st.quality = k;
+    }
+    // 3D: which camera the picture comes from
+    if has3d {
+        let w = 128.0;
+        let x0 = (bar.center().x - w / 2.0).clamp(bar.min.x + 160.0, (bar.max.x - 100.0 - w).max(bar.min.x + 160.0));
+        let seg = Rect::from_min_size(pos2(x0, bar.min.y + 5.0), vec2(w, bar.height() - 10.0));
+        let bp = ui.painter();
+        bp.rect(seg, 8.0, crate::ui::RAISED, Stroke::new(1.0, crate::ui::LINE), egui::StrokeKind::Inside);
+        for (k, name) in ["Camera", "Custom"].into_iter().enumerate() {
+            let cr = Rect::from_min_size(pos2(seg.min.x + k as f32 * w / 2.0, seg.min.y), vec2(w / 2.0, seg.height()));
+            let on = c.st.custom_view == (k == 1);
+            if on {
+                ui.painter().rect_filled(cr.shrink(2.0), 6.0, crate::ui::SELECTED);
+            }
+            ui.painter().text(cr.center(), Align2::CENTER_CENTER, name, theme::medium(11.0), if on { BRAND_TEXT } else { TEXT2 });
+            if ui.interact(cr, ui.scope_id().with(("view3d", k)), Sense::click()).clicked() {
+                c.st.custom_view = k == 1;
+            }
+        }
     }
 }

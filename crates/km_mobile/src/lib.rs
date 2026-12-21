@@ -15,7 +15,8 @@ use km_core::anim::{Ease, Key};
 use km_core::project::{Comp, LayerKind, Project};
 use km_core::settings::Settings;
 use km_engine::render::Renderer;
-use km_engine::theme::{self, LINE, TEXT};
+use km_engine::theme::{self, TEXT};
+use crate::ui::LINE;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use ui::TOUCH;
@@ -85,8 +86,19 @@ pub struct MobileApp {
     /// RAM & disk preview cache budgets in MB (configurable in Settings › Performance)
     ram_limit_mb: u32,
     disk_cache_mb: u32,
-    /// project cover thumbnails (rendered project frames or random gallery covers)
+    /// project cover thumbnails (a rendered frame of the project, else a picture in it)
     covers: HashMap<uuid::Uuid, egui::TextureHandle>,
+    /// the effect library's pictures (each effect on the sample scene), and whether all are there
+    fx_tex: HashMap<&'static str, egui::TextureHandle>,
+    fx_tex_done: bool,
+    /// "Tune for this phone" while it runs, and what it found last time (kept in prefs)
+    pub(crate) tune: Option<Tune>,
+    pub(crate) tune_lines: Vec<String>,
+    /// AI frames: the way the tune found fastest (NPU or CPU threads), full quality
+    pub(crate) rife_way: km_engine::ai::RifeWay,
+    pub(crate) rife_sharp: bool,
+    /// the editor's tools in two rows instead of one scrolling row
+    pub(crate) tool_rows_two: bool,
     cover_asked: std::collections::HashSet<uuid::Uuid>,
     cover_tx: std::sync::mpsc::Sender<(uuid::Uuid, [usize; 2], Vec<u8>)>,
     cover_rx: std::sync::mpsc::Receiver<(uuid::Uuid, [usize; 2], Vec<u8>)>,
@@ -191,6 +203,12 @@ impl MobileApp {
         };
         let mut settings = Settings::default();
         let (desktop_mode, default_fps, quality, ram_limit_mb, disk_cache_mb) = Self::load_prefs(&data_dir, &mut settings);
+        let prefs: serde_json::Value = std::fs::read_to_string(Self::prefs_path(&data_dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let tune_lines: Vec<String> = prefs["tune"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let rife_way = km_engine::ai::RifeWay { npu: prefs["rife_npu"].as_bool().unwrap_or(false), threads: prefs["rife_threads"].as_u64().unwrap_or(0) as usize };
+        let rife_sharp = prefs["rife_sharp"].as_bool().unwrap_or(false);
+        let tool_rows_two = prefs["tool_rows_two"].as_bool().unwrap_or(false);
+        km_engine::ai::set_rife_mode(!rife_sharp, rife_way);
         Self::style(&cc.egui_ctx, &settings);
         let (cover_tx, cover_rx) = std::sync::mpsc::channel();
         let data_dir_for_mcp = data_dir.clone();
@@ -202,6 +220,13 @@ impl MobileApp {
             ram_limit_mb,
             disk_cache_mb,
             covers: HashMap::new(),
+            fx_tex: HashMap::new(),
+            fx_tex_done: false,
+            tune: None,
+            tune_lines,
+            rife_way,
+            rife_sharp,
+            tool_rows_two,
             cover_asked: std::collections::HashSet::new(),
             cover_tx,
             cover_rx,
@@ -288,6 +313,11 @@ impl MobileApp {
             "quality": self.quality,
             "ram_limit_mb": self.ram_limit_mb,
             "disk_cache_mb": self.disk_cache_mb,
+            "tune": self.tune_lines,
+            "rife_npu": self.rife_way.npu,
+            "rife_threads": self.rife_way.threads,
+            "rife_sharp": self.rife_sharp,
+            "tool_rows_two": self.tool_rows_two,
         });
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(Self::prefs_path(&self.data_dir), serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -308,9 +338,9 @@ impl MobileApp {
         self.apply_cache_limits();
     }
 
-    /// Ask a background thread for a real cover picture for project `i`:
-    /// 1) saved rendered frame (`thumbs/<id>.png`), 2) image media inside the project,
-    /// 3) a random photo/video thumb sampled from the phone's gallery (if permission granted).
+    /// Ask a background thread for project `i`'s cover: 1) its saved rendered frame
+    /// (`thumbs/<id>.png`), 2) a picture inside the project; else the card draws its own art.
+    /// Never the phone's gallery: covers showed someone's random photos.
     pub(crate) fn ensure_cover(&mut self, i: usize) {
         let Some(p) = self.projects.get(i) else { return };
         let id = p.id;
@@ -319,7 +349,6 @@ impl MobileApp {
         }
         let thumb_path = self.data_dir.join("thumbs").join(format!("{}.png", id.simple()));
         let img_media: Vec<PathBuf> = p.media.iter().filter(|m| m.kind == km_core::project::MediaKind::Image).map(|m| m.path.clone()).collect();
-        let seed = id.as_bytes()[0] as usize ^ ((id.as_bytes()[1] as usize) << 4) ^ (i * 13);
         let tx = self.cover_tx.clone();
         std::thread::spawn(move || {
             let load_file = |path: &std::path::Path| -> Option<([usize; 2], Vec<u8>)> {
@@ -336,19 +365,6 @@ impl MobileApp {
                     return;
                 }
             }
-            if gallery::granted()
-                && let Ok(items) = gallery::list()
-                && !items.is_empty()
-            {
-                let start = seed % items.len();
-                for off in 0..items.len().min(8) {
-                    let it = &items[(start + off) % items.len()];
-                    if let Some((sz, px)) = gallery::thumb(&it.uri, it.video) {
-                        let _ = tx.send((id, sz, px));
-                        return;
-                    }
-                }
-            }
         });
     }
 
@@ -361,12 +377,21 @@ impl MobileApp {
         }
     }
 
-    fn capture_project_cover(&mut self, ctx: &egui::Context, frame: &eframe::Frame, i: usize) {
+    /// The frame the cover shows: the one picked with "Use this frame as the cover", else the
+    /// middle of the work area (where a project's content usually is; its first frame is often empty).
+    fn cover_time(&self, i: usize) -> f64 {
+        let Some(p) = self.projects.get(i) else { return 0.0 };
+        let pinned = std::fs::read_to_string(self.data_dir.join("thumbs").join(format!("{}.t", p.id.simple()))).ok().and_then(|s| s.trim().parse::<f64>().ok());
+        let (a, b) = p.comp().work();
+        pinned.unwrap_or((a + b) / 2.0)
+    }
+
+    fn capture_project_cover(&mut self, ctx: &egui::Context, frame: &eframe::Frame, i: usize, at: f64) {
         let (Some(r), Some(rs), Some(p)) = (self.renderer.as_mut(), frame.wgpu_render_state(), self.projects.get(i)) else {
             return;
         };
         let comp = p.comp();
-        let raw = r.render_to_cpu(rs, comp, &p.comps, &p.media, self.time, false);
+        let raw = r.render_to_cpu(rs, comp, &p.comps, &p.media, at, false);
         let Some(img) = image::RgbaImage::from_raw(comp.width, comp.height, raw) else { return };
         let small = image::DynamicImage::ImageRgba8(img).thumbnail(360, 360).to_rgba8();
         let sz = [small.width() as usize, small.height() as usize];
@@ -382,6 +407,17 @@ impl MobileApp {
     fn style(ctx: &egui::Context, s: &Settings) {
         theme::apply(ctx, s);
         ctx.all_styles_mut(|st| {
+            // the phone's own neutrals (further apart than the PC's)
+            let v = &mut st.visuals;
+            (v.panel_fill, v.window_fill, v.extreme_bg_color, v.faint_bg_color) = (ui::PANEL, ui::PANEL, ui::DEEP, ui::RAISED);
+            v.window_stroke.color = ui::LINE;
+            v.selection.bg_fill = ui::SELECTED;
+            let w = &mut v.widgets;
+            for (wv, fill) in [(&mut w.noninteractive, ui::PANEL), (&mut w.inactive, ui::RAISED), (&mut w.hovered, ui::RAISED2)] {
+                (wv.bg_fill, wv.weak_bg_fill) = (fill, fill);
+            }
+            w.noninteractive.bg_stroke.color = ui::LINE;
+            w.inactive.bg_stroke.color = ui::LINE;
             st.spacing.interact_size.y = TOUCH;
             st.spacing.item_spacing = vec2(10.0, 8.0);
             st.spacing.button_padding = vec2(14.0, 10.0);
@@ -449,6 +485,7 @@ impl eframe::App for MobileApp {
         let ctx = ui.ctx().clone();
         self.mcp_pump(&ctx, frame);
         self.poll_covers(&ctx);
+        self.tune_step(&ctx, frame);
         let now = ctx.input(|i| i.time);
         if self.playing {
             if let Some(last) = self.last {
@@ -475,7 +512,7 @@ impl eframe::App for MobileApp {
         }
 
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, theme::BG);
+        ui.painter().rect_filled(full, 0.0, crate::ui::BG);
         let (top, bottom) = insets();
         let area_full = Rect::from_min_max(pos2(full.min.x, full.min.y + top), pos2(full.max.x, full.max.y - bottom));
         // phone screens use the whole width; on tablets the app screens stay a readable column
@@ -514,7 +551,7 @@ impl eframe::App for MobileApp {
                 let mut p = ui.painter().clone();
                 p.set_opacity(a);
                 ui::shadow(&p, r, 23.0, 10.0, a);
-                p.rect(r, 23.0, theme::RAISED2, Stroke::new(1.0, LINE), StrokeKind::Inside);
+                p.rect(r, 23.0, crate::ui::RAISED2, Stroke::new(1.0, LINE), StrokeKind::Inside);
                 ui::text_fit(&p, pos2(r.min.x + 20.0, r.center().y), &msg, theme::body(14.0), TEXT, r.width() - 40.0);
                 ctx.request_repaint();
             }
@@ -584,11 +621,143 @@ impl MobileApp {
         }
     }
 
+    /// The effect library's pictures: each effect over a small sample scene (sky, sun, card, "Fx"),
+    /// rendered a few a frame on the GPU while the library is open and kept on disk, so later
+    /// starts load them at once. Sound effects have none (the library draws a speaker).
+    fn fx_thumbs(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use km_core::fx::EffectKind;
+        if self.fx_tex_done {
+            return;
+        }
+        let dir = self.data_dir.join("fxthumbs").join("v2");
+        let mut rendered = 0;
+        let todo: Vec<EffectKind> = EffectKind::ALL.into_iter().filter(|k| !k.is_audio() && !self.fx_tex.contains_key(k.name())).collect();
+        for k in todo {
+            let file = dir.join(format!("{}.png", k.name()));
+            let img = match image::open(&file) {
+                Ok(i) => i.to_rgba8(),
+                Err(_) => {
+                    if rendered >= 3 {
+                        break;
+                    }
+                    let (Some(r), Some(rs)) = (self.renderer.as_mut(), frame.wgpu_render_state()) else { return };
+                    let comp = fx_sample(k);
+                    let raw = r.render_to_cpu(rs, &comp, std::slice::from_ref(&comp), &[], 0.5, false);
+                    let Some(img) = image::RgbaImage::from_raw(comp.width, comp.height, raw) else { return };
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = img.save(&file);
+                    rendered += 1;
+                    img
+                }
+            };
+            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            self.fx_tex.insert(k.name(), ctx.load_texture(format!("fx_{}", k.name()), ci, egui::TextureOptions::LINEAR));
+        }
+        self.fx_tex_done = EffectKind::ALL.iter().all(|k| k.is_audio() || self.fx_tex.contains_key(k.name()));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(editor::FX_THUMBS), std::sync::Arc::new(self.fx_tex.clone())));
+        if !self.fx_tex_done {
+            ctx.request_repaint();
+        }
+    }
+
+    /// One step of "Tune for this phone" a frame. First the preview: a frame of the sample at
+    /// Full, Half and Quarter size, timed to the end of its GPU work (6 each after one to warm
+    /// up); the sharpest size that keeps up with the default frame rate wins. Then the RAM
+    /// cache from the phone's RAM, then the AI frames on a thread: CPU against the NPU.
+    fn tune_step(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        const RES: [f32; 3] = [1.0, 0.5, 0.25];
+        const NAMES: [&str; 3] = ["Full", "Half", "Quarter"];
+        let Some(tune) = self.tune.as_mut() else { return };
+        ctx.request_repaint();
+        if let Some(k) = (0..3).find(|&k| tune.ms[k].len() < 7) {
+            let (Some(r), Some(rs)) = (self.renderer.as_mut(), frame.wgpu_render_state()) else {
+                self.tune = None;
+                return;
+            };
+            let n = tune.ms.iter().map(Vec::len).sum::<usize>();
+            let t0 = std::time::Instant::now();
+            r.render(rs, tune.test.comp(), &tune.test.comps, &tune.test.media, n as f64 * 0.17, RES[k], false);
+            let _ = rs.device.poll(eframe::wgpu::PollType::wait_indefinitely());
+            tune.ms[k].push(t0.elapsed().as_secs_f64() * 1000.0);
+            if tune.ms[2].len() == 7 {
+                // the preview is timed: pick, then the RAM, then start the AI test
+                let med = |v: &[f64]| {
+                    let mut s = v[1..].to_vec();
+                    s.sort_by(f64::total_cmp);
+                    s[s.len() / 2]
+                };
+                let ms = [med(&tune.ms[0]), med(&tune.ms[1]), med(&tune.ms[2])];
+                // smooth enough to edit by; the rest of the editor needs some of each frame too
+                let fps = FPS[self.default_fps].min(30);
+                let budget = 1000.0 / fps as f64 * 0.85;
+                let pick = (0..3).find(|&k| ms[k] <= budget);
+                let times = format!("Preview: Full {:.0} ms, Half {:.0} ms, Quarter {:.0} ms a frame.", ms[0], ms[1], ms[2]);
+                tune.lines.push(match pick {
+                    Some(0) => format!("{times} Full keeps up with {fps} fps, so Auto shows it sharp"),
+                    Some(k) => format!("{times} {} is the sharpest that keeps up with {fps} fps", NAMES[k]),
+                    None => format!("{times} Even Quarter can't keep up with {fps} fps: busy scenes skip frames while playing"),
+                });
+                self.quality = match pick {
+                    Some(0) => 0,
+                    Some(1) => 2,
+                    _ => 3,
+                };
+                tune.lines.push(format!("Export always renders at full size: about {:.0} frames a second on a scene like this", 1000.0 / ms[0]));
+                if let Some(total) = device_ram_mb() {
+                    // an eighth of the phone: Android stops apps that hold much more
+                    self.ram_limit_mb = (total / 8).clamp(256, 1536) as u32;
+                    tune.lines.push(format!("RAM cache: {} MB (this phone has {:.1} GB)", self.ram_limit_mb, total as f64 / 1024.0));
+                }
+                if km_engine::ai::model_ready(&km_engine::ai::RIFE) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(km_engine::ai::rife_benchmark());
+                    });
+                    tune.rife = Some(rx);
+                } else {
+                    tune.lines.push("AI frames: get the RIFE model first (a layer's Frame blending › AI), then run this again".into());
+                }
+                self.apply_cache_limits();
+            }
+            return;
+        }
+        if let Some(rx) = &tune.rife {
+            let Ok(res) = rx.try_recv() else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            };
+            let ok: Vec<(km_engine::ai::RifeWay, f64)> = res.iter().filter_map(|(w, r)| r.as_ref().ok().map(|s| (*w, *s))).collect();
+            let name = |w: km_engine::ai::RifeWay| match (w.npu, w.threads) {
+                (true, _) => "the NPU".to_owned(),
+                (false, 0) => "the CPU on every core".to_owned(),
+                (false, n) => format!("the CPU on {n} threads"),
+            };
+            tune.lines.push(match ok.iter().min_by(|a, b| a.1.total_cmp(&b.1)) {
+                Some(&(way, s)) => {
+                    self.rife_way = way;
+                    km_engine::ai::set_rife_mode(!self.rife_sharp, way);
+                    let others: Vec<String> = ok.iter().filter(|o| o.0 != way).map(|o| format!("{} {:.2} s", name(o.0), o.1)).collect();
+                    let others = if others.is_empty() { String::new() } else { format!("; {}", others.join(", ")) };
+                    // a second of 30 fps video gets 30 new frames at ×2 and 90 at ×4
+                    format!("AI frames: {} is fastest ({:.2} s a frame{others}). A second of 30 fps video takes about {:.0} s at ×2, {:.0} s at ×4", name(way), s, 30.0 * s, 90.0 * s)
+                }
+                None => format!("AI frames: the test failed ({})", res.iter().find_map(|(_, r)| r.as_ref().err()).cloned().unwrap_or_default()),
+            });
+        }
+        let Some(tune) = self.tune.take() else { return };
+        self.tune_lines = tune.lines;
+        self.save_prefs();
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame, i: usize, now: f64) {
+        if self.edit.shows_effects() {
+            self.fx_thumbs(ui.ctx(), frame);
+        }
         let area = ui.max_rect();
         let desktop = self.desktop_mode && area.width() > area.height();
         let Some(project) = self.projects.get_mut(i) else { return };
         self.edit.quality = self.quality;
+        self.edit.tool_rows = if self.tool_rows_two { 2 } else { 1 };
         let audio_cache = self.audio.as_ref().map(|a| &a.cache);
         let env = editor::Env { renderer: self.renderer.as_mut(), rs: frame.wgpu_render_state(), desktop, audio_cache };
         let out = editor::show(ui, area, project, &mut self.edit, env, &mut self.time, &mut self.playing);
@@ -600,7 +769,8 @@ impl MobileApp {
         }
         match out {
             editor::Out::Back => {
-                self.capture_project_cover(ui.ctx(), frame, i);
+                let at = self.cover_time(i);
+                self.capture_project_cover(ui.ctx(), frame, i, at);
                 self.edited.insert(id, unix_now());
                 self.edit = editor::EditState::default();
                 self.playing = true;
@@ -609,6 +779,14 @@ impl MobileApp {
             editor::Out::Export => {
                 self.playing = false;
                 self.go(Screen::Export(i), now);
+            }
+            editor::Out::Cover => {
+                let dir = self.data_dir.join("thumbs");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("{}.t", id.simple())), self.time.to_string());
+                let at = self.time;
+                self.capture_project_cover(ui.ctx(), frame, i, at);
+                self.toast("This frame is the project's cover now", now);
             }
             editor::Out::AddMedia => self.open_gallery(screens::gallery::Target::Layer(i), now),
             editor::Out::Toast(m) => self.toast(m, now),
@@ -637,6 +815,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // the app's own folder on shared storage (Android/data/<package>/files): no permission needed
     let dir = app.external_data_path().or_else(|| app.internal_data_path()).unwrap_or_else(std::env::temp_dir);
     gallery::set_app(app.clone());
+    // AI models download through Android's own HTTP (the phone has no curl)
+    km_engine::ai::set_fetch(gallery::fetch);
     let mut o = options();
     o.android_app = Some(app);
     if let Err(e) = eframe::run_native("Khaos Motion", o, Box::new(move |cc| Ok(Box::new(MobileApp::new(cc, dir))))) {
@@ -675,4 +855,71 @@ mod tests {
         assert_eq!(ago_label(1000, 1000 + 720), "12 min ago");
         assert_eq!(ago_label(1000, 1000 + 90_000), "Yesterday");
     }
+}
+
+/// The scene an effect's picture shows it on: blue sky, orange sun, pink card, white "Fx". The
+/// effect sits on an adjustment layer over all of it, or on "Fx" itself for effects that work on a
+/// layer's own outline or motion (a shadow, an outline, text animation, shakes).
+fn fx_sample(k: km_core::fx::EffectKind) -> km_core::project::Comp {
+    use km_core::anim::Prop;
+    use km_core::project::{Comp, LayerKind};
+    use km_core::shape::{Geom, Item, Vector};
+    let mut c = Comp::new("fx", 192, 144, 30.0, 2.0);
+    c.background = [0x0E, 0x12, 0x2E];
+    let mut put = |kind: LayerKind, x: f64, y: f64| {
+        let id = c.add_layer(kind, "s");
+        if let Some(l) = c.layers.iter_mut().find(|l| l.id == id) {
+            (l.transform.x, l.transform.y) = (Prop::new(x), Prop::new(y));
+        }
+        id
+    };
+    put(LayerKind::Solid { color: [0x1C, 0x4F, 0xFD], width: 192, height: 96 }, 96.0, 48.0);
+    let mut card = Item::rect(84.0, 52.0);
+    if let Geom::Rect { round, .. } = &mut card {
+        round.v = 10.0;
+    }
+    put(LayerKind::Vector(Vector { items: vec![Item::new(card, [0xF5, 0x5B, 0xA8])], ..Default::default() }), 58.0, 102.0);
+    put(LayerKind::Vector(Vector { items: vec![Item::new(Item::ellipse(64.0, 64.0), [0xFF, 0xA8, 0x2E])], ..Default::default() }), 138.0, 56.0);
+    let text = put(LayerKind::Text { text: "Fx".into(), size: 44.0, color: [255, 255, 255] }, 36.0, 74.0);
+    use km_core::fx::EffectKind as K;
+    let own = matches!(k, K::DropShadow | K::Outline | K::TextAnimator | K::Wiggle | K::Shake | K::MotionBlur | K::TimeEcho | K::MotionTile | K::Glow);
+    let fx = if own { text } else { put(LayerKind::Solid { color: [0, 0, 0], width: 192, height: 144 }, 96.0, 72.0) };
+    if let Some(l) = c.layers.iter_mut().find(|l| l.id == fx) {
+        l.adjustment = !own;
+        l.effects.push(km_core::fx::Effect::new(k));
+    }
+    c
+}
+
+/// "Tune for this phone" while it runs: ms a preview frame takes at Full, Half and Quarter size,
+/// the scene it renders, the AI test's answer, and what it found so far.
+pub(crate) struct Tune {
+    ms: [Vec<f64>; 3],
+    test: Project,
+    rife: Option<std::sync::mpsc::Receiver<km_engine::ai::RifeSpeeds>>,
+    lines: Vec<String>,
+}
+
+impl Tune {
+    /// The sample project with a drop shadow on its card, like an everyday edit.
+    pub(crate) fn new() -> Self {
+        let mut test = demo_project();
+        if let Some(l) = test.comp_mut().layers.iter_mut().find(|l| l.name == "Card") {
+            l.effects.push(km_core::fx::Effect::new(km_core::fx::EffectKind::DropShadow));
+        }
+        Tune { ms: Default::default(), test, rife: None, lines: Vec::new() }
+    }
+
+    /// How far it is, 0..1 (the AI test counts as the last fifth).
+    pub(crate) fn progress(&self) -> f32 {
+        let n = self.ms.iter().map(Vec::len).sum::<usize>() as f32 / 21.0;
+        if self.rife.is_some() { 0.8 } else { n * 0.8 }
+    }
+}
+
+/// The phone's RAM in MB (Linux and Android; none elsewhere).
+fn device_ram_mb() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024)
 }

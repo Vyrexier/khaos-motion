@@ -1737,20 +1737,21 @@ impl Renderer {
                         // time; at full speed or faster it is 2–8× the frames to decode for nothing
                         let dt = 0.5 / comp.fps;
                         let speed = (layer.source_time(lt + dt) - layer.source_time(lt)).abs() / dt;
+                        let mut st = layer.source_time(lt);
+                        // a copy covers only the slowed part of the clip: it starts at source second `from`
                         let proxy = if speed > 0.95 { None } else { match layer.frame_blend {
-                            km_core::project::FrameBlend::Flow { factor } => crate::flow::ready(&m.path, factor).map(|p| (p, factor)),
-                            #[cfg(not(target_os = "android"))]
-                            km_core::project::FrameBlend::Ai { factor } => crate::ai::rife_ready(&m.path, factor).map(|p| (p, factor)),
+                            km_core::project::FrameBlend::Flow { factor } => crate::flow::ready(&m.path, factor, st).map(|(p, from)| (p, from, factor)),
+                            km_core::project::FrameBlend::Ai { factor } => crate::ai::rife_ready(&m.path, factor, st).map(|(p, from)| (p, from, factor)),
                             _ => None,
                         } };
-                        if let Some((proxy, factor)) = proxy
+                        if let Some((proxy, from, factor)) = proxy
                             && let Some(i) = &mut src.info
                         {
                             src.path = proxy;
                             i.fps *= factor as f64;
+                            st -= from;
                         }
                         let fps = src.info.map(|i| i.fps).unwrap_or(30.0).max(1.0);
-                        let st = layer.source_time(lt);
                         let pos = st * fps;
                         let (a, f) = (pos.floor(), (pos - pos.floor()) as f32);
                         if layer.frame_blend != km_core::project::FrameBlend::Off && f > 0.01 && f < 0.99 {

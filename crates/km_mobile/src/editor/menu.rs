@@ -4,7 +4,8 @@ use super::{Ctx, Out, fit_layer};
 use crate::ui::{self, Icon};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use km_core::project::LayerKind;
-use km_engine::theme::{self, BRAND_TEXT, LINE, MUTED, RAISED, RAISED2, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::{LINE, RAISED, RAISED2};
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -104,7 +105,7 @@ pub fn show(ui: &mut Ui, area: Rect, c: &mut Ctx) {
         mu.painter().rect_filled(Rect::from_center_size(pos2(nr.min.x + 8.0, nr.center().y), vec2(10.0, 10.0)), 2.5, super::label_color(&l));
         let mut name = menu.name.clone();
         let fr = Rect::from_min_max(pos2(nr.min.x + 22.0, nr.min.y + 3.0), pos2(nr.max.x - 38.0, nr.max.y - 3.0));
-        mu.painter().rect(fr, 8.0, theme::DEEP, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        mu.painter().rect(fr, 8.0, crate::ui::DEEP, Stroke::new(1.0, LINE), StrokeKind::Inside);
         let te = ui::field_text(&mut mu, fr.shrink2(vec2(10.0, 0.0)), &mut name, "Layer name", theme::medium(14.0));
         if te.changed()
             && let Some(m) = &mut c.st.menu
@@ -139,11 +140,11 @@ pub fn show(ui: &mut Ui, area: Rect, c: &mut Ctx) {
             let fill = if qid == 10 {
                 DANGER.gamma_multiply(if resp.is_pointer_button_down_on() { 0.3 } else { 0.14 })
             } else if on {
-                theme::SELECTED
+                crate::ui::SELECTED
             } else if resp.is_pointer_button_down_on() {
                 RAISED
             } else {
-                theme::PANEL
+                crate::ui::PANEL
             };
             let col = if qid == 10 { DANGER } else if on { BRAND_TEXT } else { TEXT };
             mu.painter().rect_filled(cr, 10.0, fill);
@@ -169,7 +170,7 @@ pub fn show(ui: &mut Ui, area: Rect, c: &mut Ctx) {
                         let (rr, resp) = mu.allocate_exact_size(vec2(rw, 38.0), Sense::click());
                         let press = crate::motion::press(&ctx, resp.id, resp.is_pointer_button_down_on());
                         if resp.is_pointer_button_down_on() || on {
-                            mu.painter().rect_filled(theme::scaled(rr, press), 8.0, if on { theme::SELECTED } else { RAISED });
+                            mu.painter().rect_filled(theme::scaled(rr, press), 8.0, if on { crate::ui::SELECTED } else { RAISED });
                         }
                         let col = if on { BRAND_TEXT } else { TEXT };
                         ui::icon(mu.painter(), Rect::from_center_size(pos2(rr.min.x + 18.0, rr.center().y), vec2(17.0, 17.0)), ic, if on { BRAND_TEXT } else { TEXT2 });

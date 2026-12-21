@@ -2,7 +2,21 @@
 //! (`km_engine::theme`), sized for fingers (44 pt targets), icons drawn as strokes (no emoji).
 //! Look: the "Khaos Motion mobile screens" design (Vault: 75 - Mobile (Android), v3).
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use km_engine::theme::{self, BRAND, BRAND_TEXT, LINE, MUTED, PANEL, RAISED, RAISED2, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND, BRAND_TEXT, MUTED, TEXT, TEXT2};
+
+// The phone's neutrals. The PC's steps (#0F0F10 → #232325) read as one black on a phone screen
+// (people couldn't tell the preview from the panels), so these sit further apart; the viewer's
+// stage is a mid grey around the frame, like AE's pasteboard.
+pub const DEEP: Color32 = Color32::from_rgb(0x11, 0x11, 0x14);
+pub const BG: Color32 = Color32::from_rgb(0x18, 0x18, 0x1C);
+pub const PANEL: Color32 = Color32::from_rgb(0x21, 0x21, 0x26);
+pub const RAISED: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x32);
+pub const RAISED2: Color32 = Color32::from_rgb(0x37, 0x37, 0x3E);
+/// hairlines: #EDEDED at 13%
+pub const LINE: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 33);
+pub const SELECTED: Color32 = Color32::from_rgb(0x1E, 0x29, 0x55);
+/// the viewer around the comp frame
+pub const STAGE: Color32 = Color32::from_rgb(0x34, 0x34, 0x3A);
 
 pub const TOUCH: f32 = 44.0;
 /// corner radius of buttons, fields and cards
@@ -54,6 +68,14 @@ pub enum Icon {
     Fit,
     Stretch,
     Magnet,
+    /// playhead lock: a padlock
+    Lock,
+    /// a marker: a flag on a pole
+    Marker,
+    /// to the playhead: brackets around a line
+    Playhead,
+    /// the move / rotate pad: a touchpad with a finger dot
+    Pad,
     Graph,
     Gear,
 }
@@ -270,6 +292,30 @@ pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
                 p.add(Shape::line(vec![tip + vec2(dx * k - dy * k, dy * k - dx * k), tip, tip + vec2(dx * k + dy * k, dy * k + dx * k)], s));
             }
         }
+        Icon::Lock => {
+            p.rect_stroke(Rect::from_min_max(at(0.1, 0.45), at(0.9, 1.0)), 2.0, s, StrokeKind::Middle);
+            let arch: Vec<Pos2> = (0..=10).map(|i| {
+                let a = std::f32::consts::PI * i as f32 / 10.0;
+                pos2(cx - a.cos() * w * 0.26, at(0.0, 0.42).y - a.sin() * h * 0.36)
+            }).collect();
+            p.add(Shape::line(arch, s));
+            p.vline(cx, at(0.0, 0.66).y..=at(0.0, 0.8).y, s);
+        }
+        Icon::Marker => {
+            p.vline(at(0.18, 0.0).x, r.min.y..=r.max.y, s);
+            p.add(Shape::closed_line(vec![at(0.18, 0.0), at(0.95, 0.0), at(0.72, 0.25), at(0.95, 0.5), at(0.18, 0.5)], s));
+        }
+        Icon::Playhead => {
+            p.vline(cx, at(0.0, 0.18).y..=r.max.y, s);
+            p.add(Shape::convex_polygon(vec![at(0.34, 0.0), at(0.66, 0.0), at(0.5, 0.2)], c, Stroke::NONE));
+            p.add(Shape::line(vec![at(0.2, 0.3), at(0.0, 0.3), at(0.0, 0.9), at(0.2, 0.9)], s));
+            p.add(Shape::line(vec![at(0.8, 0.3), at(1.0, 0.3), at(1.0, 0.9), at(0.8, 0.9)], s));
+        }
+        Icon::Pad => {
+            p.rect_stroke(r, 3.0, s, StrokeKind::Middle);
+            p.circle_filled(at(0.6, 0.42), w * 0.11, c);
+            p.add(Shape::line(vec![at(0.25, 0.72), at(0.45, 0.56)], s));
+        }
         Icon::Magnet => {
             p.add(Shape::line(vec![at(0.1, 0.0), at(0.1, 0.55), at(0.2, 0.85), at(0.5, 1.0), at(0.8, 0.85), at(0.9, 0.55), at(0.9, 0.0)], s));
             p.add(Shape::line(vec![at(0.38, 0.0), at(0.38, 0.55), at(0.5, 0.68), at(0.62, 0.55), at(0.62, 0.0)], s));
@@ -481,7 +527,7 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
     let font = theme::body(14.0);
     let w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), TEXT).size().x + 28.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    ui.painter().rect_filled(rect, R, if on { theme::SELECTED } else { RAISED });
+    ui.painter().rect_filled(rect, R, if on { SELECTED } else { RAISED });
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, if on { BRAND_TEXT } else { TEXT2 });
     resp
 }
@@ -542,7 +588,7 @@ pub fn thumb(p: &egui::Painter, r: Rect, project: &km_core::project::Project, ba
 
 pub fn thumb_cover(p: &egui::Painter, r: Rect, project: &km_core::project::Project, cover: Option<&egui::TextureHandle>, badge: bool) {
     let comp = project.comp();
-    p.rect_filled(r, R, theme::DEEP);
+    p.rect_filled(r, R, DEEP);
     if let Some(tex) = cover {
         let sz = tex.resolution_vec2();
         let (tw, th) = (sz.x.max(1.0), sz.y.max(1.0));
@@ -722,7 +768,7 @@ pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &
                     let (row, rresp) = ui.allocate_exact_size(vec2(sr.width() - 8.0, 44.0 * s), Sense::click());
                     let on = selected == Some(i);
                     if rresp.is_pointer_button_down_on() || on {
-                        ui.painter().rect_filled(row, 8.0, if on { theme::SELECTED } else { RAISED });
+                        ui.painter().rect_filled(row, 8.0, if on { SELECTED } else { RAISED });
                     }
                     ui.painter().text(pos2(row.min.x + 12.0, row.center().y), Align2::LEFT_CENTER, o, font.clone(), if on { BRAND_TEXT } else { TEXT });
                     if on {

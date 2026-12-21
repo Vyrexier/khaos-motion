@@ -2,8 +2,10 @@
 //! clip into a depth clip (near = white) once, in the background; the Depth Map effect then plays
 //! that copy next to the layer like any video. RIFE 4.25 makes a copy of a clip with 2, 4 or 8×
 //! the frames for smooth slow motion (Frame blending › AI), the same way optical flow does. ONNX Runtime runs it on the graphics card through
-//! DirectML (any make on Windows), else on the CPU. The model files are fetched on first use,
-//! after the user agreed, into the data folder; they are not part of the install.
+//! DirectML (any make on Windows), on the phone through NNAPI (its AI chip), else on the CPU.
+//! The model files are fetched on first use, after the user agreed, into the data folder; they
+//! are not part of the install. The phone makes RIFE copies only (no depth: that needs FFmpeg).
+use crate::flow::Span;
 use km_core::project::MediaInfo;
 use ort::session::Session;
 use std::collections::HashMap;
@@ -88,8 +90,44 @@ pub fn download_mb(m: &Model) -> u64 {
     m.files.iter().map(|f| f.bytes).sum::<u64>() / 1_000_000
 }
 
-/// Fetch the model files with Windows' curl (no HTTP code in the app, like updates and webhooks).
-/// `progress` gets 0..1. Files land under a temporary name and are checked by size.
+/// How the phone fetches a file: `url` into `to`, `progress` with the bytes so far. The app sets
+/// it (Android's own HTTP through JNI); the PC uses curl.
+pub type Fetch = fn(url: &str, to: &Path, progress: &dyn Fn(u64)) -> Result<(), String>;
+static FETCH: OnceLock<Fetch> = OnceLock::new();
+
+pub fn set_fetch(f: Fetch) {
+    let _ = FETCH.set(f);
+}
+
+/// Fetch one file to `part` (the phone: the app's fetcher).
+#[cfg(target_os = "android")]
+fn fetch_file(url: &str, part: &Path, progress: impl Fn(u64)) -> Result<(), String> {
+    let f = FETCH.get().ok_or("this app can't download yet")?;
+    f(url, part, &progress)
+}
+
+/// Fetch one file to `part` with Windows' curl (no HTTP code in the app, like updates and webhooks).
+#[cfg(not(target_os = "android"))]
+fn fetch_file(url: &str, part: &Path, progress: impl Fn(u64)) -> Result<(), String> {
+    let mut child = curl().args(["-sSfL", "--retry", "2", "-o"]).arg(part).arg(url).stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't run curl ({e})"))?;
+    loop {
+        progress(std::fs::metadata(part).map(|x| x.len()).unwrap_or(0));
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            if !st.success() {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                return Err(format!("download failed: {}", err.trim()));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Fetch the model files. `progress` gets 0..1. Files land under a temporary name and are
+/// checked by size.
 pub fn download_model(m: &Model, progress: impl Fn(f32)) -> Result<(), String> {
     let dir = model_dir(m);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -102,22 +140,9 @@ pub fn download_model(m: &Model, progress: impl Fn(f32)) -> Result<(), String> {
             continue;
         }
         let part = dir.join(format!("{}.part", f.name));
-        let mut child = curl().args(["-sSfL", "--retry", "2", "-o"]).arg(&part).arg(f.url).stderr(Stdio::piped()).spawn().map_err(|e| format!("couldn't run curl ({e})"))?;
-        loop {
-            let got = std::fs::metadata(&part).map(|x| x.len()).unwrap_or(0);
-            progress(((done + got) as f64 / total as f64) as f32);
-            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-                if !st.success() {
-                    let mut err = String::new();
-                    if let Some(mut e) = child.stderr.take() {
-                        let _ = e.read_to_string(&mut err);
-                    }
-                    let _ = std::fs::remove_file(&part);
-                    return Err(format!("download failed: {}", err.trim()));
-                }
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Err(e) = fetch_file(f.url, &part, |got| progress(((done + got) as f64 / total as f64) as f32)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
         }
         if std::fs::metadata(&part).map(|x| x.len()).unwrap_or(0) != f.bytes {
             let _ = std::fs::remove_file(&part);
@@ -130,6 +155,7 @@ pub fn download_model(m: &Model, progress: impl Fn(f32)) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn curl() -> std::process::Command {
     let mut c = std::process::Command::new("curl.exe");
     #[cfg(windows)]
@@ -146,15 +172,20 @@ fn environment() -> Result<ort::environment::Environment, String> {
     ENV.get_or_init(|| ort::init().with_name("khaos-motion").build().map_err(|e| e.to_string())).clone()
 }
 
-/// A model on the graphics card (DirectML, `gpu`) or the CPU.
+/// A model on the graphics card (DirectML, `gpu`; NNAPI on the phone) or the CPU.
 fn session(path: &Path, gpu: bool) -> Result<Session, String> {
     let env = environment()?;
-    let eps = if gpu { vec![ort::ep::DirectML::default().build(), ort::ep::CPU::default().build()] } else { vec![ort::ep::CPU::default().build()] };
+    #[cfg(not(target_os = "android"))]
+    let fast = ort::ep::DirectML::default().build();
+    // the phone's AI chip in half floats (what it is built for); parts it can't run go to the CPU
+    #[cfg(target_os = "android")]
+    let fast = ort::ep::NNAPI::default().with_fp16(true).build();
+    let eps = if gpu { vec![fast, ort::ep::CPU::default().build()] } else { vec![ort::ep::CPU::default().build()] };
     let build = || -> ort::Result<Session> {
         Session::builder(&env)?
             .with_execution_providers(&eps)
             .map_err(|e| -> ort::Error { e.into() })?
-            // DirectML needs these two off
+            // DirectML needs these two off (NNAPI doesn't mind)
             .with_memory_pattern(false)
             .map_err(|e| -> ort::Error { e.into() })?
             .with_parallel_execution(false)
@@ -504,32 +535,26 @@ fn build_depth(src: &Path, out: &Path, info: MediaInfo, progress: impl Fn(f32)) 
 
 // ---------------------------------------------------------------- RIFE slow-motion copies
 
-/// The copy of `src` with `factor`× the frames (cached like the optical-flow copies).
-pub fn rife_path(src: &Path, factor: u32) -> PathBuf {
-    let p = depth_path(src);
-    let name = p.file_name().map(|n| n.to_string_lossy().replace("-depth.mp4", &format!("-{factor}x.mp4"))).unwrap_or_default();
-    km_core::file::data_dir().join("cache").join("rife").join(name)
+/// The finished copy showing source second `at` (`factor`× the frames, cached like the
+/// optical-flow copies), and the source second it starts at.
+pub fn rife_ready(src: &Path, factor: u32, at: f64) -> Option<(PathBuf, f64)> {
+    crate::flow::copy_covering("rife", src, factor, at, at)
 }
 
-pub fn rife_ready(src: &Path, factor: u32) -> Option<PathBuf> {
-    let p = rife_path(src, factor);
-    p.is_file().then_some(p)
-}
-
-pub fn rife_state(src: &Path, factor: u32) -> Option<State> {
-    if rife_ready(src, factor).is_some() {
+pub fn rife_state(src: &Path, factor: u32, span: Span) -> Option<State> {
+    if crate::flow::copy_covering("rife", src, factor, span.from as f64, span.to as f64).is_some() {
         return Some(State::Ready);
     }
-    jobs().lock().ok().and_then(|j| j.get(&rife_path(src, factor)).cloned())
+    jobs().lock().ok().and_then(|j| j.get(&crate::flow::copy_path("rife", src, factor, span)).cloned())
 }
 
-/// Start making the `factor`× copy in the background unless it exists or is being made (the
-/// RIFE model must be downloaded first).
-pub fn ensure_rife(src: &Path, info: MediaInfo, factor: u32) {
-    let out = rife_path(src, factor);
-    if out.is_file() {
+/// Start making the `factor`× copy of `span` in the background unless one covers it or is being
+/// made (the RIFE model must be downloaded first).
+pub fn ensure_rife(src: &Path, info: MediaInfo, factor: u32, span: Span) {
+    if crate::flow::copy_covering("rife", src, factor, span.from as f64, span.to as f64).is_some() {
         return;
     }
+    let out = crate::flow::copy_path("rife", src, factor, span);
     {
         let Ok(mut j) = jobs().lock() else { return };
         if matches!(j.get(&out), Some(State::Building(_))) {
@@ -544,12 +569,402 @@ pub fn ensure_rife(src: &Path, info: MediaInfo, factor: u32) {
                 j.insert(out.clone(), s);
             }
         };
-        let result = build_rife(&src, &out, info, factor, |k| set(State::Building(k)));
-        set(match result {
-            Ok(()) => State::Ready,
-            Err(e) => State::Failed(e),
-        });
+        match build_rife(&src, &out, info, factor, span, |k| set(State::Building(k))) {
+            Ok(()) => {
+                crate::flow::copy_made("rife", &src, factor, span, out.clone());
+                set(State::Ready);
+            }
+            Err(e) => set(State::Failed(e)),
+        }
     });
+}
+
+/// Seconds for one in-between frame at 720×1280 with each way this device can run RIFE's fast
+/// mode: `(npu, seconds or why not)`; the CPU first, then NNAPI on the phone. The model must be
+/// downloaded. Takes a while (a session and two frames each): run it off the UI thread.
+/// One way to run RIFE: on the NPU (NNAPI) or the CPU, with how many threads (0 = every core;
+/// phones with a few fast and many slow cores can be quicker on fewer).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct RifeWay {
+    pub npu: bool,
+    pub threads: usize,
+}
+
+/// What `rife_benchmark` found: seconds a frame (or why not) for each way.
+pub type RifeSpeeds = Vec<(RifeWay, Result<f64, String>)>;
+
+pub fn rife_benchmark() -> RifeSpeeds {
+    let (w, h) = (720usize, 1280usize);
+    let (pw, ph) = (w.div_ceil(128) * 128, h.div_ceil(128) * 128);
+    // a gradient with a square that moves 60 px between the two frames
+    let frame = |sq: usize| -> Vec<u8> {
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (sq..sq + 160).contains(&x) && (500..660).contains(&y);
+                let px = if inside { [250, 170, 40] } else { [(x * 255 / w) as u8, (y * 255 / h) as u8, 200] };
+                rgb[(y * w + x) * 3..][..3].copy_from_slice(&px);
+            }
+        }
+        rgb
+    };
+    let (pa, pb) = (rife_planes(&frame(200), w, h, pw, ph), rife_planes(&frame(260), w, h, pw, ph));
+    let cores = std::thread::available_parallelism().map_or(4, |k| k.get());
+    let mut ways = vec![RifeWay::default()];
+    if cfg!(target_os = "android") {
+        ways.extend([4, 2].into_iter().filter(|&n| n < cores).map(|threads| RifeWay { npu: false, threads }));
+        ways.push(RifeWay { npu: true, threads: 0 });
+    }
+    ways.into_iter()
+        .map(|way| {
+            let run = || -> Result<f64, String> {
+                let mut s = rife_session(true, way, [pw, ph])?;
+                rife_frame(&mut s, &pa, &pb, 0.5, (w, h, pw, ph))?;
+                let t0 = std::time::Instant::now();
+                rife_frame(&mut s, &pa, &pb, 0.5, (w, h, pw, ph))?;
+                Ok(t0.elapsed().as_secs_f64())
+            };
+            (way, run())
+        })
+        .collect()
+}
+
+static RIFE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static RIFE_NPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RIFE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How the phone runs RIFE (its "Tune for this phone" picks it): RIFE's fast mode, and the way
+/// (NNAPI, the phone's AI chip, for the parts it can run; or the CPU on some threads).
+pub fn set_rife_mode(fast: bool, way: RifeWay) {
+    use std::sync::atomic::Ordering::Relaxed;
+    RIFE_FAST.store(fast, Relaxed);
+    RIFE_NPU.store(way.npu, Relaxed);
+    RIFE_THREADS.store(way.threads, Relaxed);
+}
+
+/// The RIFE model as the CPU runs it best: its warps on all cores (`Warp`), and with `fast`
+/// RIFE's own fast mode (Practical-RIFE `scale = 0.5`, what it uses for 4K: every refinement
+/// block at half its size; the full-size frames are still warped, so edges stay sharp). Rewritten
+/// in memory from the downloaded file, which stays as it is.
+fn rife_bytes(fast: bool) -> Result<Vec<u8>, String> {
+    let mut b = std::fs::read(model_dir(&RIFE).join(RIFE.files[0].name)).map_err(|e| e.to_string())?;
+    if fast {
+        fast_rife_patch(&mut b)?;
+    }
+    warp_on_all_cores(&b)
+}
+
+/// RIFE on the CPU with our warp; on the phone with `npu`, NNAPI takes the parts it can run (it
+/// needs fixed sizes: the padded `[w, h]`).
+fn rife_session(fast: bool, RifeWay { npu, threads }: RifeWay, [pw, ph]: [usize; 2]) -> Result<Session, String> {
+    let bytes = rife_bytes(fast)?;
+    let env = environment()?;
+    #[cfg(target_os = "android")]
+    let eps = if npu { vec![ort::ep::NNAPI::default().with_fp16(true).build(), ort::ep::CPU::default().build()] } else { vec![ort::ep::CPU::default().build()] };
+    #[cfg(not(target_os = "android"))]
+    let eps = {
+        let _ = npu;
+        vec![ort::ep::CPU::default().build()]
+    };
+    let domain = ort::operator::OperatorDomain::new("km").and_then(|d| d.add(Warp { threads })).map_err(|e| e.to_string())?;
+    let build = || -> ort::Result<Session> {
+        let mut b = Session::builder(&env)?
+            .with_execution_providers(&eps)
+            .map_err(|e| -> ort::Error { e.into() })?
+            .with_operators(domain)
+            .map_err(|e| -> ort::Error { e.into() })?;
+        if threads > 0 {
+            b = b.with_intra_threads(threads)?;
+        }
+        if npu {
+            b = b.with_dimension_override("h", ph as i64).map_err(|e| -> ort::Error { e.into() })?.with_dimension_override("w", pw as i64).map_err(|e| -> ort::Error { e.into() })?;
+        }
+        b.commit_from_memory(&bytes)
+    };
+    build().map_err(|e| format!("RIFE: {e}"))
+}
+
+/// RIFE's warp (ONNX GridSample with bilinear, border, align_corners), split over rows on every
+/// core. ONNX Runtime's CPU one splits only over the 3 or 4 channels and took over half of each
+/// frame (18 warps a frame at full size).
+/// `threads`: how many to split over (0 = every core).
+struct Warp {
+    threads: usize,
+}
+
+impl ort::operator::Operator for Warp {
+    type Kernel<'a> = ort::operator::BoxedKernel<'a>;
+
+    fn name(&self) -> &str {
+        "GridSample"
+    }
+
+    fn inputs(&self) -> impl IntoIterator<Item = ort::operator::OperatorInput> {
+        [ort::value::TensorElementType::Float32; 2].map(ort::operator::OperatorInput::required)
+    }
+
+    fn outputs(&self) -> impl IntoIterator<Item = ort::operator::OperatorOutput> {
+        [ort::operator::OperatorOutput::required(ort::value::TensorElementType::Float32)]
+    }
+
+    fn create_kernel<'a>(&self, _: &ort::operator::KernelContext<'a>) -> ort::Result<Self::Kernel<'a>> {
+        let threads = self.threads;
+        Ok(Box::new(move |ctx: &ort::operator::ComputeContext| {
+            let missing = || ort::Error::new("warp: missing input");
+            let (x, g) = (ctx.input(0)?.ok_or_else(missing)?, ctx.input(1)?.ok_or_else(missing)?);
+            let (xs, x) = x.try_extract_tensor::<f32>()?;
+            let (gs, g) = g.try_extract_tensor::<f32>()?;
+            let d = |v: i64| v.max(0) as usize;
+            let (dx, dg) = ([d(xs[0]), d(xs[1]), d(xs[2]), d(xs[3])], [d(gs[1]), d(gs[2])]);
+            let mut out = ctx.output(0, vec![xs[0], xs[1], gs[1], gs[2]])?.ok_or_else(|| ort::Error::new("warp: no output"))?;
+            let (_, o) = out.try_extract_tensor_mut::<f32>()?;
+            warp_border(x, g, o, dx, dg, threads);
+            Ok(())
+        }))
+    }
+}
+
+/// `o[n, c, y, x]` = `x` sampled bilinearly at grid `g[n, y, x]` (-1..1 spans the corner pixels'
+/// centres; past them, the edge pixel).
+fn warp_border(x: &[f32], g: &[f32], o: &mut [f32], [n, c, h, w]: [usize; 4], [ho, wo]: [usize; 2], threads: usize) {
+    if n * c * h * w == 0 || ho * wo == 0 {
+        return;
+    }
+    let threads = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(4, |k| k.get()) };
+    let rows = ho.div_ceil(threads);
+    let (mw, mh) = ((w - 1) as f32, (h - 1) as f32);
+    for b in 0..n {
+        let xb = &x[b * c * h * w..(b + 1) * c * h * w];
+        let gb = &g[b * ho * wo * 2..(b + 1) * ho * wo * 2];
+        // each thread does the same rows of every channel
+        let mut bands: Vec<Vec<&mut [f32]>> = (0..ho.div_ceil(rows)).map(|_| Vec::with_capacity(c)).collect();
+        for plane in o[b * c * ho * wo..(b + 1) * c * ho * wo].chunks_mut(ho * wo) {
+            for (k, band) in plane.chunks_mut(rows * wo).enumerate() {
+                bands[k].push(band);
+            }
+        }
+        std::thread::scope(|s| {
+            for (k, mut band) in bands.into_iter().enumerate() {
+                s.spawn(move || {
+                    let first = k * rows * wo;
+                    for i in 0..band[0].len() {
+                        let gi = (first + i) * 2;
+                        let sx = ((gb[gi] + 1.0) * 0.5 * mw).clamp(0.0, mw);
+                        let sy = ((gb[gi + 1] + 1.0) * 0.5 * mh).clamp(0.0, mh);
+                        let (x0, y0) = (sx as usize, sy as usize);
+                        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                        let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                        let (r0, r1) = (y0 * w, y1 * w);
+                        for (ch, out) in band.iter_mut().enumerate() {
+                            let p = &xb[ch * h * w..(ch + 1) * h * w];
+                            let top = p[r0 + x0] + (p[r0 + x1] - p[r0 + x0]) * fx;
+                            let bot = p[r1 + x0] + (p[r1 + x1] - p[r1 + x0]) * fx;
+                            out[i] = top + (bot - top) * fy;
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn put_field(out: &mut Vec<u8>, field: u64, payload: &[u8]) {
+    put_varint(out, field << 3 | 2);
+    put_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// The model with its GridSample nodes moved to our domain "km" (run by `Warp`). Only warps like
+/// RIFE's (bilinear, border, align_corners) are taken.
+fn warp_on_all_cores(b: &[u8]) -> Result<Vec<u8>, String> {
+    let bad = |what: &str| format!("the RIFE model has an unexpected warp ({what})");
+    let mut out = Vec::with_capacity(b.len() + 256);
+    let mut warps = 0;
+    for (f, wire, full, pay) in pb_all(b, 0..b.len()).ok_or_else(|| bad("model"))? {
+        if f != 7 || wire != 2 {
+            out.extend_from_slice(&b[full]);
+            continue;
+        }
+        let mut graph = Vec::with_capacity(pay.len() + 256);
+        for (gf, gw, gfull, gpay) in pb_all(b, pay).ok_or_else(|| bad("graph"))? {
+            let node = if gf == 1 && gw == 2 { pb_all(b, gpay.clone()) } else { None };
+            let is_warp = node.as_ref().is_some_and(|n| n.iter().any(|(k, w, _, r)| *k == 4 && *w == 2 && &b[r.clone()] == b"GridSample"));
+            if !is_warp {
+                graph.extend_from_slice(&b[gfull]);
+                continue;
+            }
+            for (k, w, _, attr) in node.unwrap_or_default() {
+                if k != 5 || w != 2 {
+                    continue;
+                }
+                let a = pb_all(b, attr).ok_or_else(|| bad("attribute"))?;
+                let get = |n: u64| a.iter().find(|f| f.0 == n).map(|f| f.3.clone());
+                let name = get(1).map(|r| &b[r]).unwrap_or_default();
+                let ok = match name {
+                    b"align_corners" => get(3).and_then(|r| varint(b, &mut r.start.clone())) == Some(1),
+                    b"mode" => get(4).is_some_and(|r| &b[r] == b"bilinear"),
+                    b"padding_mode" => get(4).is_some_and(|r| &b[r] == b"border"),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(bad(&String::from_utf8_lossy(name)));
+                }
+            }
+            let mut nb = b[gpay].to_vec();
+            put_field(&mut nb, 7, b"km"); // domain (the last one counts)
+            put_field(&mut graph, 1, &nb);
+            warps += 1;
+        }
+        put_field(&mut out, 7, &graph);
+    }
+    if warps == 0 {
+        return Err(bad("none found"));
+    }
+    // opset_import { domain: "km", version: 1 }
+    let mut op = Vec::new();
+    put_field(&mut op, 1, b"km");
+    put_varint(&mut op, 2 << 3);
+    put_varint(&mut op, 1);
+    put_field(&mut out, 8, &op);
+    Ok(out)
+}
+
+fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let c = *b.get(*i)?;
+        *i += 1;
+        v |= ((c & 0x7F) as u64) << shift;
+        if c < 0x80 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Every field of the protobuf message in `b[r]`: (field number, wire type, the whole field,
+/// its value: the payload of a length-delimited field, else the value's bytes).
+#[allow(clippy::type_complexity)]
+fn pb_all(b: &[u8], r: std::ops::Range<usize>) -> Option<Vec<(u64, u8, std::ops::Range<usize>, std::ops::Range<usize>)>> {
+    let (mut i, mut out) = (r.start, Vec::new());
+    while i < r.end {
+        let start = i;
+        let key = varint(b, &mut i)?;
+        let mut v = i..i;
+        match key & 7 {
+            0 => {
+                varint(b, &mut i)?;
+            }
+            1 => i += 8,
+            5 => i += 4,
+            2 => {
+                let n = varint(b, &mut i)? as usize;
+                v.start = i;
+                i += n;
+            }
+            _ => return None,
+        }
+        if i > r.end {
+            return None;
+        }
+        v.end = i;
+        out.push((key >> 3, (key & 7) as u8, start..i, v));
+    }
+    Some(out)
+}
+
+/// The length-delimited fields of the protobuf message in `b[r]`: (field number, payload).
+fn pb_fields(b: &[u8], r: std::ops::Range<usize>) -> Option<Vec<(u64, std::ops::Range<usize>)>> {
+    Some(pb_all(b, r)?.into_iter().filter(|f| f.1 == 2).map(|f| (f.0, f.3)).collect())
+}
+
+/// Rewrite the 4.25 model into RIFE's fast mode in place (same byte length): every block's scale
+/// doubled. Block 4's `× scale` was dropped in the export (it was × 1), so its flow outputs are
+/// doubled in its last layer's weights instead. Every value is checked before it is changed.
+fn fast_rife_patch(b: &mut [u8]) -> Result<(), String> {
+    let bad = |what: &str| format!("the RIFE model isn't the one fast mode knows ({what})");
+    let text = |b: &[u8], r: &std::ops::Range<usize>| String::from_utf8_lossy(&b[r.clone()]).into_owned();
+    // a tensor's float bytes: raw_data (9) or packed float_data (4)
+    let floats = |b: &[u8], t: std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
+        let f = pb_fields(b, t)?;
+        f.iter().find(|(n, _)| *n == 9).or_else(|| f.iter().find(|(n, _)| *n == 4)).map(|(_, r)| r.clone())
+    };
+    let graph = pb_fields(b, 0..b.len()).and_then(|f| f.into_iter().find(|(n, _)| *n == 7)).ok_or_else(|| bad("graph"))?.1;
+    let (mut consts, mut inits) = (HashMap::new(), HashMap::new());
+    for (n, r) in pb_fields(b, graph).ok_or_else(|| bad("nodes"))? {
+        if n != 1 && n != 5 {
+            continue;
+        }
+        let f = pb_fields(b, r.clone()).ok_or_else(|| bad("node"))?;
+        if n == 1 {
+            // a Constant node of a block: its output name → its value
+            let Some(name) = f.iter().find(|(k, _)| *k == 2).map(|(_, r)| text(b, r)) else { continue };
+            if !name.starts_with("/block") {
+                continue;
+            }
+            for (_, attr) in f.iter().filter(|(k, _)| *k == 5) {
+                for (_, t) in pb_fields(b, attr.clone()).unwrap_or_default().into_iter().filter(|(k, _)| *k == 5) {
+                    if let Some(v) = floats(b, t) {
+                        consts.insert(name.clone(), v);
+                    }
+                }
+            }
+        } else if n == 5
+            && let Some(name) = f.iter().find(|(k, _)| *k == 8).map(|(_, r)| text(b, r))
+            && name.starts_with("net.block4.lastconv.0.")
+            && let Some(v) = floats(b, r)
+        {
+            inits.insert(name, v);
+        }
+    }
+    let get = |b: &[u8], r: &std::ops::Range<usize>| -> Vec<f32> { b[r.clone()].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect() };
+    let mut set = |b: &mut [u8], name: &str, was: &[f32], now: &[f32]| -> Result<(), String> {
+        let r = consts.remove(name).ok_or_else(|| bad(name))?;
+        if get(b, &r) != was {
+            return Err(bad(name));
+        }
+        for (c, v) in b[r].as_chunks_mut::<4>().0.iter_mut().zip(now) {
+            *c = v.to_le_bytes();
+        }
+        Ok(())
+    };
+    for i in 0..5 {
+        let (s, n) = ((16 >> i) as f32, (32 >> i) as f32);
+        let c = |k: &str| format!("/block{i}/Constant{k}_output_0");
+        // the block's input (and flow) shrunk by 1/scale, its output grown by scale, the flow × scale
+        set(b, &c(""), &[1.0, 1.0, 1.0 / s, 1.0 / s], &[1.0, 1.0, 1.0 / n, 1.0 / n])?;
+        if i == 0 {
+            set(b, &c("_1"), &[1.0, 1.0, s, s], &[1.0, 1.0, n, n])?;
+            set(b, &c("_6"), &[s], &[n])?;
+        } else {
+            set(b, &c("_1"), &[1.0, 1.0, 1.0 / s, 1.0 / s], &[1.0, 1.0, 1.0 / n, 1.0 / n])?;
+            set(b, &c("_3"), &[s], &[n])?;
+            set(b, &c("_4"), &[1.0, 1.0, s, s], &[1.0, 1.0, n, n])?;
+            if i < 4 {
+                set(b, &c("_9"), &[s], &[n])?;
+            }
+        }
+    }
+    // block 4's ConvTranspose [32 in, 52 out, 4, 4] then pixel shuffle (CRD, 2): flow = out 0..16
+    let (Some(w), Some(bias)) = (inits.get("net.block4.lastconv.0.weight"), inits.get("net.block4.lastconv.0.bias")) else { return Err(bad("block4 weights")) };
+    if w.len() != 32 * 52 * 16 * 4 || bias.len() != 52 * 4 {
+        return Err(bad("block4 sizes"));
+    }
+    let twice = |c: &mut [u8; 4]| *c = (f32::from_le_bytes(*c) * 2.0).to_le_bytes();
+    let wc = b[w.clone()].as_chunks_mut::<4>().0;
+    for cin in 0..32 {
+        wc[cin * 52 * 16..cin * 52 * 16 + 16 * 16].iter_mut().for_each(twice);
+    }
+    b[bias.clone()].as_chunks_mut::<4>().0[..16].iter_mut().for_each(twice);
+    Ok(())
 }
 
 /// RGB bytes → the model's padded planes (0..1, zeros past the picture).
@@ -566,18 +981,100 @@ fn rife_planes(rgb: &[u8], w: usize, h: usize, pw: usize, ph: usize) -> Vec<f32>
     x
 }
 
-fn build_rife(src: &Path, out: &Path, info: MediaInfo, factor: u32, progress: impl Fn(f32)) -> Result<(), String> {
+/// One in-between frame from RIFE at `t` (0..1) of two frames' padded planes: RGB bytes, `w` × `h`.
+fn rife_frame(model: &mut Session, pa: &[f32], pb: &[f32], t: f32, (w, h, pw, ph): (usize, usize, usize, usize)) -> Result<Vec<u8>, String> {
+    let i0 = ort::value::Tensor::from_array(([1usize, 3, ph, pw], pa.to_vec())).map_err(|e| e.to_string())?;
+    let i1 = ort::value::Tensor::from_array(([1usize, 3, ph, pw], pb.to_vec())).map_err(|e| e.to_string())?;
+    let tt = ort::value::Tensor::from_array(([1usize, 1, 1, 1], vec![t])).map_err(|e| e.to_string())?;
+    let res = model.run(ort::inputs!["img0" => i0, "img1" => i1, "t" => tt]).map_err(|e| e.to_string())?;
+    let (_, d) = res[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                rgb[(y * w + x) * 3 + c] = (d[c * pw * ph + y * pw + x].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    Ok(rgb)
+}
+
+/// The phone: its own decoder and encoder around RIFE, at most 1280 px on the long side (each
+/// in-between frame is a full run of the model on the phone's chip).
+#[cfg(target_os = "android")]
+fn build_rife(src: &Path, out: &Path, info: MediaInfo, factor: u32, span: Span, progress: impl Fn(f32)) -> Result<(), String> {
+    let dir = out.parent().ok_or("no cache folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let k = (1280.0 / info.width.max(info.height).max(1) as f64).min(1.0);
+    let even = |v: u32| ((v as f64 * k).round() as usize).max(2) & !1;
+    let (w, h) = (even(info.width), even(info.height));
+    let (pw, ph) = (w.div_ceil(128) * 128, h.div_ceil(128) * 128);
+    let fps = info.fps.max(1.0);
+    let total = (span.secs(info.duration) * fps).round().max(1.0);
+    use std::sync::atomic::Ordering::Relaxed;
+    let way = RifeWay { npu: RIFE_NPU.load(Relaxed), threads: RIFE_THREADS.load(Relaxed) };
+    let mut model = rife_session(RIFE_FAST.load(Relaxed), way, [pw, ph])?;
+    let tmp = out.with_extension("part.mp4");
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let path = src.to_path_buf();
+    let decoder = std::thread::Builder::new().name("km-rife-dec".into()).spawn(move || crate::media_android::decode(&path, span.from as f64, [w as u32, h as u32], fps, tx)).map_err(|e| e.to_string())?;
+    let rgb_of = |rgba: &[u8]| -> Vec<u8> { rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect() };
+    let rgba_of = |rgb: &[u8]| -> Vec<u8> { rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
+    let result = (|| -> Result<(), String> {
+        let mut mp4 = crate::encode_android::Mp4::create(&tmp, w as u32, h as u32, fps * factor as f64, None)?;
+        let mut prev: Option<(Vec<u8>, Vec<f32>)> = None;
+        let mut n = 0.0;
+        let (start, mut lap) = (std::time::Instant::now(), std::time::Instant::now());
+        // the decoder stops when this stops reading
+        for frame in rx.into_iter().take(total as usize) {
+            if n > 0.0 && n % 10.0 == 0.0 {
+                log::info!("RIFE {way:?}: {n}/{total} frames, {:.2} s per new frame lately", lap.elapsed().as_secs_f64() / (10.0 * (factor - 1) as f64));
+                lap = std::time::Instant::now();
+            }
+            if frame.len() != w * h * 4 {
+                return Err("the decoder gave a frame of the wrong size".into());
+            }
+            let planes = rife_planes(&rgb_of(&frame), w, h, pw, ph);
+            if let Some((_, pa)) = &prev {
+                for i in 1..factor {
+                    let rgb = rife_frame(&mut model, pa, &planes, i as f32 / factor as f32, (w, h, pw, ph))?;
+                    mp4.push(&rgba_of(&rgb))?;
+                }
+            }
+            mp4.push(&frame)?;
+            prev = Some((frame, planes));
+            n += 1.0;
+            progress((n / total).min(0.99) as f32);
+        }
+        if let Some((last, _)) = &prev {
+            for _ in 1..factor {
+                mp4.push(last)?;
+            }
+        }
+        log::info!("RIFE {way:?}: {n} frames ×{factor} in {:.1} s", start.elapsed().as_secs_f64());
+        mp4.finish()
+    })();
+    let decoded = decoder.join().map_err(|_| "the decoder crashed".to_owned())?;
+    if let Err(e) = result.and(decoded) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn build_rife(src: &Path, out: &Path, info: MediaInfo, factor: u32, span: Span, progress: impl Fn(f32)) -> Result<(), String> {
     let dir = out.parent().ok_or("no cache folder")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let (w, h) = ((info.width as usize).max(2) & !1, (info.height as usize).max(2) & !1);
     // the model wants sides in multiples of 128
     let (pw, ph) = (w.div_ceil(128) * 128, h.div_ceil(128) * 128);
     let fps = info.fps.max(1.0);
-    let total = (info.duration * fps).round().max(1.0);
+    let total = (span.secs(info.duration) * fps).round().max(1.0);
     let mut model = session(&model_dir(&RIFE).join(RIFE.files[0].name), true)?;
     let mut decoder = crate::media::tool_cmd("ffmpeg")
         .ok_or("FFmpeg not found")?
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-ss", &span.from.to_string(), "-t", &format!("{:.3}", span.secs(info.duration)), "-i"])
         .arg(src)
         .args(["-an", "-sn", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
         .stdin(Stdio::null())
@@ -616,22 +1113,7 @@ fn build_rife(src: &Path, out: &Path, info: MediaInfo, factor: u32, progress: im
             let (pa, pb) = (rife_planes(&a, w, h, pw, ph), rife_planes(&b, w, h, pw, ph));
             for k in 1..factor {
                 let t = k as f32 / factor as f32;
-                let frame = (|| -> Result<Vec<u8>, String> {
-                    let i0 = ort::value::Tensor::from_array(([1usize, 3, ph, pw], pa.clone())).map_err(|e| e.to_string())?;
-                    let i1 = ort::value::Tensor::from_array(([1usize, 3, ph, pw], pb.clone())).map_err(|e| e.to_string())?;
-                    let tt = ort::value::Tensor::from_array(([1usize, 1, 1, 1], vec![t])).map_err(|e| e.to_string())?;
-                    let res = model.run(ort::inputs!["img0" => i0, "img1" => i1, "t" => tt]).map_err(|e| e.to_string())?;
-                    let (_, d) = res[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-                    let mut rgb = vec![0u8; w * h * 3];
-                    for y in 0..h {
-                        for x in 0..w {
-                            for c in 0..3 {
-                                rgb[(y * w + x) * 3 + c] = (d[c * pw * ph + y * pw + x].clamp(0.0, 1.0) * 255.0).round() as u8;
-                            }
-                        }
-                    }
-                    Ok(rgb)
-                })();
+                let frame = rife_frame(&mut model, &pa, &pb, t, (w, h, pw, ph));
                 match frame {
                     Ok(f) => {
                         if stdin.write_all(&f).is_err() {
@@ -669,6 +1151,36 @@ fn build_rife(src: &Path, out: &Path, info: MediaInfo, factor: u32, progress: im
 
 #[cfg(test)]
 mod tests {
+    /// Full and fast RIFE on the CPU for two frames (KM_RIFE_MODEL, KM_INTERP_A/B) → timings and
+    /// both middle frames in KM_INTERP_DUMP.
+    #[test]
+    #[ignore]
+    fn fast_rife_on_two_files() {
+        let vars = ["KM_RIFE_MODEL", "KM_INTERP_A", "KM_INTERP_B", "KM_INTERP_DUMP"].map(std::env::var_os);
+        let [Some(model), Some(fa), Some(fb), Some(dir)] = vars else { return };
+        let dir = PathBuf::from(dir);
+        let raw = std::fs::read(&model).unwrap();
+        let mut fast = raw.clone();
+        fast_rife_patch(&mut fast).unwrap();
+        let (a, b) = (image::open(fa).unwrap().to_rgb8(), image::open(fb).unwrap().to_rgb8());
+        let (w, h) = (a.width() as usize, a.height() as usize);
+        let (pw, ph) = (w.div_ceil(128) * 128, h.div_ceil(128) * 128);
+        let (pa, pb) = (rife_planes(a.as_raw(), w, h, pw, ph), rife_planes(b.as_raw(), w, h, pw, ph));
+        let env = environment().unwrap();
+        for (name, bytes, ours) in [("onnx", raw.clone(), false), ("warp", warp_on_all_cores(&raw).unwrap(), true), ("fast", warp_on_all_cores(&fast).unwrap(), true)] {
+            let mut sb = Session::builder(&env).unwrap();
+            if ours {
+                sb = sb.with_operators(ort::operator::OperatorDomain::new("km").unwrap().add(Warp { threads: 0 }).unwrap()).unwrap();
+            }
+            let mut s = sb.commit_from_memory(&bytes).unwrap();
+            rife_frame(&mut s, &pa, &pb, 0.5, (w, h, pw, ph)).unwrap();
+            let t0 = std::time::Instant::now();
+            let rgb = rife_frame(&mut s, &pa, &pb, 0.5, (w, h, pw, ph)).unwrap();
+            eprintln!("{name}: {:?}", t0.elapsed());
+            image::save_buffer(dir.join(format!("rife_{name}.png")), &rgb, w as u32, h as u32, image::ColorType::Rgb8).unwrap();
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -697,7 +1209,8 @@ mod tests {
         let info = crate::media::probe(&src, km_core::project::MediaKind::Video).expect("probe");
         let t = std::time::Instant::now();
         let out = std::env::temp_dir().join("km_rife_test.mp4");
-        build_rife(&src, &out, info, 4, |k| eprint!("\r{:.0}%  ", k * 100.0)).expect("rife");
+        let whole = Span { from: 0, to: info.duration.ceil() as u32 };
+        build_rife(&src, &out, info, 4, whole, |k| eprint!("\r{:.0}%  ", k * 100.0)).expect("rife");
         eprintln!("\n{} source frames ×4 in {:.1}s -> {}", (info.duration * info.fps).round(), t.elapsed().as_secs_f64(), out.display());
     }
 

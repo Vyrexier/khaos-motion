@@ -6,7 +6,8 @@ use egui::{Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use km_core::anim::Ease;
 use km_core::fx::{Effect, EffectKind};
 use km_core::project::Layer;
-use km_engine::theme::{self, BRAND_TEXT, LINE, MUTED, TEXT, TEXT2};
+use km_engine::theme::{self, BRAND_TEXT, MUTED, TEXT, TEXT2};
+use crate::ui::LINE;
 
 pub(super) const PRESETS: [&str; 12] = [
     "Zoom punch",
@@ -127,6 +128,12 @@ pub(super) fn apply_preset(l: &mut Layer, k: usize, t: f64) {
     }
 }
 
+/// The first words of an effect's description, cut to `n` characters.
+fn short_about(s: &str, n: usize) -> String {
+    let first = s.split(['.', '(']).next().unwrap_or(s).trim();
+    if first.chars().count() <= n { first.to_owned() } else { format!("{}…", first.chars().take(n - 1).collect::<String>().trim_end()) }
+}
+
 /// Categories in the order they first appear in the effect list.
 fn categories() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();
@@ -139,7 +146,7 @@ fn categories() -> Vec<&'static str> {
 }
 
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
-    ui.painter().rect_filled(r, 0.0, theme::BG);
+    ui.painter().rect_filled(r, 0.0, crate::ui::BG);
     let sel_name = c.st.selected.and_then(|id| c.project.comp().layers.iter().find(|l| l.id == id)).map(|l| l.name.clone());
     let mut add: Option<EffectKind> = None;
     let mut preset: Option<usize> = None;
@@ -187,19 +194,32 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
             if !open {
                 continue;
             }
+            let thumbs = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<std::collections::HashMap<&'static str, egui::TextureHandle>>>(egui::Id::unique(super::FX_THUMBS)));
             for k in kinds {
-                let (row, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+                let (row, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
                 let grip_r = Rect::from_min_size(pos2(row.min.x + 8.0, row.min.y), vec2(30.0, row.height()));
                 let gresp = ui.interact(grip_r, ui.scope_id().with(("fx_grip", k.name())), Sense::drag());
                 let p = ui.painter();
                 if resp.is_pointer_button_down_on() || gresp.is_pointer_button_down_on() {
-                    p.rect_filled(row, 0.0, theme::SELECTED);
+                    p.rect_filled(row, 0.0, crate::ui::SELECTED);
                 }
                 ui::icon(p, Rect::from_center_size(grip_r.center(), vec2(15.0, 15.0)), Icon::Grip, MUTED);
-                let badge = Rect::from_center_size(pos2(row.min.x + 50.0, row.center().y), vec2(22.0, 16.0));
-                p.rect_stroke(badge, 4.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-                p.text(badge.center(), egui::Align2::CENTER_CENTER, "fx", theme::mono(10.0), TEXT2);
-                p.text(pos2(row.min.x + 70.0, row.center().y), egui::Align2::LEFT_CENTER, k.name(), theme::body(14.0), TEXT);
+                // what it does, on our sample scene (sound effects: a speaker)
+                let pic = Rect::from_min_size(pos2(row.min.x + 40.0, row.center().y - 24.0), vec2(64.0, 48.0));
+                match thumbs.as_ref().and_then(|m| m.get(k.name())) {
+                    Some(tex) => {
+                        p.image(tex.id(), pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                    None => {
+                        p.rect_filled(pic, 4.0, crate::ui::RAISED);
+                        if k.is_audio() {
+                            ui::icon(p, Rect::from_center_size(pic.center(), vec2(22.0, 22.0)), Icon::Speaker, TEXT2);
+                        }
+                    }
+                }
+                p.rect_stroke(pic, 4.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+                p.text(pos2(pic.max.x + 12.0, row.center().y - 8.0), egui::Align2::LEFT_CENTER, k.name(), theme::body(14.0), TEXT);
+                p.text(pos2(pic.max.x + 12.0, row.center().y + 10.0), egui::Align2::LEFT_CENTER, short_about(k.about(), 34), theme::body(11.0), MUTED);
                 ui::icon(p, Rect::from_center_size(pos2(row.max.x - 26.0, row.center().y), vec2(18.0, 18.0)), Icon::Plus, if sel_name.is_some() { BRAND_TEXT } else { MUTED });
                 // drag from the left grip immediately OR hold briefly anywhere on the row to lift & drop onto any layer
                 if (gresp.drag_started() || super::held(ui, &resp)) && c.st.dnd.is_none() {
