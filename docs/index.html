@@ -13,7 +13,9 @@
 @font-face { font-family: "Bricolage"; src: url(fonts/BricolageGrotesque-Medium.ttf); font-weight: 500; font-display: swap }
 @font-face { font-family: "Bricolage"; src: url(fonts/BricolageGrotesque-ExtraBold.ttf); font-weight: 800; font-display: swap }
 @font-face { font-family: "Geist Mono"; src: url(fonts/GeistMono-Regular.ttf); font-weight: 400; font-display: swap }
-@font-face { font-family: "Noto Sans Thai"; src: url(fonts/NotoSansThai-Regular.ttf); font-weight: 400 800; font-display: swap; unicode-range: U+0E00-0E7F }
+@font-face { font-family: "Noto Sans Thai"; src: url(fonts/NotoSansThai-Regular.ttf); font-weight: 400; font-display: swap; unicode-range: U+0E00-0E7F }
+@font-face { font-family: "Noto Sans Thai"; src: url(fonts/NotoSansThai-Medium.ttf); font-weight: 500; font-display: swap; unicode-range: U+0E00-0E7F }
+@font-face { font-family: "Noto Sans Thai"; src: url(fonts/NotoSansThai-ExtraBold.ttf); font-weight: 800; font-display: swap; unicode-range: U+0E00-0E7F }
 
 :root {
   --bg: #0e0f11; --s1: #15161a; --s2: #1c1e22; --s3: #25272c;
@@ -21,7 +23,7 @@
   --t1: #ecedf0; --t2: #a4a7ae; --t3: #6c7079;
   --blue: #1c4ffd; --blue-ink: #6f8cff; --blue-hover: #3a66ff;
   --ease: cubic-bezier(.2, .7, .2, 1);
-  --mono: "Geist Mono", ui-monospace, Consolas, monospace;
+  --mono: "Geist Mono", "Noto Sans Thai", ui-monospace, Consolas, monospace;
   --sans: "Bricolage", "Noto Sans Thai", system-ui, sans-serif;
 }
 * { box-sizing: border-box; margin: 0 }
@@ -30,13 +32,14 @@ html { background: var(--bg); color: var(--t1); font: 500 16px/1.55 var(--sans);
 a { color: inherit; text-decoration: none }
 img { display: block; max-width: 100% }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 32px }
+.nw { white-space: nowrap }
 .mono { font-family: var(--mono); font-weight: 400; font-variant-numeric: tabular-nums }
 :focus-visible { outline: 2px solid var(--blue-ink); outline-offset: 2px }
 
 /* nav */
 nav { position: sticky; top: 0; z-index: 10; background: rgba(14, 15, 17, .88); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line) }
 nav .wrap { display: flex; align-items: center; height: 64px; gap: 32px }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -.01em }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px }
 .brand img { width: 28px; height: 28px; border-radius: 4px }
 nav ul { display: flex; gap: 24px; list-style: none; padding: 0; margin-left: auto; font-size: 15px; color: var(--t2) }
 nav .wrap > .btn, nav .lang { flex: none }
@@ -64,6 +67,8 @@ h1 em { font-style: normal; color: var(--blue-ink) }
 .lede { margin-top: 24px; max-width: 56ch; color: var(--t2); font-size: 19px }
 .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 36px }
 .meta { margin-top: 16px; color: var(--t3); font-size: 13px }
+.meta a { color: var(--t2); text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; transition: color .15s var(--ease) }
+.meta a:hover { color: var(--t1) }
 .tc { text-align: right; color: var(--t3); font-size: 13px; line-height: 1.9 }
 .tc b { display: block; color: var(--t1); font-weight: 400; font-size: 40px; letter-spacing: -.02em; line-height: 1 }
 
@@ -82,7 +87,7 @@ h2 { font-weight: 800; font-size: clamp(34px, 4.4vw, 56px); line-height: 1.02; l
 /* value graph */
 .graph-grid { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: center }
 .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 32px }
-.presets button { font: 400 13px var(--mono); color: var(--t2); background: transparent; border: 1px solid var(--line2); border-radius: 3px; height: 32px; padding: 0 12px; cursor: pointer;
+.presets button { font: 400 13px var(--mono); color: var(--t2); background: transparent; border: 1px solid var(--line2); border-radius: 4px; height: 32px; padding: 0 12px; cursor: pointer;
   transition: color .15s var(--ease), background-color .15s var(--ease), border-color .15s var(--ease) }
 .presets button:hover { color: var(--t1); background: var(--s2) }
 .presets button[aria-pressed="true"] { color: var(--t1); border-color: var(--blue); background: rgba(28, 79, 253, .14) }
@@ -139,6 +144,10 @@ svg.graph { display: block; width: 100%; height: auto; touch-action: none; user-
 kbd { font: 400 12px var(--mono); padding: 2px 6px; border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 3px; color: var(--t1); background: var(--s3) }
 .req { margin-top: 32px; display: grid; grid-template-columns: auto 1fr; gap: 8px 24px; font-size: 14px }
 .req dt { color: var(--t3) }
+.count { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--line) }
+.count b { display: block; font: 400 56px/1 var(--mono); letter-spacing: -.02em; color: var(--t1); font-variant-numeric: tabular-nums }
+.count p { margin-top: 12px; color: var(--t3); font-size: 13px }
+.count p .mono { display: block; margin-top: 4px; color: var(--t2) }
 .req dd { color: var(--t2) }
 details { margin-top: 24px; border: 1px solid var(--line); border-radius: 4px }
 summary { cursor: pointer; padding: 14px 24px; color: var(--t2); font-size: 15px; list-style: none; display: flex; justify-content: space-between }
@@ -156,36 +165,17 @@ summary:hover { color: var(--t1) }
 #notes p, #notes-android p { margin: 8px 0 }
 
 /* language switch */
-.lang { display: flex; padding: 3px; border: 1px solid var(--line2); border-radius: 6px; gap: 2px }
+.lang { display: flex; padding: 2px; border: 1px solid var(--line2); border-radius: 6px; gap: 2px }
 .lang button { font: 500 13px var(--sans); color: var(--t3); background: none; border: 0; border-radius: 4px; height: 28px; padding: 0 10px; cursor: pointer; transition: color .15s var(--ease), background-color .15s var(--ease) }
 .lang button:hover { color: var(--t1) }
 .lang button[aria-pressed="true"] { color: var(--t1); background: var(--s3) }
 html[lang="th"] h1, html[lang="th"] h2 { letter-spacing: 0; line-height: 1.22 }
 html[lang="th"] h1 { font-size: clamp(40px, 6.2vw, 80px) }
 
-/* donate: brand blue in one tone, a heart that beats now and then, a sheen that crosses */
-.btn-donate { position: relative; overflow: hidden; background: linear-gradient(180deg, #2a5cff, #1233b8); color: #fff; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18) }
-.btn-donate:hover { background: linear-gradient(180deg, #3a66ff, #1a3fd0) }
-.btn-donate::after { content: ""; position: absolute; inset: 0 auto 0 -40%; width: 30%; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .35), transparent); transform: skewX(-18deg); animation: sheen 3.6s var(--ease) infinite }
-.heart { color: #fff; transform-origin: 50% 60%; animation: beat 2.4s ease-in-out infinite }
-@keyframes beat { 0%, 50%, 100% { transform: scale(1) } 8% { transform: scale(1.22) } 16% { transform: scale(1) } 24% { transform: scale(1.16) } 34% { transform: scale(1) } }
-@keyframes sheen { 0%, 62% { left: -40% } 92%, 100% { left: 120% } }
-@media (prefers-reduced-motion: reduce) { .heart, .btn-donate::after, .donate::before { animation: none } }
-
-.donate { position: relative; overflow: hidden; display: grid; grid-template-columns: auto 1fr auto; gap: 32px; align-items: center; padding: 48px; border-radius: 12px;
-  background: radial-gradient(120% 140% at 0% 0%, #2a5cff 0%, #1c4ffd 35%, #1233b8 100%); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16), 0 30px 80px rgba(28, 79, 253, .22) }
-.donate::before { content: ""; position: absolute; inset: 0 auto 0 -30%; width: 22%; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .16), transparent); transform: skewX(-18deg); animation: sheen 5s var(--ease) infinite }
-.donate .big-heart { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, .14); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2) }
-.donate .big-heart svg { width: 46px; height: 46px }
-.donate .marker { color: rgba(255, 255, 255, .7) }
-.donate .marker i { background: #fff }
-.donate h2 { color: #fff }
-.donate .sub { color: rgba(255, 255, 255, .82) }
-.donate .go { display: flex; flex-direction: column; align-items: center; gap: 10px }
-.btn-white { background: #fff; color: #1233b8; height: 56px; padding: 0 28px; font-size: 18px; border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, .25) }
-.btn-white:hover { background: #eef2ff }
-.btn-white .heart { color: #1c4ffd }
-.donate .go small { color: rgba(255, 255, 255, .7); font-size: 12px }
+/* donate */
+.donate { display: grid; grid-template-columns: 1fr auto; gap: 48px; align-items: center; padding: 48px; border: 1px solid var(--line2); border-radius: 4px; background: var(--s1) }
+.donate .go { display: flex; flex-direction: column; align-items: center; gap: 8px }
+.donate .go small { color: var(--t3); font-size: 13px }
 
 /* footer */
 footer { padding: 40px 0 56px; color: var(--t3); font-size: 14px }
@@ -197,10 +187,9 @@ footer a:hover { color: var(--t1) }
   .wrap { padding: 0 20px }
   nav ul { display: none }
   nav .lang { margin-left: auto }
-  .donate { grid-template-columns: 1fr; padding: 32px 24px; gap: 24px; text-align: left }
-  .donate .big-heart { width: 72px; height: 72px }
+  .donate { grid-template-columns: 1fr; padding: 32px 24px; gap: 24px }
   .donate .go { align-items: stretch }
-  .btn-white { justify-content: center }
+  .donate .go .btn { justify-content: center }
   .hero { padding-top: 56px }
   .hero-grid, .graph-grid, .dl { grid-template-columns: 1fr; gap: 40px }
   .tc { display: none }
@@ -213,7 +202,7 @@ footer a:hover { color: var(--t1) }
   .file { grid-template-columns: 1fr }
   .file .btn { grid-row: auto; grid-column: 1; justify-self: start }
 }
-@media (max-width: 520px) { .fx { grid-template-columns: repeat(2, 1fr) } .lede { font-size: 17px } nav .wrap { gap: 10px } .brand span { display: none } nav .nav-dl { display: none } }
+@media (max-width: 520px) { .fx { grid-template-columns: repeat(2, 1fr) } .lede { font-size: 17px } nav .wrap { gap: 10px } .brand span { display: none } nav .nav-donate { display: none } }
 </style>
 </head>
 <body>
@@ -224,14 +213,12 @@ footer a:hover { color: var(--t1) }
     <ul>
       <li><a href="#graph" data-th="กราฟค่า">Value graph</a></li>
       <li><a href="#features" data-th="ฟีเจอร์">Features</a></li>
-      <li><a href="#download" data-th="ดาวน์โหลด">Download</a></li>
       <li><a href="#faq" data-th="คำถาม">FAQ</a></li>
-      <li><a href="#donate" data-th="บริจาค">Donate</a></li>
       <li><a href="https://github.com/Vyrexier/khaos-motion" data-th="ซอร์สโค้ด">Source</a></li>
     </ul>
     <div class="lang" role="group" aria-label="Language"><button type="button" data-l="en" aria-pressed="true">EN</button><button type="button" data-l="th" aria-pressed="false">ไทย</button></div>
-    <a class="btn btn-donate btn-sm" href="https://ezdn.app/kaicode"><svg class="heart" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C1 8.4 3 5 6.4 5c2.1 0 3.6 1.2 4.6 2.6l1 1.3 1-1.3C14 6.2 15.5 5 17.6 5 21 5 23 8.4 21.6 11.7 19.5 16.4 12 21 12 21Z"/></svg><span data-th="บริจาค">Donate</span></a>
-    <a class="btn btn-ghost btn-sm nav-dl" href="#download"><span data-th="ดาวน์โหลด">Download</span></a>
+    <a class="btn btn-ghost btn-sm nav-donate" href="https://ezdn.app/kaicode"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C1 8.4 3 5 6.4 5c2.1 0 3.6 1.2 4.6 2.6l1 1.3 1-1.3C14 6.2 15.5 5 17.6 5 21 5 23 8.4 21.6 11.7 19.5 16.4 12 21 12 21Z"/></svg><span data-th="บริจาค">Donate</span></a>
+    <a class="btn btn-primary btn-sm nav-dl" href="#download"><span data-th="ดาวน์โหลด">Download</span></a>
   </div>
 </nav>
 
@@ -239,7 +226,7 @@ footer a:hover { color: var(--t1) }
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <h1 data-th="ทำโมชันกราฟิก &lt;em&gt;ไม่ต้องจ่ายรายเดือน&lt;/em&gt;">Motion graphics without the <em>subscription</em></h1>
+        <h1 data-th="ทำโมชันกราฟิก &lt;em&gt;&lt;span class=&quot;nw&quot;&gt;ไม่ต้อง&lt;/span&gt;จ่ายรายเดือน&lt;/em&gt;">Motion graphics without the <em>subscription</em></h1>
         <p class="lede" data-th="โปรแกรมตัดต่อแบบ layer และ timeline แนวเดียวกับ After Effects และ Alight Motion: คีย์เฟรม, กราฟค่าของจริง, เอฟเฟกต์ และส่งออกวิดีโอ ฟรีและโอเพนซอร์ส เขียนด้วย Rust วาดด้วยการ์ดจอ">A layer and timeline editor in the spirit of After Effects and Alight Motion: keyframes, a real value graph, effects and video export. Free, open source, built in Rust and drawn on the GPU.</p>
         <div class="cta">
           <a class="btn btn-primary dl-setup" href="https://github.com/Vyrexier/khaos-motion/releases/latest/download/khaos-motion-setup.exe">
@@ -250,12 +237,8 @@ footer a:hover { color: var(--t1) }
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
             <span data-th="Android (beta)">Android (beta)</span>
           </a>
-          <a class="btn btn-ghost" href="https://github.com/Vyrexier/khaos-motion">
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>
-            <span data-th="ดูซอร์สโค้ด">View source</span>
-          </a>
         </div>
-        <p class="meta mono"><span class="rel-tag">v0.4.0</span> · Windows 10 / 11 · x64 · GPL-3.0</p>
+        <p class="meta mono"><span class="rel-tag">v0.4.0</span> · Windows 10 / 11 · x64 · GPL-3.0 · <a href="https://github.com/Vyrexier/khaos-motion" data-th="ซอร์สโค้ดบน GitHub">Source on GitHub</a></p>
       </div>
       <div class="tc mono" aria-hidden="true"><b id="tc">0:00:00:00</b>30 fps · Dx12</div>
     </div>
@@ -394,13 +377,17 @@ footer a:hover { color: var(--t1) }
   <div class="wrap dl">
     <div>
       <div class="marker mono" data-th="&lt;i&gt;&lt;/i&gt;0:00:03:00 &amp;nbsp;ดาวน์โหลด"><i></i>0:00:03:00 &nbsp;Download</div>
-      <h2 data-th="ดาวน์โหลด Khaos Motion">Get Khaos Motion</h2>
+      <h2 data-th="ดาวน์โหลด &lt;span class=&quot;nw&quot;&gt;Khaos Motion&lt;/span&gt;">Get <span class="nw">Khaos Motion</span></h2>
       <p class="sub" data-th="ฟรี ไม่ต้องสมัคร ไม่มีลายน้ำ งานที่ทำออกมาเป็นของคุณ ใช้ทำงานเชิงพาณิชย์ได้">Free, no account, no watermark. What you make with it is yours, commercial work included.</p>
       <dl class="req">
         <dt class="mono" data-th="ระบบ">System</dt><dd data-th="Windows 10 หรือ 11, 64-bit">Windows 10 or 11, 64-bit</dd>
         <dt class="mono" data-th="การ์ดจอ">GPU</dt><dd data-th="การ์ดจอที่รองรับ Direct3D 12">Direct3D 12 capable graphics card</dd>
         <dt class="mono" data-th="เวอร์ชัน">Version</dt><dd><span class="mono rel-tag">v0.4.0</span> · <span class="mono" id="rel-date">10 Dec 2026</span></dd>
       </dl>
+      <div class="count" id="dl-count" hidden>
+        <b id="dl-total"></b>
+        <p><span data-th="ดาวน์โหลดแล้ว นับโดย GitHub">downloads, counted by GitHub</span><span class="mono" id="dl-split"></span></p>
+      </div>
     </div>
 
     <div>
@@ -491,14 +478,13 @@ footer a:hover { color: var(--t1) }
 <section id="donate">
   <div class="wrap">
     <div class="donate">
-      <div class="big-heart"><svg class="heart" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C1 8.4 3 5 6.4 5c2.1 0 3.6 1.2 4.6 2.6l1 1.3 1-1.3C14 6.2 15.5 5 17.6 5 21 5 23 8.4 21.6 11.7 19.5 16.4 12 21 12 21Z"/></svg></div>
       <div>
         <div class="marker mono"><i></i>0:00:05:00 &nbsp;<span data-th="บริจาค">Donate</span></div>
-        <h2 data-th="ฟรีตลอดไป อยู่ได้เพราะคุณ">Free forever, kept alive by you</h2>
+        <h2 data-th="ฟรีตลอดไป อยู่ได้&lt;span class=&quot;nw&quot;&gt;เพราะคุณ&lt;/span&gt;">Free forever, kept alive by you</h2>
         <p class="sub" data-th="ไม่มีแพ็กเกจ Pro ไม่มีฟีเจอร์ที่ล็อกไว้ ถ้า Khaos Motion ช่วยให้คุณประหยัดค่ารายเดือน ร่วมสมทบให้มันดีขึ้นเรื่อยๆ">No Pro tier, no locked features. If Khaos Motion saves you a subscription, chip in so it keeps getting better.</p>
       </div>
       <div class="go">
-        <a class="btn btn-white" href="https://ezdn.app/kaicode"><svg class="heart" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C1 8.4 3 5 6.4 5c2.1 0 3.6 1.2 4.6 2.6l1 1.3 1-1.3C14 6.2 15.5 5 17.6 5 21 5 23 8.4 21.6 11.7 19.5 16.4 12 21 12 21Z"/></svg><span data-th="บริจาค">Donate</span></a>
+        <a class="btn btn-primary" href="https://ezdn.app/kaicode"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.3C1 8.4 3 5 6.4 5c2.1 0 3.6 1.2 4.6 2.6l1 1.3 1-1.3C14 6.2 15.5 5 17.6 5 21 5 23 8.4 21.6 11.7 19.5 16.4 12 21 12 21Z"/></svg><span data-th="บริจาค">Donate</span></a>
         <small data-th="เท่าไหร่ก็ช่วยได้">Any amount helps</small>
       </div>
     </div>
@@ -575,6 +561,22 @@ fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases/tags/android-
     const label = "· " + new Date(dt).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
     document.querySelectorAll("#apk-date").forEach(e => e.textContent = label);
   }
+}).catch(() => {});
+
+// Download count from GitHub. The setup downloads the zip itself, so per release the larger of
+// the two is the Windows count; APK builds replaced in place keep their count in an
+// "earlier downloads: N" comment in the android-beta notes.
+fetch("https://api.github.com/repos/Vyrexier/khaos-motion/releases?per_page=100").then(r => r.ok ? r.json() : Promise.reject()).then(rels => {
+  let win = 0, apk = 0;
+  for (const rel of rels) {
+    const n = ext => (rel.assets || []).filter(a => a.name.endsWith(ext)).reduce((s, a) => s + a.download_count, 0);
+    win += Math.max(n(".exe"), n(".zip"));
+    apk += n(".apk") + Number(((rel.body || "").match(/earlier downloads: (\d+)/) || [])[1] || 0);
+  }
+  const fmt = n => n.toLocaleString("en-US"), parts = [win && `Windows ${fmt(win)}`, apk && `Android ${fmt(apk)}`].filter(Boolean);
+  document.getElementById("dl-total").textContent = fmt(win + apk);
+  document.getElementById("dl-split").textContent = parts.length > 1 ? parts.join(" · ") : "";
+  document.getElementById("dl-count").hidden = false;
 }).catch(() => {});
 
 // Tiny Markdown subset (## headings, - items, **bold**), built with textContent so release text can't inject HTML.
