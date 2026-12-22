@@ -9,6 +9,7 @@ mod motion;
 mod screens;
 mod store;
 mod ui;
+mod update;
 
 use egui::{Rect, Stroke, StrokeKind, pos2, vec2};
 use km_core::anim::{Ease, Key};
@@ -137,6 +138,15 @@ pub struct MobileApp {
     /// AI tools over USB / Wi-Fi, and what they wait for (a screenshot, a touch being played)
     mcp: Option<mcp::Bridge>,
     mcp_pending: mcp::Pending,
+    /// the screen is being kept on (see `keep_awake`)
+    awake: bool,
+    update: update::State,
+    /// ask for a newer version when the app starts (kept in prefs)
+    update_check: bool,
+    /// the tab last shown: leaving a project goes back to it
+    tab: Tab,
+    /// when Back last asked to be pressed once more (to leave the app, to stop an export)
+    back_asked: f64,
     /// sound out (made when an editor first opens, so the app doesn't hold the speaker before)
     audio: Option<km_engine::audio::Audio>,
     /// projects kept on the phone's storage
@@ -263,6 +273,11 @@ impl MobileApp {
                 }
             },
             mcp_pending: Default::default(),
+            awake: false,
+            update: update::State::default(),
+            update_check: prefs["update_check"].as_bool().unwrap_or(true),
+            tab: Tab::Home,
+            back_asked: f64::MIN,
             audio: None,
             store,
         };
@@ -318,6 +333,7 @@ impl MobileApp {
             "rife_threads": self.rife_way.threads,
             "rife_sharp": self.rife_sharp,
             "tool_rows_two": self.tool_rows_two,
+            "update_check": self.update_check,
         });
         let _ = std::fs::create_dir_all(&self.data_dir);
         let _ = std::fs::write(Self::prefs_path(&self.data_dir), serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -428,6 +444,9 @@ impl MobileApp {
     }
 
     fn go(&mut self, s: Screen, now: f64) {
+        if let Screen::Tabs(tab) = s {
+            self.tab = tab;
+        }
         if self.screen != s {
             self.from = self.screen;
             self.screen = s;
@@ -438,6 +457,95 @@ impl MobileApp {
                 self.seen.push(s);
             }
         }
+    }
+
+    /// Keep the phone's screen on while it plays, exports or tunes (a dark screen pauses the app and
+    /// the export with it), and for ten minutes after an AI tool's last request.
+    fn keep_awake(&mut self, ctx: &egui::Context, now: f64) {
+        const AI_REST: f64 = 600.0;
+        let ai = self.mcp_pending.last.map_or(0.0, |t| t + AI_REST - now);
+        if ai > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(ai + 0.1));
+        }
+        let editing = matches!(self.screen, Screen::Editor(_));
+        let on = (self.playing && editing) || self.export.busy() || self.tune.is_some() || ai > 0.0;
+        if self.awake != on {
+            self.awake = on;
+            gallery::keep_screen_on(on);
+        }
+    }
+
+    /// The phone's Back (its button or a swipe from the edge): one press closes the thing on top or
+    /// leaves the screen, and a tab at the left edge says what happened.
+    fn back(&mut self, ctx: &egui::Context, frame: &eframe::Frame, now: f64) {
+        let again = now - self.back_asked < 2.5;
+        let what: String = if let Some(s) = self.sheet.as_mut().filter(|s| s.closing.is_none()) {
+            s.closing = Some(now);
+            "Closed New project".into()
+        } else if let Some(a) = self.actions.as_mut().filter(|a| a.closing.is_none()) {
+            if a.rename.take().is_some() {
+                "Name left as it was".into()
+            } else {
+                a.closing = Some(now);
+                "Closed the project's menu".into()
+            }
+        } else if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+            "Closed the list".into()
+        } else {
+            match self.screen {
+                Screen::Intro => return,
+                Screen::Tabs(Tab::Home) if again => {
+                    self.back_asked = f64::MIN;
+                    return gallery::leave(ctx);
+                }
+                Screen::Tabs(Tab::Home) => {
+                    self.back_asked = now;
+                    "Press Back again to leave".into()
+                }
+                Screen::Tabs(_) => {
+                    self.go(Screen::Tabs(Tab::Home), now);
+                    "Home".into()
+                }
+                Screen::Export(_) if self.export.busy() && !again => {
+                    self.back_asked = now;
+                    "Press Back again to stop the export".into()
+                }
+                Screen::Export(i) => {
+                    let stopped = self.export.busy();
+                    self.leave_export(i, now);
+                    if stopped { "Stopped the export".into() } else { "Back to the project".into() }
+                }
+                Screen::Gallery => {
+                    self.leave_gallery(now);
+                    "Nothing added".into()
+                }
+                Screen::Editor(i) => {
+                    let Some(p) = self.projects.get_mut(i) else { return };
+                    match editor::back(p, &mut self.edit) {
+                        Some(what) => what,
+                        None => {
+                            let name = p.name.clone();
+                            self.leave_editor(ctx, frame, i, now);
+                            format!("Saved {name}")
+                        }
+                    }
+                }
+            }
+        };
+        ui::tell(ctx, ui::Icon::Back, what);
+    }
+
+    /// Out of the editor to the tab it was opened from, with a fresh cover and the project saved.
+    fn leave_editor(&mut self, ctx: &egui::Context, frame: &eframe::Frame, i: usize, now: f64) {
+        let Some(id) = self.projects.get(i).map(|p| p.id) else { return };
+        let at = self.cover_time(i);
+        self.capture_project_cover(ctx, frame, i, at);
+        self.store.flush(now, &self.projects);
+        self.edited.insert(id, unix_now());
+        self.edit = editor::EditState::default();
+        self.playing = true;
+        self.go(Screen::Tabs(self.tab), now);
     }
 
     /// How long ago the screen appeared, for the cards rising into place: only the first time a
@@ -454,6 +562,10 @@ impl MobileApp {
         self.time = 0.0;
         self.playing = false;
         self.edit = editor::EditState::default();
+        // files brought into the app are all in one folder; a project from elsewhere may know them by another
+        if let Some(p) = self.projects.get_mut(i) {
+            p.find_missing(&self.data_dir.join("media"));
+        }
         self.go(Screen::Editor(i), now);
     }
 
@@ -502,6 +614,7 @@ impl eframe::App for MobileApp {
             ctx.request_repaint();
         }
         self.last = Some(now);
+        self.keep_awake(&ctx, now);
         self.sync_audio();
         // keep projects on storage; at once when the app goes to the background
         let leaving = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
@@ -537,6 +650,16 @@ impl eframe::App for MobileApp {
         }
         self.sheet_ui(ui, full, col, now);
         self.actions_ui(ui, full, col, now);
+        if self.update_check && matches!(self.update, update::State::NotAsked) {
+            self.update.ask(&ctx, &self.data_dir);
+        }
+        self.update.poll();
+        // open lists took it while they were drawn; the rest is closed from the top down
+        if ui::back_key(&ctx) {
+            self.back(&ctx, frame, now);
+            ctx.request_repaint();
+        }
+        ui::told(&ctx, Rect::from_min_max(pos2(full.min.x, area_full.min.y), full.max));
         if let Some((msg, until)) = self.toast.clone() {
             // rises in with a little bounce, sinks away when its time is up
             let id = egui::Id::unique("toast");
@@ -610,7 +733,7 @@ impl MobileApp {
         }
         let comp = project.comp();
         let fx = &mut a.fx;
-        let mut clips = km_engine::audio::clips(comp, &project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
+        let mut clips = km_engine::audio::clips(comp, &project.comps, &project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
         fx.collect();
         // the timeline's speaker button: picture keeps playing, sound off
         if self.edit.muted {
@@ -768,14 +891,7 @@ impl MobileApp {
             self.save_prefs();
         }
         match out {
-            editor::Out::Back => {
-                let at = self.cover_time(i);
-                self.capture_project_cover(ui.ctx(), frame, i, at);
-                self.edited.insert(id, unix_now());
-                self.edit = editor::EditState::default();
-                self.playing = true;
-                self.go(Screen::Tabs(Tab::Home), now);
-            }
+            editor::Out::Back => self.leave_editor(ui.ctx(), frame, i, now),
             editor::Out::Export => {
                 self.playing = false;
                 self.go(Screen::Export(i), now);
@@ -789,6 +905,7 @@ impl MobileApp {
                 self.toast("This frame is the project's cover now", now);
             }
             editor::Out::AddMedia => self.open_gallery(screens::gallery::Target::Layer(i), now),
+            editor::Out::Replace(media) => self.open_gallery(screens::gallery::Target::Replace(i, media), now),
             editor::Out::Toast(m) => self.toast(m, now),
             editor::Out::None => {}
         }

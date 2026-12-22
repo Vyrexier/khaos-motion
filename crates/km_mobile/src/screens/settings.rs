@@ -87,6 +87,7 @@ impl MobileApp {
             self.quality,
             self.ram_limit_mb,
             self.disk_cache_mb,
+            self.update_check,
         );
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -220,6 +221,30 @@ impl MobileApp {
                 ui::group(ui, "About", |ui| {
                     let gpu = self.renderer.as_ref().map(|r| r.adapter.clone()).unwrap_or_else(|| "GPU unavailable".into());
                     ui::row(ui, &format!("Version {VERSION}"), Some(&format!("Free software (GNU GPL v3) · {gpu}")), true, |_| {});
+                    use crate::update::State;
+                    let said = match &self.update {
+                        State::NotAsked => "Not checked yet".to_owned(),
+                        State::Asking(_) => "Checking…".into(),
+                        State::Latest => "You have the newest version".into(),
+                        State::New(u) => format!("Version {} is out", u.version),
+                        State::Failed => "Couldn't check. Is the phone online?".into(),
+                    };
+                    ui::row(ui, "Updates", Some(&said), false, |ui| match &self.update {
+                        State::New(_) => {
+                            if ui::button(ui, "Get", true, vec2(84.0, 38.0), None).clicked() {
+                                crate::gallery::open_url(ui.ctx(), crate::update::APK);
+                            }
+                        }
+                        State::Asking(_) => {}
+                        _ => {
+                            if ui::button(ui, "Check", false, vec2(84.0, 38.0), None).clicked() {
+                                self.update.ask(ui.ctx(), &self.data_dir);
+                            }
+                        }
+                    });
+                    ui::row(ui, "Check when the app starts", None, false, |ui| {
+                        ui::toggle(ui, &mut self.update_check);
+                    });
                 });
                 ui.add_space(8.0);
                 let w = ui.available_width();
@@ -237,6 +262,7 @@ impl MobileApp {
             self.quality,
             self.ram_limit_mb,
             self.disk_cache_mb,
+            self.update_check,
         );
         if restyle {
             Self::style(ui.ctx(), &self.settings);

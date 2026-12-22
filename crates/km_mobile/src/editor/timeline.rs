@@ -244,7 +244,7 @@ pub enum WorkGrab {
     Slide { at: f64 },
 }
 
-/// A text button for the transport row (In / Out / Multi).
+/// A text button for the transport row (Multi).
 fn text_button(ui: &mut Ui, label: &str, active: bool, narrow: bool) -> egui::Response {
     let w = (label.len() as f32 * 6.5 + 18.0).max(if narrow { 32.0 } else { 38.0 });
     let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
@@ -280,10 +280,6 @@ fn wave(p: &egui::Painter, bar: Rect, peaks: &[f32], src: impl Fn(f32) -> f64, i
     }
 }
 
-fn has_sound(l: &Layer) -> bool {
-    l.audio_only || matches!(l.kind, LayerKind::Media { .. })
-}
-
 pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     let comp = c.project.comp().clone();
     let frame = 1.0 / comp.fps;
@@ -293,20 +289,28 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
 
     // ---- transport
     let tr = Rect::from_min_size(r.min, vec2(r.width(), 42.0));
-    // narrow phones: the short timecode, so Playhead and Marker fit beside play
+    // narrow phones: the short timecode, so the hops, Playhead and Marker fit beside play
     let narrow = tr.width() < 450.0;
     let tc = if narrow { crate::timecode(t, comp.fps) } else { crate::timecode_long(t, comp.fps) };
     let tc_w = p.text(pos2(tr.min.x + 10.0, tr.center().y), Align2::LEFT_CENTER, tc, theme::mono(16.0), BRAND_TEXT).width();
     let mut tu = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(tr.min.x + tc_w + 16.0, tr.min.y), tr.max)).layout(egui::Layout::left_to_right(egui::Align::Center)));
     tu.spacing_mut().item_spacing.x = 0.0;
-    let small = vec2(if narrow { 34.0 } else { 38.0 }, 40.0);
+    let small = vec2(if tr.width() < 385.0 { 30.0 } else if narrow { 34.0 } else { 38.0 }, 40.0);
+    // one tap either side of play: the previous / next layer edge, keyframe or marker
+    let hop = small + vec2(4.0, 0.0);
+    if ui::icon_button_sized(&mut tu, Icon::PrevStop, TEXT, hop, 16.0).on_hover_text("Previous layer edge, keyframe or marker").clicked() {
+        super::hop(c, false);
+    }
     if ui::icon_button_sized(&mut tu, if *c.playing { Icon::Pause } else { Icon::Play }, TEXT, small, 16.0).clicked() {
         *c.playing = !*c.playing;
+    }
+    if ui::icon_button_sized(&mut tu, Icon::NextStop, TEXT, hop, 16.0).on_hover_text("Next layer edge, keyframe or marker").clicked() {
+        super::hop(c, true);
     }
     if ui::icon_button_sized(&mut tu, if c.st.muted { Icon::Mute } else { Icon::Speaker }, if c.st.muted { BRAND_TEXT } else { TEXT2 }, small, 18.0).on_hover_text("Preview sound").clicked() {
         c.st.muted = !c.st.muted;
     }
-    // the playhead's tools (cut / move to it, marker hops, lock) and a marker at it
+    // the playhead's tools (cut / move to it, the work area's ends, lock) and a marker at it
     let open = super::head_strip_open(c.st);
     let hb = ui::icon_button_sized(&mut tu, Icon::Playhead, if open { BRAND_TEXT } else { TEXT2 }, small, 18.0).on_hover_text("Playhead tools");
     if hb.clicked() {
@@ -325,19 +329,6 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     }
     tu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        // the work area's ends at the playhead (AE's B and N)
-        let (wa, wb) = comp.work();
-        let mut work = None;
-        if text_button(ui, "Out", false, narrow).on_hover_text("Work area ends here").clicked() {
-            work = Some((wa, (t + frame).max(wa + frame)));
-        }
-        if text_button(ui, "In", false, narrow).on_hover_text("Work area starts here").clicked() {
-            work = Some((t.min(wb - frame), wb));
-        }
-        if let Some((a, b)) = work {
-            c.project.comp_mut().set_work(a, b);
-            *c.out = super::Out::Toast(format!("Work area {} – {}", crate::timecode_long(a, comp.fps), crate::timecode_long(b, comp.fps)));
-        }
         // multi-select toggle (select multiple layers for Group / Pre-comp / Copy / Delete)
         if text_button(ui, "Multi", c.st.multi_mode, narrow).on_hover_text("Select multiple layers").clicked() {
             c.st.multi_mode = !c.st.multi_mode;
@@ -674,6 +665,12 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     }
     let (ptr, down, pressed, released) = ui.ctx().input(|i| (i.pointer.interact_pos().or(i.pointer.latest_pos()), i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
     let ctx = ui.ctx().clone();
+    // while a choice or a lifted layer is up, a tap is only for it: Open lies over Play
+    if c.st.choice.is_some() || c.st.lift.is_some() {
+        egui::Area::new(egui::Id::unique("tl_catch")).order(egui::Order::Foreground).fixed_pos(ctx.content_rect().min).show(&ctx, |ui| {
+            ui.allocate_response(ctx.content_rect().size(), Sense::click_and_drag());
+        });
+    }
     // the choice: let go (or tap) on Move or Open
     if let Some(ch) = c.st.choice.clone() {
         let spots = choice_spots(ch.at, ctx.content_rect());
@@ -1052,7 +1049,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     }
                     x += 24.0;
                 }
-                if has_sound(l) {
+                if c.project.has_sound(l) {
                     let sr = switch(x);
                     ui::icon(&rp, Rect::from_center_size(sr.center(), vec2(16.0, 16.0)), if l.audio_on { Icon::Speaker } else { Icon::Mute }, if l.audio_on { TEXT2 } else { MUTED });
                     if tap.is_some_and(|q| sr.contains(q)) {
@@ -1085,7 +1082,8 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 }
                 let parent = l.parent.and_then(|pid| comp.layers.iter().find(|o| o.id == pid));
                 let name_end = if c.compact { lanes.min.x - 70.0 } else if parent.is_some() { lanes.min.x - 22.0 } else { lanes.min.x - 6.0 };
-                ui::text_fit(&rp, pos2(name_x, row.center().y), &l.name, if on { theme::medium(12.0) } else { theme::body(12.0) }, TEXT, (name_end - name_x).max(16.0));
+                let gone = matches!(l.kind, LayerKind::Media { media } if c.st.missing.contains(&media));
+                ui::text_fit(&rp, pos2(name_x, row.center().y), &l.name, if on { theme::medium(12.0) } else { theme::body(12.0) }, if gone { theme::AMBER } else { TEXT }, (name_end - name_x).max(16.0));
                 if c.compact {
                     ui::text_fit(&rp, pos2(lanes.min.x - 64.0, row.center().y), parent.map(|p| p.name.as_str()).unwrap_or("None"), theme::body(11.0), MUTED, 58.0);
                 } else if parent.is_some() {
@@ -1096,7 +1094,7 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 let slide_k = crate::motion::spring(&ctx, egui::Id::unique(("bar_lift", l.id)), if sliding { 1.0 } else { 0.0 }, crate::motion::POP);
                 let sway_y = if slide_k > 0.01 { (ctx.input(|i| i.time) as f32 * 7.0).sin() * 1.1 * slide_k - 1.5 * slide_k } else { 0.0 };
                 // a layer with sound gets a taller bar: its level lines need the room
-                let inset = if has_sound(l) { 4.0 } else { 8.0 };
+                let inset = if c.project.has_sound(l) { 4.0 } else { 8.0 };
                 let bar = Rect::from_min_max(pos2(x_of(l.start), row.min.y + inset), pos2(x_of(l.end), row.max.y - inset))
                     .expand2(vec2(0.0, 1.5 * slide_k))
                     .translate(vec2(0.0, sway_y));
@@ -1116,6 +1114,11 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                 {
                     let ink = if l.audio_on { Color32::from_white_alpha(170) } else { Color32::from_white_alpha(60) };
                     wave(&bp, bar.intersect(lanes), pk, |x| l.source_time(time_at(x)), ink);
+                }
+                if gone {
+                    bp.rect_filled(bar, 4.0, theme::AMBER_BG);
+                    bp.rect_stroke(bar, 4.0, Stroke::new(1.0, theme::AMBER), egui::StrokeKind::Inside);
+                    ui::text_fit(&bp, pos2(bar.min.x.max(lanes.min.x) + 8.0, bar.center().y), "File is gone", theme::body(10.5), theme::AMBER, bar.width() - 12.0);
                 }
                 if on {
                     bp.rect_stroke(bar, 4.0, Stroke::new(1.5, TEXT), egui::StrokeKind::Inside);

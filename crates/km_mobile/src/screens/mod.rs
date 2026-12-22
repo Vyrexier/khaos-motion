@@ -119,6 +119,11 @@ impl MobileApp {
                         }
                     });
                 });
+                if let crate::update::State::New(u) = &self.update
+                    && ui::update_card(ui, w, u)
+                {
+                    crate::gallery::open_url(ui.ctx(), crate::update::APK);
+                }
                 ui.label(RichText::new("Start a comp, or keep editing").font(theme::medium(26.0)).color(TEXT));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;

@@ -120,6 +120,10 @@ pub struct Pending {
     pub touch: Option<Touch>,
     /// a screenshot asked for (taken by the first picture that comes back) and when it was last asked
     pub shot: Option<(Shot, f64)>,
+    /// when the last request came: the screen stays on while an AI tool is at work
+    pub last: Option<f64>,
+    /// press the phone's Back on the next frame
+    pub back: bool,
 }
 
 type Shot = Arc<std::sync::Mutex<Option<Sender<Value>>>>;
@@ -156,6 +160,9 @@ impl MobileApp {
             }
         }
         let calls: Vec<Request> = b.rx.try_iter().collect();
+        if !calls.is_empty() {
+            self.mcp_pending.last = Some(ctx.input(|i| i.time));
+        }
         for c in calls {
             match c.name.as_str() {
                 "screenshot" => {
@@ -172,6 +179,10 @@ impl MobileApp {
                         let _ = c.reply.send(tool_error(e));
                     }
                 },
+                "back" => {
+                    self.mcp_pending.back = true;
+                    let _ = c.reply.send(text("pressed Back"));
+                }
                 name => {
                     let out = self.mcp_call(ctx, frame, name, &c.args).unwrap_or_else(tool_error);
                     let _ = c.reply.send(out);
@@ -358,8 +369,7 @@ impl MobileApp {
             }
             "undo" | "redo" => {
                 let (p, st, _) = self.cur()?;
-                if name == "undo" { editor::undo(p, st) } else { editor::redo(p, st) }
-                Ok(text(format!("{name} done")))
+                Ok(text(editor::step(p, st, name == "redo").map_or_else(|| format!("nothing to {name}"), |what| format!("{name}: {what}"))))
             }
             other => Err(format!("{other} isn't on the phone yet")),
         }
@@ -380,6 +390,13 @@ impl MobileApp {
         let t = self.time;
         // a media layer's sound: none in the file, still being read, ready to play, or why not
         let sound = |l: &km_core::project::Layer| -> Value {
+            if matches!(l.kind, LayerKind::Comp { .. }) {
+                return json!(match (p.has_sound(l), l.audio_on) {
+                    (false, _) => "none",
+                    (true, true) => "from the layers inside",
+                    (true, false) => "muted",
+                });
+            }
             let LayerKind::Media { media } = l.kind else { return Value::Null };
             let Some(m) = p.media.iter().find(|m| m.id == media) else { return Value::Null };
             if !m.info.is_some_and(|i| i.has_audio) {
@@ -393,6 +410,7 @@ impl MobileApp {
                     (true, true, false) => "ready, sound effects still being made (plays dry)",
                 }),
                 Some(a) if a.errors.contains_key(&m.path) => json!(format!("error: {}", a.errors[&m.path])),
+                _ if !m.path.exists() => json!("the file is gone"),
                 _ => json!("loading"),
             }
         };
@@ -411,6 +429,11 @@ impl MobileApp {
 
     /// Feed the AI's touch into this frame's input (called from `raw_input_hook`).
     pub(crate) fn mcp_touch(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.mcp_pending.back) {
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key { key: egui::Key::BrowserBack, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+            }
+        }
         let Some(t) = &mut self.mcp_pending.touch else { return };
         let now = raw.time.unwrap_or(0.0);
         let start = *t.start.get_or_insert(now);

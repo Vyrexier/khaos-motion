@@ -48,6 +48,8 @@ pub enum Action {
     Force(Box<Action>),
     SaveAnd(Box<Action>),
     ImportDialog,
+    /// pick another file for this media item (it moved, or to swap it)
+    Relink(Uuid),
     DropFiles(Vec<PathBuf>),
     Undo,
     Redo,
@@ -514,7 +516,7 @@ impl KhaosApp {
         }
     }
 
-    pub(crate) fn open_doc(&mut self, project: Project, path: Option<PathBuf>) {
+    pub(crate) fn open_doc(&mut self, mut project: Project, path: Option<PathBuf>) {
         let mut lock = None;
         if let Some(p) = &path {
             match Lock::acquire(p) {
@@ -526,6 +528,10 @@ impl KhaosApp {
                 Err(_) => {}
             }
             self.settings.push_recent(p.clone());
+        }
+        // files moved together with the project are found again
+        if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
+            project.find_missing(dir);
         }
         self.doc = Some(Doc::new(project, path, lock));
         self.screen = Screen::Editor;
@@ -664,8 +670,30 @@ impl KhaosApp {
 
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         match file::load(&path) {
-            Ok(project) => self.open_doc(project, Some(path)),
+            Ok(project) => {
+                self.open_doc(project, Some(path));
+                let media = self.doc.iter().flat_map(|d| &d.project.media);
+                let gone: Vec<&str> = media.filter(|m| !m.path.exists()).map(|m| m.name.as_str()).collect();
+                if let [first, rest @ ..] = &gone[..] {
+                    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+                    self.toast(ctx, format!("Can't find {first}{more}. Double-click it in the Project panel"), ToastKind::Error);
+                }
+            }
             Err(e) => self.toast(ctx, format!("Couldn't open {}: {e}", file_name(&path)), ToastKind::Error),
+        }
+    }
+
+    fn relink(&mut self, ctx: &egui::Context, id: Uuid, path: PathBuf) {
+        let info = crate::media::probe(&path, MediaKind::from_path(&path));
+        let steps = self.settings.general.undo_steps as usize;
+        let Some(doc) = &mut self.doc else { return };
+        doc.begin_frame();
+        let done = info.and_then(|i| doc.project.relink(id, path.clone(), i).map_err(str::to_owned));
+        doc.end_frame(false, steps);
+        match done {
+            Ok(0) => self.toast_undo(ctx, format!("Linked to {}", file_name(&path))),
+            Ok(n) => self.toast_undo(ctx, format!("Linked to {} and found {n} more next to it", file_name(&path))),
+            Err(e) => self.toast(ctx, format!("Couldn't use {}: {e}", file_name(&path)), ToastKind::Error),
         }
     }
 
@@ -791,6 +819,17 @@ impl KhaosApp {
                     .pick_files()
                 {
                     self.import(ctx, paths);
+                }
+            }
+            Action::Relink(id) => {
+                let old = self.doc.as_ref().and_then(|d| d.project.media.iter().find(|m| m.id == id));
+                let dir = old.and_then(|m| m.path.parent()).filter(|d| d.is_dir()).map(PathBuf::from);
+                let mut ask = rfd::FileDialog::new().set_title(old.map(|m| format!("A file for {}", m.name)).unwrap_or_default());
+                if let Some(d) = dir.or_else(|| Some(self.doc.as_ref()?.path.as_ref()?.parent()?.to_path_buf())) {
+                    ask = ask.set_directory(d);
+                }
+                if let Some(path) = ask.pick_file() {
+                    self.relink(ctx, id, path);
                 }
             }
             Action::DropFiles(paths) => {
@@ -1223,7 +1262,7 @@ impl KhaosApp {
         let comp = doc.project.comp();
         let a = &mut self.audio;
         let fx = &mut a.fx;
-        let clips = crate::audio::clips(comp, &doc.project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
+        let clips = crate::audio::clips(comp, &doc.project.comps, &doc.project.media, &a.cache, &mut |l, p, raw| fx.get(l, p, raw));
         fx.collect();
         let clock = self.audio.sync(doc.playing, doc.time, comp.work(), clips);
         doc.audio_clock = clock.is_some();

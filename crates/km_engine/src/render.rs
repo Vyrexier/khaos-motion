@@ -588,6 +588,8 @@ pub struct Renderer {
     done: Receiver<Decoded>,
     waiting: std::collections::HashSet<PathBuf>,
     failed: HashMap<PathBuf, String>,
+    /// pictures that failed because the file wasn't there
+    gone: Vec<PathBuf>,
     videos: HashMap<VideoKey, VideoLayer>,
     export_target: Option<(wgpu::Texture, [u32; 2])>,
     /// what the viewer texture last showed: comp, time, size, cached texture count
@@ -602,6 +604,8 @@ pub struct Renderer {
     pub model_errors: HashMap<PathBuf, String>,
     /// the project's comps at the last render (a nested comp's edit changes its layer's frames)
     last_comps: Vec<Comp>,
+    /// the file each media item had, to see one being replaced
+    last_media: Vec<(uuid::Uuid, PathBuf)>,
     /// nested comps' sizes in comp px, for their layers' boxes
     comp_sizes: HashMap<uuid::Uuid, Vec2>,
     /// the last render had every video frame exact
@@ -768,6 +772,7 @@ impl Renderer {
             done,
             waiting: Default::default(),
             failed: HashMap::new(),
+            gone: Vec::new(),
             videos: HashMap::new(),
             export_target: None,
             last: None,
@@ -778,6 +783,7 @@ impl Renderer {
             models: HashMap::new(),
             model_errors: HashMap::new(),
             last_comps: Vec::new(),
+            last_media: Vec::new(),
             comp_sizes: HashMap::new(),
             last_exact: false,
             draft: false,
@@ -939,7 +945,16 @@ impl Renderer {
 
     /// Move finished decodes to the GPU. Returns true if anything new arrived (the frame must redraw).
     fn collect_decoded(&mut self, rs: &egui_wgpu::RenderState) -> bool {
-        let mut any = false;
+        // a file that is back is read again
+        let n = self.gone.len();
+        self.gone.retain(|p| {
+            let back = p.exists();
+            if back {
+                self.failed.remove(p);
+            }
+            !back
+        });
+        let mut any = self.gone.len() != n;
         while let Ok((path, result)) = self.done.try_recv() {
             self.waiting.remove(&path);
             match result {
@@ -956,6 +971,9 @@ impl Renderer {
                     self.textures.insert(TexKey::Image(path), tex);
                 }
                 Err(e) => {
+                    if !path.exists() {
+                        self.gone.push(path.clone());
+                    }
                     self.failed.insert(path, e);
                 }
             }
@@ -1057,7 +1075,12 @@ impl Renderer {
         self.collect_readbacks(rs);
         let frame = (t * comp.fps).round() as i64;
         let t = frame as f64 / comp.fps;
-        let changed = self.last.as_ref().is_none_or(|(c, ..)| c != comp) || self.last_comps.as_slice() != comps;
+        // a media item pointed at another file: the comps are the same, the picture isn't
+        let swapped = self.last_media.iter().any(|(id, path)| media.iter().any(|m| m.id == *id && m.path != *path));
+        if !self.last_media.iter().map(|(id, path)| (id, path)).eq(media.iter().map(|m| (&m.id, &m.path))) {
+            self.last_media = media.iter().map(|m| (m.id, m.path.clone())).collect();
+        }
+        let changed = swapped || self.last.as_ref().is_none_or(|(c, ..)| c != comp) || self.last_comps.as_slice() != comps;
         self.draft = interactive && (changed || self.draft);
         let res = if self.draft { (res * 0.5).max(0.05) } else { res };
         let size = [((comp.width as f32 * res).round() as u32).clamp(1, 8192), ((comp.height as f32 * res).round() as u32).clamp(1, 8192)];
@@ -1080,7 +1103,7 @@ impl Renderer {
         }
         // compare, don't serialize: audio-to-keyframes comps hold thousands of keys (MBs of JSON per frame)
         let comp_same = !changed;
-        if arrived {
+        if arrived || swapped {
             self.cache.clear(); // a picture finishing loading can change any frame
         }
         if !comp_same {
@@ -1670,7 +1693,7 @@ impl Renderer {
                 LayerKind::Comp { comp: cid } => {
                     // a nested comp: rendered into its own texture at this layer's clock
                     let Some(inner) = comps.iter().find(|c| c.id == *cid && c.id != comp.id) else { continue };
-                    if depth > 6 {
+                    if depth as usize >= km_core::project::NEST_MAX {
                         continue;
                     }
                     let it = layer.source_time(lt);

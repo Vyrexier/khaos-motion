@@ -640,6 +640,17 @@ pub fn show(ui: &mut Ui, r: Rect, c: &mut Ctx) {
     if let Some(np) = new_parent {
         km_core::rig::set_parent(c.project.comp_mut(), &[id], np, t);
     }
+    if let LayerKind::Media { media } = c.project.comp().layers[li].kind
+        && c.st.missing.contains(&media)
+    {
+        let (mr, _) = ui.allocate_exact_size(vec2(r.width(), 52.0), Sense::hover());
+        ui.painter().rect_filled(mr, 0.0, theme::AMBER_BG);
+        ui::text_fit(ui.painter(), pos2(mr.min.x + 16.0, mr.center().y), "This layer's file is gone", theme::body(14.0), theme::AMBER, mr.width() - 140.0);
+        let mut mu = ui.new_child(egui::UiBuilder::new().max_rect(mr.shrink2(vec2(10.0, 6.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        if ui::button(&mut mu, "Find it", true, vec2(96.0, 40.0), None).clicked() {
+            *c.out = super::Out::Replace(media);
+        }
+    }
     let mut fx_action: Option<(usize, u8)> = None;
     let mut expr_hit: Option<String> = None;
     let mut enter_precomp: Option<Uuid> = None;

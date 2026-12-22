@@ -29,6 +29,12 @@ impl Default for ExportState {
     }
 }
 
+impl ExportState {
+    pub fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(Job::running)
+    }
+}
+
 /// Where the frames go.
 enum Sink {
     Png(PathBuf),
@@ -121,7 +127,7 @@ impl MobileApp {
         let a = self.audio.get_or_insert_with(audio::Audio::new);
         let paths: Vec<PathBuf> = project.media.iter().filter(|m| m.info.is_some_and(|i| i.has_audio)).map(|m| m.path.clone()).collect();
         a.ensure(&paths);
-        let clips = audio::clips(comp, &project.media, &a.cache, &mut audio::fx_now);
+        let clips = audio::clips(comp, &project.comps, &project.media, &a.cache, &mut audio::fx_now);
         let sound = (!clips.is_empty()).then(|| {
             let mut pcm = vec![0.0f32; ((frames as f64 / comp.fps) * audio::RATE as f64) as usize * 2];
             audio::mix_into(&mut pcm, &clips, t0);
@@ -298,9 +304,14 @@ impl MobileApp {
             ui.ctx().request_repaint();
         }
         if back {
-            self.export.job = None;
-            self.go(Screen::Editor(i), now);
+            self.leave_export(i, now);
         }
+    }
+
+    /// Back to the editor; an export still running stops.
+    pub(crate) fn leave_export(&mut self, i: usize, now: f64) {
+        self.export.job = None;
+        self.go(Screen::Editor(i), now);
     }
 }
 

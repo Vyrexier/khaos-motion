@@ -254,7 +254,7 @@ fn render_item(rs: &RenderState, item: &QueueItem, cancel: &AtomicBool, tx: &Sen
                 cache.insert(m.path.clone(), d);
             }
         }
-        let clips = audio::clips(comp, &item.media, &cache, &mut audio::fx_now);
+        let clips = audio::clips(comp, &item.comps, &item.media, &cache, &mut audio::fx_now);
         if clips.is_empty() {
             None
         } else {

@@ -147,6 +147,29 @@ mod platform {
         let _ = APP.set(app);
     }
 
+    /// Through the Java UI thread: `AndroidApp::set_window_flags` waits for a lock the event loop
+    /// holds while a frame is drawn, so calling it from here froze the app.
+    pub fn keep_screen_on(on: bool) {
+        const FLAG_KEEP_SCREEN_ON: i32 = 0x80;
+        let Some(app) = APP.get() else { return };
+        app.run_on_java_main_thread(Box::new(move || {
+            let r = with_env(|env, act| {
+                let window = env.call_method(act, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
+                env.call_method(&window, if on { "addFlags" } else { "clearFlags" }, "(I)V", &[JValue::Int(FLAG_KEEP_SCREEN_ON)])?;
+                Ok(())
+            });
+            if let Err(e) = r {
+                log::warn!("keep the screen on: {e}");
+            }
+        }));
+    }
+
+    pub fn leave() {
+        if let Err(e) = with_env(|env, act| env.call_method(act, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]).map(|_| ())) {
+            log::warn!("leave: {e}");
+        }
+    }
+
     /// Run `f` with a JNI env on this thread and the activity.
     fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>) -> Result<R, String> {
         let ctx = ndk_context::android_context();
@@ -174,6 +197,9 @@ mod platform {
             let conn = env.call_method(&jurl, "openConnection", "()Ljava/net/URLConnection;", &[])?.l()?;
             env.call_method(&conn, "setConnectTimeout", "(I)V", &[JValue::Int(15_000)])?;
             env.call_method(&conn, "setReadTimeout", "(I)V", &[JValue::Int(30_000)])?;
+            // Android's own name for itself tells the phone's model; the server needn't know
+            let (k, v) = (env.new_string("User-Agent")?, env.new_string("KhaosMotion")?);
+            env.call_method(&conn, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&k), JValue::Object(&v)])?;
             let code = env.call_method(&conn, "getResponseCode", "()I", &[])?.i()?;
             if code / 100 != 2 {
                 return Ok(Err(format!("the server answered {code}")));
@@ -412,6 +438,25 @@ mod platform {
 pub use platform::{granted, publish, request};
 #[cfg(target_os = "android")]
 pub use platform::{fetch, set_app};
+
+/// Keep the phone's screen from going dark while the app is in front (nothing to do on the PC).
+pub fn keep_screen_on(on: bool) {
+    #[cfg(target_os = "android")]
+    platform::keep_screen_on(on);
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
+/// Put the app away, as Back does on a phone's first screen (it stays ready where it was).
+pub fn leave(ctx: &egui::Context) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = ctx;
+        platform::leave();
+    }
+    #[cfg(not(target_os = "android"))]
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+}
 
 /// Open a web page: the phone's browser on Android, the system's elsewhere.
 pub fn open_url(ctx: &egui::Context, url: &str) {

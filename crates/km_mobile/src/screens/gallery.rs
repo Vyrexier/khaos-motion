@@ -15,6 +15,8 @@ use std::path::PathBuf;
 pub enum Target {
     NewProject,
     Layer(usize),
+    /// in the place of this media item, in every layer that uses it
+    Replace(usize, uuid::Uuid),
 }
 
 #[derive(Default)]
@@ -39,6 +41,15 @@ impl MobileApp {
             self.gallery = GalleryState { asked: self.gallery.asked, ..Default::default() };
         }
         self.go(Screen::Gallery, now);
+    }
+
+    /// Back to where a photo or video was asked for, with none picked.
+    pub(crate) fn leave_gallery(&mut self, now: f64) {
+        let back = match self.gallery_target {
+            Target::Layer(i) | Target::Replace(i, _) => Screen::Editor(i),
+            Target::NewProject => Screen::Tabs(self.tab),
+        };
+        self.go(back, now);
     }
 
     pub(crate) fn gallery_screen(&mut self, ui: &mut egui::Ui, now: f64) {
@@ -79,13 +90,13 @@ impl MobileApp {
             ui.horizontal(|ui| {
                 ui.set_height(TOUCH + 8.0);
                 if ui::icon_button(ui, Icon::Back, TEXT).clicked() {
-                    let back = match self.gallery_target {
-                        Target::Layer(i) => Screen::Editor(i),
-                        Target::NewProject => Screen::Tabs(crate::Tab::Home),
-                    };
-                    self.go(back, now);
+                    self.leave_gallery(now);
                 }
-                let title = if matches!(self.gallery_target, Target::Layer(_)) { "Add media" } else { "New from media" };
+                let title = match self.gallery_target {
+                    Target::Layer(_) => "Add media",
+                    Target::Replace(..) => "Replace file",
+                    Target::NewProject => "New from media",
+                };
                 ui.label(RichText::new(title).font(theme::medium(22.0)).color(TEXT));
             });
         });
@@ -207,6 +218,21 @@ impl MobileApp {
                 return;
             }
         };
+        if let (Target::Replace(i, media), Some(info)) = (self.gallery_target, info) {
+            let Some(p) = self.projects.get_mut(i) else { return };
+            let was = p.clone();
+            let said = match p.relink(media, path, info) {
+                Ok(_) => {
+                    crate::editor::remember(&mut self.edit, &was);
+                    format!("Now it's {}", item.name)
+                }
+                Err(e) => format!("Couldn't use {}: {e}", item.name),
+            };
+            self.edit.look_for_missing();
+            self.go(Screen::Editor(i), now);
+            self.toast(said, now);
+            return;
+        }
         let name = std::path::Path::new(&item.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Media".into());
         let i = match self.gallery_target {
             Target::Layer(i) if i < self.projects.len() => i,
@@ -222,6 +248,9 @@ impl MobileApp {
             }
         };
         let pr = &mut self.projects[i];
+        if matches!(self.gallery_target, Target::Layer(_)) {
+            crate::editor::remember(&mut self.edit, pr);
+        }
         let id = pr.import(path);
         if let Some(m) = pr.media.iter_mut().find(|m| m.id == id) {
             m.info = info;

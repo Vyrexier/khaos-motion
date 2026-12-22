@@ -50,6 +50,9 @@ pub fn show(ui: &mut Ui, area: Rect, c: &mut Ctx) {
     if is_comp {
         entries.push(Entry::Item(Icon::Projects, "Open pre-comp", 14, true));
     }
+    if matches!(l.kind, LayerKind::Media { .. }) {
+        entries.push(Entry::Item(Icon::Image, "Replace file", 19, false));
+    }
     entries.push(Entry::Item(Icon::Folder, if is_group { "Ungroup" } else { "Group" }, 11, is_group));
     entries.push(Entry::Item(Icon::Projects, "Pre-compose", 12, false));
     entries.push(Entry::Item(Icon::ChevronRight, "Bring forward", 7, false));
@@ -223,6 +226,11 @@ pub fn show(ui: &mut Ui, area: Rect, c: &mut Ctx) {
         Some(4) | Some(5) => {
             if !fit_layer(c.project, id, t, act == Some(5)) {
                 *c.out = Out::Toast("This layer has no size to fit".into());
+            }
+        }
+        Some(19) => {
+            if let Some(LayerKind::Media { media }) = c.project.comp().layers.iter().find(|l| l.id == id).map(|l| &l.kind) {
+                *c.out = Out::Replace(*media);
             }
         }
         Some(6) => c.project.comp_mut().move_layer(id, false),

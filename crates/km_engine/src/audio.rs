@@ -2,7 +2,8 @@
 //! a cpal (WASAPI on Windows) stream mixes the layers live, and the playhead follows the audio
 //! clock while playing so picture and sound stay in sync. Export mixes the same clips offline.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use km_core::project::{Comp, Layer, LayerKind, Media};
+use km_core::fx::Effect;
+use km_core::project::{Comp, Layer, LayerKind, Media, NEST_MAX};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -67,18 +68,35 @@ pub fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
-/// One sound on the timeline: `samples` start playing at comp time `start`, cut at `end`.
+/// A layer's place in time and its level: where its own clock runs in the comp it lies in.
 #[derive(Clone)]
-pub struct Clip {
-    pub samples: Arc<Vec<f32>>,
+pub struct Span {
     pub start: f64,
     pub end: f64,
-    /// comp time of the source's second 0 (moves after a Split)
+    /// comp time of the layer's second 0 (moves after a Split)
     pub origin: f64,
     /// the layer's Audio Levels (left, right dB, comp time)
     pub levels: [km_core::anim::Prop; 2],
-    /// the layer's Time Remap (comp time -> source seconds), if on
+    /// the layer's Time Remap (comp time -> its own seconds), if on
     pub remap: Option<km_core::anim::Prop>,
+}
+
+impl Span {
+    fn of(l: &Layer) -> Span {
+        Span { start: l.start, end: l.end, origin: l.source_origin.unwrap_or(l.start), levels: l.audio_levels.clone(), remap: l.time_remap.clone() }
+    }
+
+    fn clock(&self, t: f64) -> f64 {
+        self.remap.as_ref().map_or(t - self.origin, |p| p.value_at(t))
+    }
+}
+
+/// One sound on the timeline: `samples` heard through `spans`, the pre-comps it lies in first
+/// (outermost in front) and its own layer last.
+#[derive(Clone)]
+pub struct Clip {
+    pub samples: Arc<Vec<f32>>,
+    pub spans: Vec<Span>,
 }
 
 /// A layer's sound through its audio effects: `fx(layer, file, raw samples)`.
@@ -89,53 +107,89 @@ pub fn fx_now(l: &Layer, _path: &Path, raw: &Arc<Vec<f32>>) -> Arc<Vec<f32>> {
     Arc::new(km_core::dsp::process(raw, &l.effects, l.source_origin.unwrap_or(l.start)))
 }
 
-/// Every audible layer of a comp, with decoded sound ready. Layers still decoding are skipped.
-pub fn clips(comp: &Comp, media: &[Media], cache: &HashMap<PathBuf, Decoded>, fx: &mut FxFn) -> Vec<Clip> {
-    comp.layers
-        .iter()
-        .filter(|l| l.audio_on && l.visible)
-        .filter_map(|l| match l.kind {
+/// Every audible layer of a comp and of the pre-comps in it, with decoded sound ready. Layers
+/// still decoding are skipped.
+pub fn clips(comp: &Comp, comps: &[Comp], media: &[Media], cache: &HashMap<PathBuf, Decoded>, fx: &mut FxFn) -> Vec<Clip> {
+    let mut out = Vec::new();
+    gather(comp, comps, media, cache, fx, &Outer::default(), &mut out);
+    out
+}
+
+/// What the pre-comps around a comp do to the sounds in it.
+#[derive(Default)]
+struct Outer {
+    spans: Vec<Span>,
+    /// their audio effects, keyframes in the inner comp's time
+    effects: Vec<Effect>,
+    ids: u128,
+}
+
+fn gather(comp: &Comp, comps: &[Comp], media: &[Media], cache: &HashMap<PathBuf, Decoded>, fx: &mut FxFn, outer: &Outer, out: &mut Vec<Clip>) {
+    for l in comp.layers.iter().filter(|l| l.audio_on && l.visible) {
+        let mut spans = outer.spans.clone();
+        spans.push(Span::of(l));
+        match l.kind {
             LayerKind::Media { media: mid } => {
-                let m = media.iter().find(|m| m.id == mid)?;
-                let has_sound = m.info.is_some_and(|i| i.has_audio);
-                if !has_sound {
-                    return None;
-                }
-                let d = cache.get(&m.path)?;
-                let samples = if km_core::dsp::has_audio(&l.effects) { fx(l, &m.path, &d.samples) } else { Arc::clone(&d.samples) };
-                Some(Clip { samples, start: l.start, end: l.end, origin: l.source_origin.unwrap_or(l.start), levels: l.audio_levels.clone(), remap: l.time_remap.clone() })
+                let Some(m) = media.iter().find(|m| m.id == mid && m.info.is_some_and(|i| i.has_audio)) else { continue };
+                let Some(d) = cache.get(&m.path) else { continue };
+                let samples = if !outer.effects.is_empty() {
+                    let mut l = l.clone();
+                    l.effects.extend_from_slice(&outer.effects);
+                    // one layer can sound through two pre-comps: each is its own render
+                    l.id = uuid::Uuid::from_u128(l.id.as_u128() ^ outer.ids);
+                    fx(&l, &m.path, &d.samples)
+                } else if km_core::dsp::has_audio(&l.effects) {
+                    fx(l, &m.path, &d.samples)
+                } else {
+                    Arc::clone(&d.samples)
+                };
+                out.push(Clip { samples, spans });
             }
-            _ => None,
-        })
-        .collect()
+            LayerKind::Comp { comp: id } if outer.spans.len() < NEST_MAX => {
+                let Some(inner) = comps.iter().find(|c| c.id == id && c.id != comp.id) else { continue };
+                // shortcut: a pre-comp's effects run on each sound inside, not on their mix (the same
+                // for EQ, echo and reverb, not for level-dependent ones); mix the comp first if that matters
+                let mut effects: Vec<Effect> = l.effects.iter().filter(|e| e.enabled && e.kind.is_audio()).cloned().chain(outer.effects.iter().cloned()).collect();
+                let origin = l.source_origin.unwrap_or(l.start);
+                for k in effects.iter_mut().flat_map(|e| &mut e.params).flat_map(|p| &mut p.keys) {
+                    k.t -= origin;
+                }
+                gather(inner, comps, media, cache, fx, &Outer { spans, effects, ids: outer.ids ^ l.id.as_u128() }, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Mix clips into interleaved stereo for comp time `t0` onward (used by export and the live stream).
 pub fn mix_into(out: &mut [f32], clips: &[Clip], t0: f64) {
+    const BLOCK: usize = 32;
     out.fill(0.0);
     let frames = out.len() / 2;
     let rate = RATE as f64;
     for c in clips {
-        let src = |t: f64| match &c.remap {
-            Some(p) => p.value_at(t),
-            None => t - c.origin,
-        };
-        let flat = c.levels.iter().all(|p| !p.animated());
-        let gains = |t: f64| [0, 1].map(|ch| km_core::project::db_to_gain(c.levels[ch].value_at(t)));
-        let mut gain = gains(t0);
-        // the remap and level curves are read every 32 samples and blended between (a bezier solve per sample is too slow)
+        // the remap and level curves are read once a block and blended between (a bezier solve per sample is too slow)
         let mut f = 0;
         while f < frames {
-            let n = 32.min(frames - f);
-            let ta = t0 + f as f64 / rate;
-            let (sa, sb) = (src(ta), src(t0 + (f + n) as f64 / rate));
-            if !flat {
-                gain = gains(ta);
+            let n = BLOCK.min(frames - f);
+            // the block's first and last time, handed from each pre-comp's clock to the next one in
+            let (mut a, mut b) = (t0 + f as f64 / rate, t0 + (f + n) as f64 / rate);
+            let at = |a: f64, b: f64, k: usize| a + (b - a) * k as f64 / n as f64;
+            let mut on = [true; BLOCK];
+            let mut gain = [1.0f32; 2];
+            for s in &c.spans {
+                for (k, on) in on[..n].iter_mut().enumerate() {
+                    let t = at(a, b, k);
+                    *on &= t >= s.start && t < s.end;
+                }
+                for (g, p) in gain.iter_mut().zip(&s.levels) {
+                    *g *= km_core::project::db_to_gain(p.value_at(a));
+                }
+                (a, b) = (s.clock(a), s.clock(b));
             }
             for k in 0..n {
-                let t = ta + k as f64 / rate;
-                let s = sa + (sb - sa) * k as f64 / n as f64;
-                if t < c.start || t >= c.end || s < 0.0 {
+                let s = at(a, b, k);
+                if !on[k] || s < 0.0 {
                     continue;
                 }
                 let i = (s * rate) as usize * 2;
@@ -304,9 +358,9 @@ impl Audio {
         Audio { live, _stream: stream, device, cache: HashMap::new(), pending: Default::default(), jobs, done, errors: HashMap::new(), fx: FxCache::new(), monitor }
     }
 
-    /// Ask for a file's sound; it decodes in the background.
+    /// Ask for a file's sound; it decodes in the background (as soon as the file is there).
     pub fn want(&mut self, path: &Path) {
-        if !self.cache.contains_key(path) && !self.pending.contains(path) && !self.errors.contains_key(path) {
+        if !self.cache.contains_key(path) && !self.pending.contains(path) && !self.errors.contains_key(path) && path.exists() {
             self.pending.insert(path.to_path_buf());
             let _ = self.jobs.send(path.to_path_buf());
         }
@@ -444,8 +498,8 @@ mod tests {
     fn mixes_clips_in_time() {
         let tone = Arc::new(vec![0.5f32; RATE as usize * 2]); // 1 s of stereo 0.5
         let clips = vec![
-            Clip { samples: Arc::clone(&tone), start: 0.0, end: 1.0, origin: 0.0, levels: Default::default(), remap: None },
-            Clip { samples: tone, start: 0.5, end: 1.0, origin: 0.5, levels: Default::default(), remap: None },
+            Clip { samples: Arc::clone(&tone), spans: vec![Span { start: 0.0, end: 1.0, origin: 0.0, levels: Default::default(), remap: None }] },
+            Clip { samples: tone, spans: vec![Span { start: 0.5, end: 1.0, origin: 0.5, levels: Default::default(), remap: None }] },
         ];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 0.25);
@@ -462,7 +516,7 @@ mod tests {
         // a ramp: the sample value is its own time in seconds
         let ramp: Vec<f32> = (0..RATE as usize).flat_map(|f| [f as f32 / RATE as f32; 2]).collect();
         let remap = Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, 1.0)], expr: None };
-        let clips = vec![Clip { samples: Arc::new(ramp), start: 0.0, end: 2.0, origin: 0.0, levels: Default::default(), remap: Some(remap) }];
+        let clips = vec![Clip { samples: Arc::new(ramp), spans: vec![Span { start: 0.0, end: 2.0, origin: 0.0, levels: Default::default(), remap: Some(remap) }] }];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 1.0);
         assert!((out[0] - 0.5).abs() < 1e-3, "{out:?}");
@@ -474,11 +528,55 @@ mod tests {
         let tone = Arc::new(vec![0.5f32; RATE as usize * 4]); // 2 s
         // left -6 dB fixed, right fades from 0 dB to silence over 2 s
         let levels = [Prop { v: -6.0, keys: vec![], expr: None }, Prop { v: 0.0, keys: vec![Key::new(0.0, 0.0), Key::new(2.0, -96.0)], expr: None }];
-        let clips = vec![Clip { samples: tone, start: 0.0, end: 2.0, origin: 0.0, levels, remap: None }];
+        let clips = vec![Clip { samples: tone, spans: vec![Span { start: 0.0, end: 2.0, origin: 0.0, levels, remap: None }] }];
         let mut out = vec![0.0f32; 2];
         mix_into(&mut out, &clips, 0.0);
         assert!((out[0] - 0.25).abs() < 0.01 && (out[1] - 0.5).abs() < 1e-3, "{out:?}");
         mix_into(&mut out, &clips, 1.999);
         assert!(out[1] < 0.01, "{out:?}");
+    }
+
+    #[test]
+    fn a_precomp_is_heard_through_its_own_layer() {
+        use km_core::anim::Prop;
+        use km_core::project::{MediaInfo, Project};
+        let mut p = Project::new("p", Comp::new("Main", 100, 100, 30.0, 10.0));
+        let mid = p.import("tone.wav".into());
+        assert!(!p.media[0].info.is_some_and(|i| i.has_audio));
+        p.media[0].info = Some(MediaInfo { width: 0, height: 0, fps: 0.0, duration: 4.0, has_audio: true });
+        let tone = Decoded { samples: Arc::new(vec![0.5f32; RATE as usize * 8]), peaks: Arc::default() };
+        let cache = HashMap::from([(PathBuf::from("tone.wav"), tone)]);
+        let id = p.comp_mut().add_layer(LayerKind::Media { media: mid }, "tone");
+        let l = &mut p.comp_mut().layers[0];
+        (l.start, l.end, l.source_origin) = (1.0, 4.0, Some(1.0));
+        let outer = p.precompose(&[id]).unwrap();
+        // the pre-comp plays from 2 s to 5 s, 6 dB down
+        let l = p.comp_mut().layers.iter_mut().find(|l| l.id == outer).unwrap();
+        (l.start, l.end, l.source_origin) = (2.0, 5.0, Some(2.0));
+        l.audio_levels = [Prop::new(-6.0), Prop::new(0.0)];
+        assert!(p.has_sound(&p.comp().layers[0]));
+        let mut seen = Vec::new();
+        let heard = |p: &Project, t: f64, fx: &mut FxFn| {
+            let mut o = [0.0f32; 2];
+            mix_into(&mut o, &clips(p.comp(), &p.comps, &p.media, &cache, fx), t);
+            o
+        };
+        assert_eq!(heard(&p, 2.5, &mut fx_now), [0.0, 0.0]); // the layer inside starts a second in
+        let o = heard(&p, 3.5, &mut fx_now);
+        assert!((o[0] - 0.25).abs() < 0.01 && (o[1] - 0.5).abs() < 1e-3, "{o:?}");
+        assert_eq!(heard(&p, 5.5, &mut fx_now), [0.0, 0.0]); // cut with the pre-comp's bar
+
+        // an effect on the pre-comp's layer reaches the sound inside, its keyframes in time with it
+        let mut e = Effect::new(km_core::fx::EffectKind::Reverb);
+        e.params[0].toggle_key(3.5);
+        p.comp_mut().layers[0].effects.push(e);
+        heard(&p, 3.5, &mut |l, _, raw| {
+            seen.push(l.effects[0].params[0].keys[0].t);
+            Arc::clone(raw)
+        });
+        assert_eq!(seen, [1.5]);
+        // and its speaker switch silences all of it
+        p.comp_mut().layers[0].audio_on = false;
+        assert_eq!(heard(&p, 3.5, &mut fx_now), [0.0, 0.0]);
     }
 }

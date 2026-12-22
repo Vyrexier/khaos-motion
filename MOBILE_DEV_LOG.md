@@ -5,6 +5,28 @@ Target device tested: Android arm64-v8a (`Vulkan · Mali-G57 MC2`) via ADB + bui
 
 ---
 
+## 2026-12-22 — Session 8: Undo, Back, Missing Files, Pre-comp Sound, Updates
+
+- **Undo / redo (`editor/undo.rs`)**: a step back was recorded as a new edit, so it bounced. Steps now run after the frame's own edits are kept, and say what they changed; typing in one field is one step.
+- **System Back (`lib.rs` `back`, `ui::told`)**: one press closes the top thing and says so in a tab from the left edge; twice to leave the app or stop an export. MCP tool `back` presses it (adb may not on Xiaomi).
+- **Screen stays on** while playing, exporting or driven over MCP. Window flags go through the Java main thread: `set_window_flags` deadlocks with the event loop.
+- **Missing files (`Project::relink` / `find_missing`, shared with the PC)**: amber row, layer menu › Replace file, Properties › Find it; the other files beside the picked one are found too. A file that comes back is read again by itself.
+- **Pre-comp sound (`km_engine/src/audio.rs`)**: heard in the preview and the export, with the pre-comp layer's timing, levels and mute.
+- **Update check (`update.rs`)**: card on Home, row in Settings › About. The version is read from the release's NAME, the news from the bold bullets under "## Latest update".
+- **Fix**: Open (hold a layer) also pressed Play under it; a tap beside the pills hit the button there.
+- **Fix (`encode_android.rs`)**: exported sound was 43 ms late (the AAC encoder's own delay).
+
+---
+
+## 2026-12-22 — Session 7: One-Tap Hops
+
+- **◀ ▶ beside play (`timeline.rs`, `editor/mod.rs` `hop`)**: the playhead to the previous / next layer edge, keyframe (every kind, effects and mask shapes too) or marker; the picked layers only, else every layer. Shared with the PC's J / K: `Comp::next_stop` in `km_core/src/project.rs`.
+- **Work area In / Out** moved from the play row into the Playhead strip (Work start / Work end), in place of its Prev / Next marker. Under 385 pt the row's buttons are 30 pt wide, so it fits a 360 pt phone.
+- **Fix (`Layer::shift_time`)**: moving a layer left its mask shape keyframes behind.
+- Tested by taps in the desktop preview at 360 and 393 pt; tapped on the Redmi Note 13 5G in Session 8.
+
+---
+
 ## 2026-12-21 — Session 6: User Feedback Round (RIFE Speed, Pads, Playhead Tools, Covers, Colours, Effect Pictures, Tune)
 
 ### Completed Changes

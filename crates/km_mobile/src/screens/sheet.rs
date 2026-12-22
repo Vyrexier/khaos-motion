@@ -16,7 +16,7 @@ pub struct Sheet {
     custom_fps: f64,
     bg: usize,
     opened: f64,
-    closing: Option<f64>,
+    pub(crate) closing: Option<f64>,
 }
 
 impl MobileApp {

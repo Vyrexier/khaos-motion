@@ -445,31 +445,11 @@ impl Layer {
     pub fn shift_time(&mut self, dt: f64) {
         self.start += dt;
         self.end += dt;
-        for s in &mut self.transform.spatial {
-            s.t += dt;
-        }
-        for p in self.kind.props_mut() {
+        self.each_key_time(|t| *t += dt);
+        for p in self.tracks.iter_mut().flat_map(|tr| [&mut tr.x, &mut tr.y]) {
             for k in &mut p.keys {
                 k.t += dt;
             }
-        }
-        for p in self.three.iter_mut().flat_map(|th| [&mut th.z, &mut th.rot_x, &mut th.rot_y, &mut th.zoom, &mut th.focus, &mut th.blur]) {
-            for k in &mut p.keys {
-                k.t += dt;
-            }
-        }
-        for (_, _, p) in self.transform.props_mut() {
-            for k in &mut p.keys {
-                k.t += dt;
-            }
-        }
-        for k in self.sliders.iter_mut().flat_map(|s| s.prop.keys.iter_mut()).chain(self.time_remap.iter_mut().flat_map(|p| p.keys.iter_mut())).chain(self.audio_levels.iter_mut().flat_map(|p| p.keys.iter_mut())).chain(self.effects.iter_mut().flat_map(|e| e.params.iter_mut()).flat_map(|p| p.keys.iter_mut()))
-            .chain(self.masks.iter_mut().flat_map(|m| [&mut m.feather, &mut m.opacity, &mut m.expansion]).flat_map(|p| p.keys.iter_mut()))
-            .chain(self.follow.iter_mut().flat_map(|f| f.progress.keys.iter_mut()))
-            .chain(self.text_path.iter_mut().flat_map(|f| f.margin.keys.iter_mut()))
-            .chain(self.tracks.iter_mut().flat_map(|tr| [&mut tr.x, &mut tr.y]).flat_map(|p| p.keys.iter_mut()))
-        {
-            k.t += dt;
         }
         for m in &mut self.markers {
             m.t += dt;
@@ -477,6 +457,25 @@ impl Layer {
         if let Some(o) = &mut self.source_origin {
             *o += dt;
         }
+    }
+
+    /// The time of every keyframe on the layer. Point tracks are left out: they hold one per frame.
+    fn each_key_time(&mut self, mut f: impl FnMut(&mut f64)) {
+        let mut props = self.kind.props_mut();
+        props.extend(self.three.iter_mut().flat_map(|th| [&mut th.z, &mut th.rot_x, &mut th.rot_y, &mut th.zoom, &mut th.focus, &mut th.blur]));
+        props.extend(self.transform.props_mut().map(|(_, _, p)| p));
+        props.extend(self.sliders.iter_mut().map(|s| &mut s.prop));
+        props.extend(self.time_remap.iter_mut());
+        props.extend(self.audio_levels.iter_mut());
+        props.extend(self.effects.iter_mut().flat_map(|e| e.params.iter_mut()));
+        props.extend(self.follow.iter_mut().map(|p| &mut p.progress));
+        props.extend(self.text_path.iter_mut().map(|p| &mut p.margin));
+        for m in &mut self.masks {
+            m.path_keys.iter_mut().for_each(|k| f(&mut k.t));
+            props.extend([&mut m.feather, &mut m.opacity, &mut m.expansion]);
+        }
+        props.into_iter().flat_map(|p| p.keys.iter_mut()).for_each(|k| f(&mut k.t));
+        self.transform.spatial.iter_mut().for_each(|s| f(&mut s.t));
     }
 }
 
@@ -763,6 +762,21 @@ impl Comp {
         (t * self.fps).round() / self.fps
     }
 
+    /// The nearest place to jump to after (or before) `t`: a layer's start or end, a keyframe or a
+    /// marker. Looks at the layers in `only`, or at every layer when it is empty; the comp's own
+    /// markers always count.
+    pub fn next_stop(&self, only: &[Uuid], t: f64, forward: bool) -> Option<f64> {
+        let mut stops: Vec<f64> = self.markers.iter().map(|m| m.t).collect();
+        for l in self.layers.iter().filter(|l| only.is_empty() || only.contains(&l.id)) {
+            stops.extend([l.start.max(0.0), l.end.min(self.duration)]);
+            stops.extend(l.markers.iter().map(|m| m.t));
+            l.clone().each_key_time(|k| stops.push(*k));
+        }
+        let (eps, last) = (0.5 / self.fps, (self.duration - 1.0 / self.fps).max(0.0));
+        let stops = stops.into_iter().filter(|s| (0.0..=self.duration).contains(s)).map(|s| s.min(last));
+        if forward { stops.filter(|s| *s > t + eps).min_by(f64::total_cmp) } else { stops.filter(|s| *s < t - eps).max_by(f64::total_cmp) }
+    }
+
     pub fn add_layer(&mut self, kind: LayerKind, name: &str) -> Uuid {
         // cameras, lights and shapes live in 3D from the start
         let kind_is_camera = kind == LayerKind::Camera;
@@ -811,6 +825,15 @@ impl Comp {
     }
 }
 
+/// A path's file name, also when the path was written on another system (a PC's on a phone).
+fn last_name(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    s.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()
+}
+
+/// How many pre-comps deep picture and sound are followed.
+pub const NEST_MAX: usize = 7;
+
 impl Project {
     pub fn new(name: &str, comp: Comp) -> Self {
         Project { id: Uuid::new_v4(), name: name.to_owned(), media: Vec::new(), active_comp: comp.id, comps: vec![comp] }
@@ -851,6 +874,19 @@ impl Project {
         Some(new)
     }
 
+    /// Whether a layer carries sound: a file with a sound track, or a pre-comp with one inside.
+    pub fn has_sound(&self, l: &Layer) -> bool {
+        self.sounds(l, 0)
+    }
+
+    fn sounds(&self, l: &Layer, depth: usize) -> bool {
+        match l.kind {
+            LayerKind::Media { media } => self.media.iter().any(|m| m.id == media && m.info.is_some_and(|i| i.has_audio)),
+            LayerKind::Comp { comp } => depth < NEST_MAX && self.comps.iter().any(|c| c.id == comp && c.layers.iter().any(|l| self.sounds(l, depth + 1))),
+            _ => false,
+        }
+    }
+
     pub fn comp_mut(&mut self) -> &mut Comp {
         let id = self.active_comp;
         let i = self.comps.iter().position(|c| c.id == id).unwrap_or(0);
@@ -863,6 +899,32 @@ impl Project {
         let id = media.id;
         self.media.push(media);
         id
+    }
+
+    /// Link files that are gone to files of the same name in `dir`; returns how many were found.
+    pub fn find_missing(&mut self, dir: &std::path::Path) -> usize {
+        let mut found = 0;
+        for m in self.media.iter_mut().filter(|m| !m.path.exists()) {
+            let p = dir.join(last_name(&m.path));
+            if p.is_file() {
+                m.path = p;
+                found += 1;
+            }
+        }
+        found
+    }
+
+    /// Put another file (`info`: what probing it said) in the place of media `id`, in every layer
+    /// that uses it. Others that are gone are looked for next to it; returns how many were found.
+    pub fn relink(&mut self, id: Uuid, path: PathBuf, info: MediaInfo) -> Result<usize, &'static str> {
+        let kind = MediaKind::from_path(&path);
+        let m = self.media.iter_mut().find(|m| m.id == id).ok_or("that file is no longer in the project")?;
+        if kind == MediaKind::Other || (kind == MediaKind::Model) != (m.kind == MediaKind::Model) {
+            return Err(if m.kind == MediaKind::Model { "it needs a 3D model" } else { "it needs a picture, a video or a sound" });
+        }
+        let dir = path.parent().map(std::path::Path::to_path_buf);
+        *m = Media { id, name: last_name(&path), path, kind, info: Some(info) };
+        Ok(dir.map_or(0, |d| self.find_missing(&d)))
     }
 
     /// A project must always have at least one comp; fix files that lost theirs.
@@ -900,6 +962,65 @@ mod tests {
         assert!((l.source_time(3.0) - 0.0).abs() < 1e-9 && (l.source_time(7.0) - 2.0).abs() < 1e-9);
         l.toggle_time_remap();
         assert!(l.time_remap.is_none());
+    }
+
+    #[test]
+    fn next_stop_visits_edges_keys_and_markers() {
+        let mut c = Comp::new("c", 100, 100, 10.0, 10.0);
+        let a = c.add_layer(LayerKind::Null, "a");
+        let b = c.add_layer(LayerKind::Null, "b");
+        c.markers.push(Marker { t: 5.0, label: String::new() });
+        for l in &mut c.layers {
+            (l.start, l.end) = if l.id == a { (1.0, 10.0) } else { (2.0, 8.0) };
+        }
+        let l = c.layers.iter_mut().find(|l| l.id == a).unwrap();
+        l.transform.x.keys.push(crate::anim::Key::new(3.0, 0.0));
+        let mut fx = crate::fx::Effect::new(crate::fx::EffectKind::Blur);
+        fx.params[0].keys.push(crate::anim::Key::new(4.0, 0.0));
+        l.effects.push(fx);
+        l.markers.push(Marker { t: 6.0, label: String::new() });
+        let walk = |only: &[Uuid], mut t: f64, forward: bool| {
+            let mut out = Vec::new();
+            while let Some(s) = c.next_stop(only, t, forward) {
+                out.push(s);
+                t = s;
+            }
+            out
+        };
+        // a layer that ends with the comp stops on the last frame
+        assert_eq!(walk(&[a], 0.0, true), [1.0, 3.0, 4.0, 5.0, 6.0, 9.9]);
+        assert_eq!(walk(&[b], 9.9, false), [8.0, 5.0, 2.0]);
+        assert_eq!(walk(&[], 0.0, true), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 9.9]);
+    }
+
+    #[test]
+    fn relinking_one_file_finds_the_others_beside_it() {
+        let dir = std::env::temp_dir().join(format!("khaos-relink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["new.mp4", "b.png", "model.glb"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let mut p = Project::new("p", Comp::new("Main", 100, 100, 30.0, 10.0));
+        let ids = ["Z:\\gone\\a.mp4", "Z:\\gone\\b.png", "/gone/c.wav"].map(|f| p.import(f.into()));
+        let info = MediaInfo { width: 4, height: 2, fps: 30.0, duration: 1.0, has_audio: false };
+        assert!(p.relink(ids[0], dir.join("model.glb"), info).is_err());
+        assert_eq!(p.media[0].path, PathBuf::from("Z:\\gone\\a.mp4")); // untouched
+        assert_eq!(p.relink(ids[0], dir.join("new.mp4"), info), Ok(1));
+        assert_eq!((p.media[0].id, p.media[0].name.as_str(), p.media[0].info), (ids[0], "new.mp4", Some(info)));
+        assert_eq!(p.media[1].path, dir.join("b.png"));
+        assert_eq!(p.media[2].path, PathBuf::from("/gone/c.wav"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mask_shapes_move_with_their_layer() {
+        let mut c = Comp::new("c", 100, 100, 10.0, 10.0);
+        c.add_layer(LayerKind::Null, "a");
+        let l = &mut c.layers[0];
+        l.masks.push(crate::path::Mask::new("m".into(), crate::path::Path::default()));
+        l.masks[0].toggle_path_key(1.0);
+        l.shift_time(2.0);
+        assert_eq!(l.masks[0].path_keys[0].t, 3.0);
     }
 
     #[test]

@@ -214,11 +214,6 @@ fn group_props_ref(layer: &Layer, sound: bool, g: usize) -> Vec<&Prop> {
 
 const NUMBER: km_core::fx::ParamUi = km_core::fx::ParamUi::Number;
 
-/// Whether a layer carries sound (a media layer whose file has an audio track).
-fn has_sound(layer: &Layer, media: &[km_core::project::Media]) -> bool {
-    matches!(layer.kind, LayerKind::Media { media: m } if media.iter().any(|x| x.id == m && x.info.is_some_and(|i| i.has_audio)))
-}
-
 pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu::RenderState>) {
     let peaks: Peaks = app.audio.cache.iter().map(|(p, d)| (p.clone(), std::sync::Arc::clone(&d.peaks))).collect();
     let peak = app.audio.take_peak();
@@ -313,10 +308,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut KhaosApp, rs: Option<&eframe::egui_wgpu
             doc.pen = false;
         }
         if hit(Cmd::NextStop) {
-            doc.time = next_stop(doc, true).unwrap_or(doc.time);
+            doc.time = doc.project.comp().next_stop(&doc.selection(), doc.time, true).unwrap_or(doc.time);
         }
         if hit(Cmd::PrevStop) {
-            doc.time = next_stop(doc, false).unwrap_or(doc.time);
+            doc.time = doc.project.comp().next_stop(&doc.selection(), doc.time, false).unwrap_or(doc.time);
         }
         if hit(Cmd::Split) {
             split_selection(doc);
@@ -789,7 +784,7 @@ impl Tabs<'_> {
             Tab::Viewer => viewer(ui, self.doc, self.gpu.as_mut().map(|(r, rs)| (&mut **r, *rs)), self.idle_cache),
             Tab::Properties => {
                 let r = self.gpu.as_ref().map(|(r, _)| &**r);
-                padded(ui, |ui| properties(ui, self.doc, self.easy, r))
+                padded(ui, |ui| properties(ui, self.doc, self.actions, self.easy, r))
             }
             Tab::Timeline => timeline(ui, self.doc, self.easy, self.peaks, self.cached, self.on_disk),
             Tab::Audio => padded(ui, |ui| audio_panel(ui, self.doc, self.peak)),
@@ -1867,12 +1862,20 @@ fn project_panel(ui: &mut egui::Ui, doc: &mut Doc, actions: &mut Vec<Action>) {
             MediaKind::Model => (IconKind::Image, "3D model"),
             MediaKind::Other => (IconKind::Image, "File"),
         };
-        let kind = if m.path.exists() { kind } else { "Missing" };
-        let resp = row(ui, icon, &m.name, kind, false).on_hover_text(m.path.display().to_string());
+        let missing = !m.path.exists();
+        let resp = row(ui, icon, &m.name, if missing { "Missing" } else { kind }, false);
+        let resp = resp.on_hover_text(if missing { format!("{} is gone · double-click to pick the file", m.path.display()) } else { m.path.display().to_string() });
         if resp.double_clicked() {
-            add_layer = Some((m.id, m.name.clone()));
+            if missing {
+                actions.push(Action::Relink(m.id));
+            } else {
+                add_layer = Some((m.id, m.name.clone()));
+            }
         }
         resp.context_menu(|ui| {
+            if ui.button(if missing { "Find file…" } else { "Replace file…" }).on_hover_text("Every layer that uses it shows the new file").clicked() {
+                actions.push(Action::Relink(m.id));
+            }
             if ui.button("Add to composition").clicked() {
                 add_layer = Some((m.id, m.name.clone()));
             }
@@ -1925,7 +1928,7 @@ fn row(ui: &mut egui::Ui, icon: IconKind, name: &str, info: &str, selected: bool
         }
     }
     p.text(rect.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, name, theme::body(12.0), TEXT);
-    p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, info, theme::body(11.0), MUTED);
+    p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, info, theme::body(11.0), if info == "Missing" { theme::AMBER } else { MUTED });
     resp
 }
 
@@ -2293,25 +2296,6 @@ fn add_null(doc: &mut Doc) {
     let n = comp.layers.iter().filter(|l| matches!(l.kind, LayerKind::Null)).count() + 1;
     let id = comp.add_layer(LayerKind::Null, &format!("Null {n}"));
     doc.select_only(Some(id));
-}
-
-/// Next (or previous) marker or keyframe from the playhead, for J / K like AE.
-fn next_stop(doc: &Doc, forward: bool) -> Option<f64> {
-    let comp = doc.project.comp();
-    let mut stops: Vec<f64> = comp.markers.iter().map(|m| m.t).collect();
-    for l in &comp.layers {
-        stops.extend(l.markers.iter().map(|m| m.t));
-        let tr = &l.transform;
-        for p in [&tr.x, &tr.y, &tr.scale, &tr.rotation, &tr.opacity] {
-            stops.extend(p.keys.iter().map(|k| k.t));
-        }
-    }
-    let eps = 0.5 / comp.fps;
-    if forward {
-        stops.into_iter().filter(|s| *s > doc.time + eps).min_by(f64::total_cmp)
-    } else {
-        stops.into_iter().filter(|s| *s < doc.time - eps).max_by(f64::total_cmp)
-    }
 }
 
 fn duplicate_selection(doc: &mut Doc) {
@@ -2854,7 +2838,7 @@ fn camera_view(ui: &mut egui::Ui, doc: &mut Doc, mut gpu: Option<(&mut crate::re
 
 // ---------------------------------------------------------------- Properties (AE 2024 style)
 
-fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&crate::render::Renderer>) {
+fn properties(ui: &mut egui::Ui, doc: &mut Doc, actions: &mut Vec<Action>, easy: bool, renderer: Option<&crate::render::Renderer>) {
     let (comp_fps, cw, ch) = {
         let c = doc.project.comp();
         (c.fps, c.width as f64, c.height as f64)
@@ -2886,7 +2870,7 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
     let aim_targets: Vec<(Uuid, String)> =
         doc.project.comp().layers.iter().filter(|l| l.id != id && !matches!(l.kind, LayerKind::Camera | LayerKind::Light { .. } | LayerKind::Group)).map(|l| (l.id, l.name.clone())).collect();
     let mut jump = None;
-    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| has_sound(l, &doc.project.media));
+    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| doc.project.has_sound(l));
     let media_kinds: Vec<(Uuid, MediaKind)> = doc.project.media.iter().map(|m| (m.id, m.kind)).collect();
     let media_info = doc.project.comp().layers.iter().find(|l| l.id == id).and_then(|l| match l.kind {
         LayerKind::Media { media } => doc.project.media.iter().find(|m| m.id == media).map(|m| (m.path.clone(), m.info)),
@@ -3081,7 +3065,10 @@ fn properties(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, renderer: Option<&cr
             let (name, ok) = media_names.iter().find(|m| m.0 == *media).map(|m| (m.1.clone(), m.2)).unwrap_or(("unknown".into(), false));
             ui.label(RichText::new(name).font(theme::body(12.0)).color(TEXT));
             if !ok {
-                ui.label(RichText::new("File not found. Relinking arrives with media loading in phase 2").font(theme::body(11.0)).color(theme::AMBER));
+                ui.label(RichText::new("The file is gone from where it was").font(theme::body(11.0)).color(theme::AMBER));
+            }
+            if ui.button(if ok { "Replace file…" } else { "Find file…" }).on_hover_text("Every layer that uses it shows the new file").clicked() {
+                actions.push(Action::Relink(*media));
             }
         }
         LayerKind::Null => {
@@ -3959,7 +3946,7 @@ fn effect_controls(ui: &mut egui::Ui, doc: &mut Doc, easy: bool) {
     };
     let fps = doc.project.comp().fps;
     let t = (doc.time * fps).round() / fps;
-    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| has_sound(l, &doc.project.media));
+    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| doc.project.has_sound(l));
     let mut graph_sel = doc.graph_prop;
     let graph_before = graph_sel;
     let mut jump = None;
@@ -4049,8 +4036,7 @@ fn audio_panel(ui: &mut egui::Ui, doc: &mut Doc, peak: [f32; 2]) {
     }
 
     let t = doc.time;
-    let media = doc.project.media.clone();
-    let ids: Vec<Uuid> = doc.selection().into_iter().filter(|id| doc.project.comp().layers.iter().any(|l| l.id == *id && has_sound(l, &media))).collect();
+    let ids: Vec<Uuid> = doc.selection().into_iter().filter(|id| doc.project.comp().layers.iter().any(|l| l.id == *id && doc.project.has_sound(l))).collect();
     let link_id = ui.make_persistent_id("audio_link");
     let mut linked = ui.data(|d| d.get_temp::<bool>(link_id)).unwrap_or(true);
     let first = ids.first().and_then(|id| doc.project.comp().layers.iter().find(|l| l.id == *id)).map(|l| (l.name.clone(), [l.audio_levels[0].value_at(t), l.audio_levels[1].value_at(t)]));
@@ -4171,7 +4157,7 @@ fn picked_rows(doc: &Doc, sel: &[(Uuid, usize, f64)]) -> Vec<(Uuid, usize, bool)
         if !out.iter().any(|(ol, og, _)| ol == l && og == g)
             && let Some(layer) = doc.project.comp().layers.iter().find(|x| x.id == *l)
         {
-            out.push((*l, *g, has_sound(layer, &doc.project.media)));
+            out.push((*l, *g, doc.project.has_sound(layer)));
         }
     }
     out
@@ -4424,7 +4410,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
             row_clip.push(f32::NEG_INFINITY);
             y_end += ROW;
             let tid = twirl_id(layer.id);
-            let sound = has_sound(layer, &doc.project.media);
+            let sound = doc.project.has_sound(layer);
             let any_animated = || (0..row_count(layer, sound)).any(|g| group_props_ref(layer, sound, g).iter().any(|p| p.animated()));
             let u_mode = doc.revealed.contains(&layer.id) && any_animated();
             let open = doc.revealed.contains(&layer.id) || ui.data(|d| d.get_temp::<bool>(tid)).unwrap_or(false);
@@ -4507,7 +4493,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
     let graph_before = graph_sel; // a menu may also set it this frame
     let label_idx = |id: Uuid| comp.layers.iter().position(|l| l.id == id).unwrap_or(0);
     let t = comp.snap(doc.time);
-    let doc_media = doc.project.media.clone();
+    let sounding: Vec<Uuid> = comp.layers.iter().filter(|l| doc.project.has_sound(l)).map(|l| l.id).collect();
     let mut layer_rows: Vec<(Uuid, Rect)> = Vec::new();
     let reorder_id = ui.make_persistent_id("reorder_drag");
     let whip_id = ui.make_persistent_id("pick_whip");
@@ -4546,8 +4532,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     layer.visible = !layer.visible;
                 }
                 // speaker switch only on layers that carry sound
-                let has_sound = matches!(layer.kind, LayerKind::Media { media } if comp.media_has_audio(&doc_media, media));
-                if has_sound {
+                if sounding.contains(id) {
                     let on = layer.audio_on;
                     let k_sp = theme::pop(ui.ctx(), egui::Id::unique(("speaker_pop", *id)), on);
                     let sp = icon_button(&mut row_ui, false, if on { "Mute this layer's sound" } else { "Turn this layer's sound on" }, |p, rr, c| widgets::speaker_icon(p, theme::scaled(rr, k_sp), c, on));
@@ -4681,7 +4666,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
             RowKind::Group(g) => {
                 // a tree like AE: properties start under the layer's name (past its twirl), the
                 // values of an effect or mask one step further in, and layers inside groups deeper still
-                let sound = has_sound(layer, &doc_media);
+                let sound = sounding.contains(id);
                 let child = *g >= GROUPS.len() && matches!(extra(layer, sound, *g), Extra::EffectParam(..) | Extra::MaskParam(..));
                 let indent = PROP_X + km_core::rig::group_depth(&comp, *id) as f32 * 12.0 + if child { CHILD_STEP } else { 0.0 };
                 row_ui.add_space(indent);
@@ -5105,7 +5090,7 @@ fn timeline(ui: &mut egui::Ui, doc: &mut Doc, easy: bool, peaks: &Peaks, cached:
                     }
                 }
                 RowKind::Group(g) => {
-                    let sound = has_sound(layer, &doc.project.media);
+                    let sound = doc.project.has_sound(layer);
                     // a mask's header row shows its path keys
                     let times = match (*g >= GROUPS.len()).then(|| extra(layer, sound, *g)) {
                         Some(Extra::MaskHeader(m)) => layer.masks.get(m).map(|mk| mk.path_keys.iter().map(|k| k.t).collect()).unwrap_or_default(),
@@ -5271,7 +5256,7 @@ fn graph_editor(ui: &mut egui::Ui, doc: &mut Doc, comp: &Comp, area: Rect, x_of:
             }
         }
     }
-    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| has_sound(l, &doc.project.media));
+    let sound = doc.project.comp().layers.iter().find(|l| l.id == id).is_some_and(|l| doc.project.has_sound(l));
     let layer = doc.project.comp_mut().layers.iter_mut().find(|l| l.id == id)?;
     let g = doc.graph_prop.min(row_count(layer, sound) - 1);
     let group = row_info(layer, sound, g);

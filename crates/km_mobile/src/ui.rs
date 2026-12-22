@@ -65,6 +65,9 @@ pub enum Icon {
     Stopwatch,
     PrevKey,
     NextKey,
+    /// to the previous / next stop: a triangle against a bar
+    PrevStop,
+    NextStop,
     Fit,
     Stretch,
     Magnet,
@@ -339,6 +342,12 @@ pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
                 p.line_segment([r.center() + d * w * 0.32, r.center() + d * w * 0.48], Stroke::new(2.4, c));
             }
             p.circle_stroke(r.center(), w * 0.34, s);
+        }
+        Icon::PrevStop | Icon::NextStop => {
+            let f = if icon == Icon::NextStop { 1.0 } else { -1.0 };
+            let x = |k: f32| cx + f * w * k;
+            p.add(Shape::convex_polygon(vec![pos2(x(-0.42), r.min.y + h * 0.08), pos2(x(0.24), cy), pos2(x(-0.42), r.max.y - h * 0.08)], c, Stroke::NONE));
+            p.vline(x(0.42), r.min.y + h * 0.08..=r.max.y - h * 0.08, Stroke::new(2.0, c));
         }
         Icon::PrevKey | Icon::NextKey => {
             let f = if icon == Icon::NextKey { 1.0 } else { -1.0 };
@@ -705,6 +714,58 @@ pub fn shadow(p: &egui::Painter, r: Rect, rounding: f32, elevation: f32, alpha: 
     p.add(key.as_shape(r, cr));
 }
 
+/// The phone's Back was pressed: true once a press, for whoever asks first (holding it down does
+/// not repeat).
+pub fn back_key(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let mut hit = false;
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::BrowserBack, pressed: true, repeat, .. } => {
+                hit |= !repeat;
+                false
+            }
+            _ => true,
+        });
+        hit
+    })
+}
+
+const TELL: &str = "tell";
+const TELL_SECS: f64 = 1.6;
+
+/// Say what a step back (Back, Undo, Redo) just did, on a tab that slides in from the left edge.
+pub fn tell(ctx: &egui::Context, ic: Icon, msg: impl Into<String>) {
+    let at = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(TELL), (ic, msg.into(), at)));
+    // its arrow pulls the way the step went
+    crate::motion::kick(ctx, egui::Id::unique("tell_pull"), if ic == Icon::Redo { -9.0 } else { 9.0 }, 0.0);
+}
+
+/// Draws the last `tell`, over everything.
+pub fn told(ctx: &egui::Context, area: Rect) {
+    let id = egui::Id::unique(TELL);
+    let Some((ic, msg, at)) = ctx.data(|d| d.get_temp::<(Icon, String, f64)>(id)) else { return };
+    let left = at + TELL_SECS - ctx.input(|i| i.time);
+    let k = crate::motion::spring(ctx, egui::Id::unique("tell_k"), if left > 0.0 { 1.0 } else { 0.0 }, crate::motion::SNAPPY);
+    if left <= 0.0 && k < 0.02 {
+        ctx.data_mut(|d| d.remove::<(Icon, String, f64)>(id));
+        return;
+    }
+    let pull = crate::motion::spring(ctx, egui::Id::unique("tell_pull"), 0.0, crate::motion::POP);
+    egui::Area::new(id).order(egui::Order::Tooltip).interactable(false).fixed_pos(area.min).show(ctx, |ui| {
+        let p = ui.painter().clone().with_clip_rect(area);
+        let w = (p.layout_no_wrap(msg.clone(), theme::medium(14.0), TEXT).size().x + 58.0).min(area.width() - 24.0);
+        let r = Rect::from_min_size(pos2(area.min.x - (1.0 - k) * (w + 16.0), area.min.y + 64.0), vec2(w, 42.0));
+        shadow(&p, r, 12.0, 10.0, k.clamp(0.0, 1.0));
+        p.rect_filled(r, egui::CornerRadius { nw: 0, sw: 0, ne: 12, se: 12 }, theme::BRAND);
+        icon(&p, Rect::from_center_size(pos2(r.min.x + 24.0 + pull, r.center().y), vec2(20.0, 20.0)), ic, Color32::WHITE);
+        text_fit(&p, pos2(r.min.x + 42.0, r.center().y), &msg, theme::medium(14.0), Color32::WHITE, w - 54.0);
+    });
+    if left > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.01));
+    }
+}
+
 /// A dropdown that fits the rows around it (36 pt, like the chips): tap it and its list pops
 /// out of it with a spring (below, or above when there is no room); a tap outside or on the
 /// button again closes it without reaching what is underneath. Returns the picked index.
@@ -720,6 +781,10 @@ pub fn dropdown(ui: &mut Ui, id: egui::Id, current: &str, width: f32, options: &
     } else {
         false
     };
+    if open && back_key(&ctx) {
+        open = false;
+        tell(&ctx, Icon::Back, "Closed the list");
+    }
     let k = crate::motion::press(&ctx, resp.id, resp.is_pointer_button_down_on());
     let r = theme::scaled(rect, k);
     let p = ui.painter();
@@ -802,6 +867,22 @@ pub fn icon_turn(p: &egui::Painter, c: Pos2, color: Color32) {
     let n = vec2(-d.y, d.x);
     p.add(Shape::line(pts, Stroke::new(1.3, color)));
     p.add(Shape::line(vec![tip - d * 2.6 + n * 2.2, tip + d * 0.6, tip - d * 2.6 - n * 2.2], Stroke::new(1.3, color)));
+}
+
+/// A newer version is out: what it brings and a way to get it. True when tapped.
+pub fn update_card(ui: &mut Ui, w: f32, u: &crate::update::Update) -> bool {
+    let (slot, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::click());
+    let press = crate::motion::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+    let r = theme::scaled(slot, press);
+    let p = ui.painter();
+    p.rect(r, 12.0, RAISED, Stroke::new(1.0, BRAND), StrokeKind::Inside);
+    let get = Rect::from_min_max(pos2(r.max.x - 72.0, r.min.y + 11.0), pos2(r.max.x - 12.0, r.max.y - 11.0));
+    let text_w = get.min.x - r.min.x - 28.0;
+    text_fit(p, pos2(r.min.x + 16.0, r.center().y - if u.news.is_empty() { 0.0 } else { 10.0 }), &format!("Version {} is out", u.version), theme::medium(15.0), TEXT, text_w);
+    text_fit(p, pos2(r.min.x + 16.0, r.center().y + 11.0), &u.news, theme::body(12.0), TEXT2, text_w);
+    p.rect_filled(get, 8.0, BRAND);
+    p.text(get.center(), Align2::CENTER_CENTER, "Get", theme::medium(14.0), Color32::WHITE);
+    resp.clicked()
 }
 
 /// Donate: a blue card with a heart that beats now and then and a sheen that crosses it (like the

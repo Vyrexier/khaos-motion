@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 const RATE: usize = crate::audio::RATE as usize;
 const VIDEO: usize = 0;
 const AUDIO: usize = 1;
+/// How late Android's AAC encoder gives the sound back: two packets of 1024 samples. The muxer
+/// writes no edit list for it on every Android, so those two are left out and the rest moved up.
+/// shortcut: measured on Android's own encoder, read "encoder-delay" if a phone brings another
+const AAC_LATE_US: i64 = 2048 * 1_000_000 / RATE as i64;
 
 /// The muxer and the file it writes (closed after the muxer is gone).
 struct Muxer(NonNull<ffi::AMediaMuxer>, File);
@@ -73,10 +77,11 @@ impl Mux {
                     let i = *out.info();
                     let flags = i.flags();
                     let config = flags & ffi::AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG as u32 != 0;
-                    let r = if !config && i.size() > 0 {
+                    let at = i.presentation_time_us() - if which == AUDIO { AAC_LATE_US } else { 0 };
+                    let r = if !config && i.size() > 0 && at > -1000 {
                         let off = i.offset().max(0) as usize;
                         let data = out.buffer().get(off..off + i.size() as usize).unwrap_or_default();
-                        let info = ffi::AMediaCodecBufferInfo { offset: 0, size: data.len() as i32, presentationTimeUs: i.presentation_time_us(), flags };
+                        let info = ffi::AMediaCodecBufferInfo { offset: 0, size: data.len() as i32, presentationTimeUs: at.max(0), flags };
                         self.write(which, data, info)
                     } else {
                         Ok(())

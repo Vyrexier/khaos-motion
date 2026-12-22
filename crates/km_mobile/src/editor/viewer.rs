@@ -232,7 +232,7 @@ fn pen(ui: &mut Ui, ctx: &egui::Context, stage: Rect, view: Rect, s: f32, c: &mu
         }
     }
     if end {
-        pen_end(c, &pen);
+        pen_end(c.project, c.st, &pen);
     } else {
         c.st.pen = Some(pen);
     }
@@ -277,25 +277,25 @@ fn pen_add_with(c: &mut Ctx, pen: &mut Pen, cp: [f64; 2], close_r: f64, pulling:
 }
 
 /// The Pen is done: a path of one point is no shape and goes away again.
-fn pen_end(c: &mut Ctx, pen: &Pen) {
+pub(super) fn pen_end(project: &mut Project, st: &mut super::EditState, pen: &Pen) {
     if let Some(id) = pen.layer {
-        let short = pen_path(c.project, id).is_some_and(|(path, _, _)| path.points.len() < 2);
+        let short = pen_path(project, id).is_some_and(|(path, _, _)| path.points.len() < 2);
         if short {
-            c.project.comp_mut().layers.retain(|l| l.id != id);
+            project.comp_mut().layers.retain(|l| l.id != id);
         } else {
-            recenter(c.project, id);
-            c.st.selected = Some(id);
+            recenter(project, id);
+            st.selected = Some(id);
         }
     }
-    c.st.pen = None;
-    c.st.pad = None;
+    st.pen = None;
+    st.pad = None;
 }
 
 /// The pad's Add point: a point at its cursor.
 pub(super) fn pen_add(c: &mut Ctx, cp: [f64; 2], close_r: f64) {
     let mut pen = c.st.pen.clone().unwrap_or_default();
     if pen_add_with(c, &mut pen, cp, close_r, false) {
-        pen_end(c, &pen);
+        pen_end(c.project, c.st, &pen);
     } else {
         c.st.pen = Some(pen);
     }

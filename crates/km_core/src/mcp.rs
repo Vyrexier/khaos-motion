@@ -40,6 +40,7 @@ pub fn phone_tools() -> Value {
         { "name": "screenshot", "description": "A picture of the phone app's screen as it is now. Its pixel coordinates are what tap, hold and drag take.", "inputSchema": obj(json!({}), &[]) },
         { "name": "tap", "description": "Tap the phone screen at x, y (screenshot pixels).", "inputSchema": obj(json!({ "x": {"type":"number"}, "y": {"type":"number"} }), &["x","y"]) },
         { "name": "hold", "description": "Press and hold at x, y for ms (default 700): menus, lifting things.", "inputSchema": obj(json!({ "x": {"type":"number"}, "y": {"type":"number"}, "ms": {"type":"number"} }), &["x","y"]) },
+        { "name": "back", "description": "Press the phone's Back: closes the thing on top, then leaves the screen.", "inputSchema": obj(json!({}), &[]) },
         { "name": "drag", "description": "Drag from one point to another over ms (default 400), first holding still for hold_ms (to lift an effect or a layer).", "inputSchema": obj(json!({ "from": xy, "to": xy, "ms": {"type":"number"}, "hold_ms": {"type":"number"} }), &["from","to"]) },
     ])
 }

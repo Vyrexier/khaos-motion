@@ -12,6 +12,7 @@ mod misc;
 mod pad;
 mod props;
 mod timeline;
+mod undo;
 mod viewer;
 
 use crate::ui::{self, Icon, R, TOUCH};
@@ -301,6 +302,13 @@ pub struct EditState {
     redo: Vec<Project>,
     /// the project as it was when the current touch began (one undo step per gesture)
     pending: Option<Project>,
+    /// the text field the last undo step was typed in: typing on there stays one step
+    typed_in: Option<egui::Id>,
+    /// media whose file is gone, looked up every two seconds
+    missing: Vec<Uuid>,
+    missing_at: f64,
+    /// Undo (false) or Redo (true) was tapped; it runs once this frame's own edits are kept
+    step: Option<bool>,
 }
 
 impl Default for EditState {
@@ -374,6 +382,10 @@ impl Default for EditState {
             undo: Vec::new(),
             redo: Vec::new(),
             pending: None,
+            typed_in: None,
+            missing: Vec::new(),
+            missing_at: f64::MIN,
+            step: None,
         }
     }
 }
@@ -421,6 +433,11 @@ pub struct Env<'a> {
 pub const FX_THUMBS: &str = "fx_thumbs";
 
 impl EditState {
+    /// Check now which files are gone, not at the next look.
+    pub(crate) fn look_for_missing(&mut self) {
+        self.missing_at = f64::MIN;
+    }
+
     /// The effect library is on screen (its pictures are being made).
     pub fn shows_effects(&self) -> bool {
         self.panels.contains(&Panel::Effects) || self.desk_right == Panel::Effects
@@ -433,6 +450,8 @@ pub enum Out {
     Export,
     /// open the gallery to add a photo or video layer
     AddMedia,
+    /// open the gallery for a file to put in this media item's place
+    Replace(Uuid),
     /// the frame at the playhead becomes the project's cover
     Cover,
     Toast(String),
@@ -454,6 +473,11 @@ pub fn show(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, 
     let mut out = Out::None;
     let before = project.clone();
     let touching = ui.ctx().input(|i| i.pointer.any_down());
+    let now = ui.input(|i| i.time);
+    if now - st.missing_at > 2.0 {
+        st.missing_at = now;
+        st.missing = project.media.iter().filter(|m| !m.path.exists()).map(|m| m.id).collect();
+    }
     let comp = project.comp();
     let frame = 1.0 / comp.fps;
     let t = comp.snap(*time).min(comp.duration - frame).max(0.0);
@@ -482,41 +506,90 @@ pub fn show(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditState, 
         menu::show(ui, area, &mut c);
         expr::show(ui, area, &mut c);
     }
-    // one undo step per change, or per whole gesture while a finger is down
-    if *project != before {
-        st.pending.get_or_insert(before);
+    // one undo step per change, or per whole gesture while a finger is down, or per text typed in
+    // one field; looking into a pre-comp and out again is no change
+    let nav = before.active_comp != project.active_comp;
+    let mut was = before;
+    let from = std::mem::replace(&mut was.active_comp, project.active_comp);
+    if *project != was {
+        was.active_comp = from;
+        st.pending.get_or_insert(was);
         // ensure the viewer redraws on the very next frame after any edit (e.g. adding an effect)
+        ui.ctx().request_repaint();
+    } else if nav {
         ui.ctx().request_repaint();
     }
     if !touching && let Some(b) = st.pending.take() {
-        st.undo.push(b);
-        if st.undo.len() > 200 {
-            st.undo.remove(0);
+        let typing = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Paste(_))));
+        let field = ui.ctx().memory(|m| m.focused()).filter(|_| typing);
+        if field.is_some() && field == st.typed_in {
+            st.redo.clear();
+        } else {
+            undo::keep(st, b);
         }
-        st.redo.clear();
+        st.typed_in = field;
+    }
+    if let Some(redo) = st.step.take() {
+        let icon = if redo { Icon::Redo } else { Icon::Undo };
+        let word = if redo { "Redo" } else { "Undo" };
+        match undo::step(project, st, redo) {
+            Some(what) => ui::tell(ui.ctx(), icon, format!("{word}: {what}")),
+            None => ui::tell(ui.ctx(), icon, format!("Nothing to {}", word.to_lowercase())),
+        }
+        ui.ctx().request_repaint();
     }
     out
 }
 
-/// Keep `project` as an undo step before a change made outside the editor (the AI tools).
-pub(crate) fn remember(st: &mut EditState, project: &Project) {
-    st.undo.push(project.clone());
-    if st.undo.len() > 200 {
-        st.undo.remove(0);
-    }
-    st.redo.clear();
+pub(crate) use undo::{remember, step};
+
+/// The phone's Back in the editor: closes or leaves the one thing on top and says what that was;
+/// None = nothing is open, so the editor itself is left.
+pub(crate) fn back(project: &mut Project, st: &mut EditState) -> Option<String> {
+    let closed = if st.expr_edit.take().is_some() {
+        "Closed the expression"
+    } else if st.menu.take().is_some() || st.choice.take().is_some() {
+        "Closed the layer menu"
+    } else if st.shape_menu.take().is_some() {
+        "Closed the shapes"
+    } else if st.add_menu.take().is_some() {
+        "Closed the layer list"
+    } else if st.head_menu.take().is_some() {
+        "Closed the playhead tools"
+    } else if st.key_pick.take().is_some() {
+        "Closed the keyframe tools"
+    } else if let Some(pen) = st.pen.take() {
+        let was = project.clone();
+        viewer::pen_end(project, st, &pen);
+        if *project != was {
+            undo::keep(st, was);
+        }
+        "Put the Pen away"
+    } else if st.mask_pen.take().is_some() {
+        "Put the Mask Pen away"
+    } else if st.pad.take().is_some() {
+        "Closed the Pad"
+    } else if st.multi_mode {
+        st.multi_mode = false;
+        st.multi.clear();
+        "Left Multi"
+    } else if st.maximized {
+        st.maximized = false;
+        "Showing the preview again"
+    } else if !st.panels.contains(&Panel::Timeline) {
+        open_panel(st, Panel::Timeline);
+        "Back to the Timeline"
+    } else if in_precomp(project) {
+        exit_comp(project, st);
+        return Some(format!("Back to {}", project.comp().name));
+    } else {
+        return None;
+    };
+    Some(closed.to_owned())
 }
 
-pub(crate) fn undo(project: &mut Project, st: &mut EditState) {
-    if let Some(prev) = st.undo.pop() {
-        st.redo.push(std::mem::replace(project, prev));
-    }
-}
-
-pub(crate) fn redo(project: &mut Project, st: &mut EditState) {
-    if let Some(next) = st.redo.pop() {
-        st.undo.push(std::mem::replace(project, next));
-    }
+fn in_precomp(project: &Project) -> bool {
+    project.comps.len() > 1 && project.active_comp != project.comps[0].id
 }
 
 /// Top bar: back, name and size, undo, redo, Export.
@@ -526,13 +599,13 @@ fn top_bar(ui: &mut Ui, r: Rect, project: &mut Project, st: &mut EditState, out:
     let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(6.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     tui.spacing_mut().item_spacing.x = 0.0;
     if ui::icon_button_sized(&mut tui, Icon::Back, TEXT2, vec2(40.0, TOUCH), 20.0).clicked() {
-        if project.comps.len() > 1 && project.active_comp != project.comps[0].id {
+        if in_precomp(project) {
             exit_comp(project, st);
         } else {
             *out = Out::Back;
         }
     }
-    let in_precomp = project.comps.len() > 1 && project.active_comp != project.comps[0].id;
+    let in_precomp = in_precomp(project);
     let comp = project.comp();
     let name_w = (tui.available_width() - 80.0 - 92.0).max(40.0);
     // tap the name: the comp's settings (size, fps, length) in Properties
@@ -549,10 +622,10 @@ fn top_bar(ui: &mut Ui, r: Rect, project: &mut Project, st: &mut EditState, out:
     }
     let (cu, cr) = (!st.undo.is_empty(), !st.redo.is_empty());
     if ui::icon_button_sized(&mut tui, Icon::Undo, if cu { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(40.0, TOUCH), 20.0).clicked() {
-        undo(project, st);
+        st.step = Some(false);
     }
     if ui::icon_button_sized(&mut tui, Icon::Redo, if cr { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(40.0, TOUCH), 20.0).clicked() {
-        redo(project, st);
+        st.step = Some(true);
     }
     tui.add_space(6.0);
     if ui::button(&mut tui, "Export", true, vec2(80.0, 34.0), None).clicked() {
@@ -998,6 +1071,20 @@ pub(super) fn toggle_marker(c: &mut Ctx) {
     }
 }
 
+/// The ◀ ▶ beside play: the playhead to the next (or previous) layer edge, keyframe or marker, on
+/// the picked layers, else on every layer.
+pub(super) fn hop(c: &mut Ctx, forward: bool) {
+    let comp = c.project.comp();
+    match comp.next_stop(&selected_ids(c.st, comp), *c.time, forward) {
+        Some(t) => {
+            *c.time = t;
+            *c.playing = false;
+            c.st.reveal = true;
+        }
+        None => *c.out = Out::Toast(if forward { "Nothing after the playhead" } else { "Nothing before the playhead" }.into()),
+    }
+}
+
 /// The timeline's Playhead button opens the Playhead strip above it.
 pub(super) fn toggle_head_strip(c: &mut Ctx, anchor: Pos2) {
     c.st.add_menu = None;
@@ -1010,10 +1097,10 @@ pub(super) fn head_strip_open(st: &EditState) -> bool {
     st.head_menu.is_some()
 }
 
-const HEAD_ITEMS: [(&str, &str); 7] = [("Cut", "start"), ("Cut", "end"), ("Start", "here"), ("End", "here"), ("Prev", "marker"), ("Next", "marker"), ("Lock", "middle")];
+const HEAD_ITEMS: [(&str, &str); 7] = [("Cut", "start"), ("Cut", "end"), ("Start", "here"), ("End", "here"), ("Work", "start"), ("Work", "end"), ("Lock", "middle")];
 
 /// The To-playhead strip over the tools: a layer's start or end cut to the playhead (the picture
-/// stays where it was) or moved there whole, and the playhead to the previous / next marker.
+/// stays where it was) or moved there whole, and the work area's ends (AE's B and N).
 pub(super) fn head_strip(ui: &mut Ui, span: egui::Rangef, c: &mut Ctx) {
     let Some(anchor) = c.st.head_menu else { return };
     let ctx = ui.ctx().clone();
@@ -1069,26 +1156,16 @@ pub(super) fn head_strip(ui: &mut Ui, span: egui::Rangef, c: &mut Ctx) {
         *c.out = Out::Toast(if c.st.lock_head { "Playhead locked in the middle: drag the timeline to move time".into() } else { "Playhead unlocked".into() });
         return;
     }
-    if k >= 4 {
-        // markers of the comp and of every layer (beats too)
-        let comp = c.project.comp();
-        let eps = 0.5 / comp.fps;
-        let times = comp.markers.iter().chain(comp.layers.iter().flat_map(|l| l.markers.iter())).map(|m| m.t);
-        let next = if k == 4 { times.filter(|m| *m < t - eps).max_by(f64::total_cmp) } else { times.filter(|m| *m > t + eps).min_by(f64::total_cmp) };
-        match next {
-            Some(m) => {
-                *c.time = m;
-                *c.playing = false;
-                c.st.reveal = true;
-            }
-            None => *c.out = Out::Toast(if k == 4 { "No marker before the playhead".into() } else { "No marker after the playhead".into() }),
-        }
-        return;
-    }
-    // marker hops keep the strip open for the next hop; a cut or move closes it
     c.st.head_menu = None;
     let comp = c.project.comp_mut();
     let frame = 1.0 / comp.fps;
+    if k >= 4 {
+        let (a, b) = comp.work();
+        let (a, b) = if k == 4 { (t.min(b - frame), b) } else { (a, (t + frame).max(a + frame)) };
+        comp.set_work(a, b);
+        *c.out = Out::Toast(format!("Work area {} – {}", crate::timecode_long(a, comp.fps), crate::timecode_long(b, comp.fps)));
+        return;
+    }
     let ids = selected_ids(c.st, comp);
     let mut done = 0;
     for l in comp.layers.iter_mut().filter(|l| ids.contains(&l.id) && !l.locked) {
@@ -1143,12 +1220,10 @@ fn head_glyph(p: &egui::Painter, r: Rect, k: usize, col: Color32) {
             p.arrow(pos2(r.max.x - 0.05 * r.width(), r.min.y + 2.0), vec2(-r.width() * 0.3, 0.0), Stroke::new(1.2, col));
         }
         _ => {
-            let x = if k == 4 { 0.25 } else { 0.75 };
-            let m = pos2(r.min.x + x * r.width(), r.min.y + 2.0);
-            p.add(egui::Shape::convex_polygon(vec![m, m + vec2(6.0, 0.0), m + vec2(6.0, 6.0), m + vec2(3.0, 9.0), m + vec2(0.0, 6.0)], col, Stroke::NONE));
-            head(if k == 4 { 0.75 } else { 0.25 });
-            let (from, to) = if k == 4 { (0.68, 0.36) } else { (0.32, 0.64) };
-            p.arrow(pos2(r.min.x + from * r.width(), r.max.y - 3.0), vec2((to - from) * r.width(), 0.0), Stroke::new(1.2, col));
+            // the work area's strip on the ruler, starting or ending at the playhead
+            let (a, b, x) = if k == 4 { (0.25, 1.0, 0.25) } else { (0.0, 0.75, 0.75) };
+            p.rect_filled(Rect::from_min_max(pos2(r.min.x + a * r.width(), r.min.y), pos2(r.min.x + b * r.width(), r.min.y + 6.0)), 1.0, col.gamma_multiply(0.55));
+            head(x);
         }
     }
 }
@@ -1628,10 +1703,10 @@ fn desktop_layout(ui: &mut Ui, area: Rect, project: &mut Project, st: &mut EditS
     });
     let (cu, cr) = (!st.undo.is_empty(), !st.redo.is_empty());
     if ui::icon_button_sized(&mut tui, Icon::Undo, if cu { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(36.0, 40.0), 18.0).clicked() {
-        undo(project, st);
+        st.step = Some(false);
     }
     if ui::icon_button_sized(&mut tui, Icon::Redo, if cr { TEXT2 } else { MUTED.gamma_multiply(0.5) }, vec2(36.0, 40.0), 18.0).clicked() {
-        redo(project, st);
+        st.step = Some(true);
     }
     let audio_cache = env.audio_cache;
     let tools_w = 15.0 * 36.0;

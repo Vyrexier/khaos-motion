@@ -190,7 +190,8 @@ pub fn audio(ui: &mut Ui, r: Rect, c: &mut Ctx) {
         ui.painter().hline(sr.x_range(), sr.max.y - 0.5, Stroke::new(1.0, LINE));
 
         let mut any = false;
-        for l in c.project.comp_mut().layers.iter_mut().filter(|l| l.audio_only || matches!(l.kind, LayerKind::Media { .. })) {
+        let sounding: Vec<Uuid> = c.project.comp().layers.iter().filter(|l| c.project.has_sound(l)).map(|l| l.id).collect();
+        for l in c.project.comp_mut().layers.iter_mut().filter(|l| sounding.contains(&l.id)) {
             any = true;
             let lid = l.id;
             let audio_only = l.audio_only;
@@ -212,6 +213,9 @@ pub fn audio(ui: &mut Ui, r: Rect, c: &mut Ctx) {
                     }
                 }
             });
+            if matches!(l.kind, LayerKind::Comp { .. }) {
+                continue; // the tools read one file's sound
+            }
             // desktop audio tools right under each clip
             egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {

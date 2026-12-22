@@ -9,10 +9,10 @@ use crate::ui::{LINE, PANEL};
 pub struct Actions {
     index: usize,
     /// the new name while renaming
-    rename: Option<String>,
+    pub(crate) rename: Option<String>,
     confirm_delete: bool,
     opened: f64,
-    closing: Option<f64>,
+    pub(crate) closing: Option<f64>,
 }
 
 impl MobileApp {
