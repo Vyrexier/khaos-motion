@@ -32,7 +32,16 @@ fn edge(uv: vec2<f32>, mode: f32) -> vec4<f32> {
     let m = abs(uv - 2.0 * floor((uv + 1.0) * 0.5)); // triangle wave 0..1..0
     return at(m);
 }
-fn h3(p: vec3<f32>) -> f32 { return fract(sin(dot(p, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453) * 2.0 - 1.0; }
+// -1..1 for a whole-numbered point. In integers: with sin() the compiler's rounding differed between
+// neighbouring cells on some PCs, which tore the noise along the cells' edges
+fn h3(p: vec3<f32>) -> f32 {
+    let i = bitcast<vec3<u32>>(vec3<i32>(p)) * vec3<u32>(0x8da6b343u, 0xd8163841u, 0xcb1ab31fu);
+    var h = i.x ^ i.y ^ i.z;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return f32(h >> 8u) / 8388608.0 - 1.0;
+}
 // smooth value noise in 3D, about -1..1 (z = evolution)
 fn vnoise(p: vec3<f32>) -> f32 {
     let i = floor(p);
@@ -157,8 +166,10 @@ fn jit(uv: vec2<f32>) -> f32 { return fract(sin(dot(uv * p.px.xy, vec2<f32>(12.9
     let ch = u32(p.b.z);
     var lim = 0.0;
     if (ch == 0u) { lim = max(rgb.g, rgb.b); } else if (ch == 1u) { lim = max(rgb.r, rgb.b); } else { lim = max(rgb.r, rgb.g); }
-    let v = rgb[ch];
-    rgb[ch] = mix(v, min(v, lim), p.b.y);
+    // picked with a mask: Direct3D's own compiler (FXC) can't write rgb[ch]
+    let main = vec3<f32>(f32(ch == 0u), f32(ch == 1u), f32(ch >= 2u));
+    let v = dot(rgb, main);
+    rgb += main * (mix(v, min(v, lim), p.b.y) - v);
     let a = c.a * alpha;
     return vec4<f32>(rgb * a, a);
 }
